@@ -339,7 +339,7 @@ async function runSingleProbe(
     const ok = ctx.tsBackendState === 'Running' && ctx.tsOnline;
     const layers: ProbeLayer[] = [
       { text: `${ctx.tsBackendState}${ctx.tsOnline ? ' · Online' : ''}`, state: ok ? 'ok' : 'down' },
-      { text: ctx.tsServeCount > 0 ? `Serve 规则 ${ctx.tsServeCount} 条` : '无 Serve 规则', state: ctx.tsServeCount > 0 ? 'ok' : 'warn' },
+      { text: ctx.tsServeCount > 0 ? `Serve 规则 ${ctx.tsServeCount} 条` : 'Tailnet 组网模式', state: 'ok' },
     ];
     return {
       status: ok ? 'up' : 'down',
@@ -474,7 +474,18 @@ async function runSingleProbe(
       { text: vl.ok ? 'VictoriaLogs :9428' : 'VictoriaLogs 离线', state: vl.ok ? 'ok' : 'down' },
       { text: vectorOk ? 'Vector 采集中' : 'Vector 停止', state: vectorOk ? 'ok' : 'down' },
     ];
-    const allOk = bz.ok && vl.ok && ag.ok && vectorOk;
+    const hasCfTunnel = fs.existsSync(path.join(os.homedir(), '.config/macmini-monitor/cloudflared.env'));
+    let cfOk = true;
+    if (hasCfTunnel) {
+      try {
+        const { stdout } = await execFileAsync('pgrep', ['-f', 'cloudflared.*--token']);
+        cfOk = Boolean(stdout.trim());
+      } catch {
+        cfOk = false;
+      }
+      layers.push({ text: cfOk ? 'CF Tunnel 在线' : 'CF Tunnel 离线', state: cfOk ? 'ok' : 'down' });
+    }
+    const allOk = bz.ok && vl.ok && ag.ok && vectorOk && cfOk;
     return {
       status: allOk ? 'up' : 'down',
       latencyMs: Math.max(bz.ms, vl.ms),
