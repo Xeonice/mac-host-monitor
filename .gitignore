@@ -1,0 +1,10 @@
+.DS_Store
+config/beszel-agent.env
+config/cloudflared.env
+config/access.env
+*.local.env
+*.db
+*.db-wal
+*.db-shm
+app/node_modules/
+app/dist/

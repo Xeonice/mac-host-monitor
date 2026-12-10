@@ -1,0 +1,140 @@
+# Vector 日志采集配置：Colima Docker/K8s 容器日志 + 宿主机服务日志 -> VictoriaLogs
+# 修改此文件后运行 `./scripts/manage.sh apply` 同步生效（Vector 已开启 --watch-config 热重载）
+
+data_dir: "${HOME}/.local/share/macmini-monitor/vector"
+
+sources:
+  # 1. Colima Docker / K8s 容器日志
+  docker_logs:
+    type: docker_logs
+    docker_host: "unix://${HOME}/.colima/default/docker.sock"
+    auto_partial_merge: true
+    exclude_containers:
+      - "k8s_POD_"
+
+  # 2. 宿主机本地服务与自定义日志（仅从文件末尾增量采集，避免旧日志时间戳失真）
+  host_logs:
+    type: file
+    read_from: end
+    include:
+      - "${HOME}/orca/projects/agent-gateway/logs/*.log"
+      - "${HOME}/.hermes/logs/*.log"
+      - "${HOME}/.local/share/hermes-lmstudio-news/*.log"
+      - "${HOME}/Library/Logs/macmini-monitor/*.log"
+      - "${HOME}/logs/**/*.log"
+    exclude:
+      - "${HOME}/Library/Logs/macmini-monitor/vector*.log"
+      - "${HOME}/Library/Logs/macmini-monitor/victorialogs*.log"
+
+transforms:
+  # 过滤无意义的 K8s pause 容器
+  filter_docker:
+    type: filter
+    inputs:
+      - docker_logs
+    condition:
+      type: vrl
+      source: |
+        name = string(.container_name) ?? ""
+        !starts_with(name, "k8s_POD_")
+
+  # 规范化 Docker / K8s 容器日志字段
+  normalize_docker:
+    type: remap
+    inputs:
+      - filter_docker
+    source: |
+      .source_type = "docker"
+      cname = string(.container_name) ?? "unknown"
+      labels = object(.label) ?? {}
+
+      k8s_ns = string(labels."io.kubernetes.pod.namespace") ?? ""
+      k8s_pod = string(labels."io.kubernetes.pod.name") ?? ""
+      k8s_ctr = string(labels."io.kubernetes.container.name") ?? ""
+
+      if k8s_ns != "" && k8s_ctr != "" {
+        .source_type = "k8s"
+        .k8s_namespace = k8s_ns
+        .k8s_pod = k8s_pod
+        .k8s_container = k8s_ctr
+        .service = k8s_ns + "/" + k8s_ctr
+      } else {
+        .service = replace(cname, r'^/', "")
+      }
+
+      msg = string(.message) ?? ""
+      parsed, err = parse_json(msg)
+      if err == null && is_object(parsed) {
+        if exists(parsed.level) {
+          .level = downcase(string(parsed.level) ?? "")
+        } else if exists(parsed.severity) {
+          .level = downcase(string(parsed.severity) ?? "")
+        }
+      }
+
+      if !exists(.level) || .level == "" {
+        if match(msg, r'(?i)\b(fatal|panic|crit|critical)\b') {
+          .level = "fatal"
+        } else if match(msg, r'(?i)\b(error|err|exception|traceback)\b') {
+          .level = "error"
+        } else if match(msg, r'(?i)\b(warn|warning)\b') {
+          .level = "warn"
+        } else if match(msg, r'(?i)\b(debug|trace)\b') {
+          .level = "debug"
+        } else {
+          .level = "info"
+        }
+      }
+
+      del(.label)
+
+  # 规范化宿主机日志文件字段
+  normalize_host:
+    type: remap
+    inputs:
+      - host_logs
+    source: |
+      .source_type = "host"
+      filepath = string(.file) ?? "unknown"
+      fname = replace(filepath, r'^.*/', "")
+
+      if contains(filepath, "/agent-gateway/") {
+        .service = "agent-gateway"
+      } else if contains(filepath, "/.hermes/") {
+        .service = "hermes/" + replace(fname, r'\.log$', "")
+      } else if contains(filepath, "/hermes-lmstudio-news/") {
+        .service = "hermes-lmstudio-news"
+      } else {
+        .service = replace(fname, r'\.log$', "")
+      }
+
+      msg = string(.message) ?? ""
+      if match(msg, r'(?i)\b(fatal|panic|crit|critical)\b') {
+        .level = "fatal"
+      } else if match(msg, r'(?i)\b(error|err|exception|traceback)\b') {
+        .level = "error"
+      } else if match(msg, r'(?i)\b(warn|warning)\b') {
+        .level = "warn"
+      } else if match(msg, r'(?i)\b(debug|trace)\b') {
+        .level = "debug"
+      } else {
+        .level = "info"
+      }
+
+sinks:
+  victorialogs:
+    type: http
+    inputs:
+      - normalize_docker
+      - normalize_host
+    uri: "http://127.0.0.1:9428/insert/jsonline?_stream_fields=source_type,service&_msg_field=message&_time_field=timestamp"
+    compression: gzip
+    encoding:
+      codec: json
+    framing:
+      method: newline_delimited
+    batch:
+      max_events: 500
+      timeout_secs: 2
+    healthcheck:
+      enabled: false

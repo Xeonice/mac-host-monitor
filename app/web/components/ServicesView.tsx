@@ -1,0 +1,137 @@
+import React, { useState } from 'react';
+import type { ServiceStatus } from '../types';
+
+interface ServicesViewProps {
+  services: ServiceStatus[];
+  checkedAt: number;
+  refreshing: boolean;
+  onRefresh: () => void;
+  onJumpLogs: (service: string) => void;
+}
+
+export const ServicesView: React.FC<ServicesViewProps> = ({
+  services,
+  checkedAt,
+  refreshing,
+  onRefresh,
+  onJumpLogs,
+}) => {
+  const [groupFilter, setGroupFilter] = useState<'all' | 'host' | 'k8s' | 'monitor'>('all');
+
+  const up = services.filter((s) => s.status === 'up').length;
+  const warn = services.filter((s) => s.status === 'warn').length;
+  const down = services.filter((s) => s.status === 'down').length;
+  const checkedStr = checkedAt ? new Date(checkedAt).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
+
+  const groups: Array<{ key: 'host' | 'k8s' | 'monitor'; title: string }> = [
+    { key: 'host', title: '宿主机核心服务（#1 – #5）' },
+    { key: 'k8s', title: 'Colima / Kubernetes 业务与端口转发（#9 – #13）' },
+    { key: 'monitor', title: '监控与日志底座（#14 · 独立自监控）' },
+  ];
+
+  return (
+    <div>
+      <div className="toolbar">
+        <div>
+          <div className="page-title">核心服务状态</div>
+          <div className="page-sub tnum">
+            {down || warn
+              ? `${up} 正常 · ${warn} 降级 · ${down} 故障`
+              : `全部 ${services.length} 项核心服务运行正常`}{' '}
+            · 最近巡检 {checkedStr}（每 30 秒自动探测）
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <div className="seg sm">
+            {(
+              [
+                ['all', '全部'],
+                ['host', '宿主机'],
+                ['k8s', 'K8s'],
+                ['monitor', '监控'],
+              ] as const
+            ).map(([k, lbl]) => (
+              <button key={k} className={groupFilter === k ? 'active' : ''} onClick={() => setGroupFilter(k)}>
+                {lbl}
+              </button>
+            ))}
+          </div>
+          <button className="btn" disabled={refreshing} onClick={onRefresh}>
+            {refreshing ? '探测中…' : '立即探测'}
+          </button>
+        </div>
+      </div>
+
+      {groups
+        .filter((g) => groupFilter === 'all' || groupFilter === g.key)
+        .map((g) => {
+          const items = services.filter((s) => s.group === g.key);
+          if (!items.length) return null;
+          return (
+            <div key={g.key}>
+              <div className="svc-group-title">{g.title}</div>
+              <div className="svc-grid">
+                {items.map((s) => {
+                  const stLabel = s.status === 'up' ? '正常' : s.status === 'warn' ? '降级' : '异常';
+                  const stColor =
+                    s.status === 'up'
+                      ? 'var(--w-text-2)'
+                      : s.status === 'warn'
+                        ? 'var(--w-orange)'
+                        : 'var(--w-red)';
+                  return (
+                    <div key={s.id} className={`svc-card ${s.status === 'up' ? '' : s.status}`}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <strong style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 13 }}>
+                          <span className={`sdot ${s.status}`} />
+                          {s.name}
+                          {s.badge && (
+                            <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--w-text-3)' }}>
+                              {s.badge}
+                            </span>
+                          )}
+                        </strong>
+                        <span style={{ fontSize: 11.5, fontWeight: 500, color: stColor }}>{stLabel}</span>
+                      </div>
+
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                        {s.layers.map((l, idx) => (
+                          <span key={idx} className={`pill-tag ${l.state === 'ok' ? '' : l.state}`}>
+                            {l.text}
+                          </span>
+                        ))}
+                      </div>
+
+                      <div className="uptime-row" title={`24h 可用率 ${s.uptime24h}% · ${s.summary}`}>
+                        {s.strip.map((st, idx) => (
+                          <span key={idx} className={`u-b ${st === 'up' ? '' : st}`} />
+                        ))}
+                      </div>
+
+                      <div
+                        className="tnum"
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          fontSize: 11,
+                          color: 'var(--w-text-3)',
+                        }}
+                      >
+                        <span>
+                          24h {s.uptime24h.toFixed(1)}% · {s.latencyMs > 0 ? `${s.latencyMs} ms` : s.summary}
+                        </span>
+                        <button className="btn link" onClick={() => onJumpLogs(s.logService)}>
+                          查日志
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+    </div>
+  );
+};

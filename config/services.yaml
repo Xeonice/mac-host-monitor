@@ -1,0 +1,168 @@
+# 多机核心服务探活清单（按 host 分组，支持后续通过 Tailscale IP 扩展其他机器）
+# 修改后运行 `./scripts/manage.sh apply` 同步生效
+
+interval_seconds: 30
+failure_threshold: 2
+
+services:
+  # ============== 宿主机核心服务 (#1 - #5) ==============
+  - id: agent-gateway
+    badge: "#1"
+    host: mac-mini-m5pro
+    group: host
+    name: agent-gateway
+    type: http_json
+    url: http://127.0.0.1:15021/healthz/ready
+    extra_url: http://127.0.0.1:8088/v1/models
+    log_service: agent-gateway
+
+  - id: hermes-gateway
+    badge: "#2"
+    host: mac-mini-m5pro
+    group: host
+    name: hermes-gateway
+    type: hermes_health
+    url: http://127.0.0.1:8642/health/detailed
+    fallback_webhook_url: http://127.0.0.1:8644/health
+    state_file: ~/.hermes/gateway_state.json
+    require_platforms:
+      - telegram
+      - webhook
+    log_service: hermes/gateway
+    force_direct_telegram: true
+
+  - id: lm-studio
+    badge: "#3"
+    host: mac-mini-m5pro
+    group: host
+    name: LM Studio
+    type: http_plus_tcp
+    url: http://127.0.0.1:1234/v1/models
+    tcp_host: 127.0.0.1
+    tcp_port: 62225
+    tcp_label: lmlink :62225
+    log_service: hermes-lmstudio-news
+
+  - id: colima
+    badge: "#4"
+    host: mac-mini-m5pro
+    group: host
+    name: Colima (Docker + k3s)
+    type: colima
+    docker_socket: ~/.colima/default/docker.sock
+    log_service: default/sandbox
+
+  - id: tailscale
+    badge: "#5"
+    host: mac-mini-m5pro
+    group: host
+    name: Tailscale
+    type: tailscale
+    log_service: all
+
+  # ============== Colima / Kubernetes 业务 (#9 - #13) ==============
+  - id: agent-platform-hub
+    badge: "#9"
+    host: mac-mini-m5pro
+    group: k8s
+    name: agent-platform-hub
+    type: k8s_dual
+    namespace: default
+    pod_prefixes:
+      - agent-platform-hub
+    local_port: 3100
+    local_label: port-forward :3100
+    log_service: default/hub
+
+  - id: hub-console
+    badge: "#10"
+    host: mac-mini-m5pro
+    group: k8s
+    name: hub-console
+    type: k8s_dual
+    namespace: default
+    pod_prefixes:
+      - hub-console
+    local_port: 3200
+    local_label: port-forward :3200
+    log_service: default/nginx
+
+  - id: platform-storage
+    badge: "#11"
+    host: mac-mini-m5pro
+    group: k8s
+    name: postgres + minio
+    type: k8s_pods
+    namespace: default
+    pod_prefixes:
+      - agent-platform-postgres
+      - agent-platform-minio
+    log_service: all
+
+  - id: sandbox-suite
+    badge: "#12"
+    host: mac-mini-m5pro
+    group: k8s
+    name: Sandbox 体系
+    type: k8s_pods
+    checks:
+      - namespace: sandbox-system
+        prefix: sandbox-gateway
+        label: gateway
+      - namespace: sandbox-system
+        prefix: agents-sandbox-controller
+        label: controller
+      - namespace: sandbox-system
+        prefix: agents-sandbox-manager
+        label: manager
+      - namespace: default
+        prefix: dsh-base
+        label: dsh-base
+    log_service: sandbox-system/controller
+
+  - id: k8s-observability
+    badge: "#13"
+    host: mac-mini-m5pro
+    group: k8s
+    name: K8s 面板与 CoreDNS
+    type: k8s_multi_port
+    checks:
+      - namespace: default
+        prefix: agent-platform-grafana
+        label: Grafana
+        port: 3000
+      - namespace: default
+        prefix: agent-platform-prometheus
+        label: Prometheus
+        port: 9090
+      - namespace: default
+        prefix: agent-platform-headlamp
+        label: Headlamp
+        port: 4466
+      - namespace: kube-system
+        prefix: coredns
+        label: CoreDNS
+    log_service: default/grafana
+
+  # ============== 监控与日志底座 (#14) ==============
+  - id: monitor-stack
+    badge: "#14"
+    host: mac-mini-m5pro
+    group: monitor
+    name: 监控与日志底座
+    type: monitor_stack
+    beszel_url: http://127.0.0.1:8090/api/health
+    victorialogs_url: http://127.0.0.1:9428/health
+    beszel_agent_port: 45876
+    log_service: beszel-agent
+
+  # ============== 未来扩展节点示例（接入后取消注释即可） ==============
+  # - id: synology-dsm
+  #   badge: "#S1"
+  #   host: synology918
+  #   group: host
+  #   name: Synology DSM
+  #   type: tcp
+  #   tcp_host: 100.64.0.10
+  #   tcp_port: 5000
+  #   log_service: all
