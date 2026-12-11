@@ -90,15 +90,15 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
 
   return (
     <div>
-      <div className="toolbar">
-        <div>
+      <div className="toolbar perf-toolbar">
+        <div className="perf-title-block">
           <div className="page-title">{p.title}</div>
           <div className="page-sub tnum">
             {data.host.meta.chip} ({coreTiersSummary}) · {data.memory.totalGb} GB {p.unifiedMemory} · {data.host.meta.osVersion} ·{' '}
             {p.uptimePrefix} {fmtUptime(data.host.uptimeSec)}
           </div>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <div className="perf-controls">
           <span style={{ fontSize: 11.5, color: 'var(--w-text-2)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
             <span className="sdot up" />
             {p.live2s}

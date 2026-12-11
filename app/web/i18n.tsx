@@ -20,6 +20,16 @@ export interface AppMessages {
     entryTooltip: string;
     connectingStream: string;
     toastRefreshed: string;
+    perfShort: string;
+    servicesShort: string;
+    containersShort: string;
+    logsShort: string;
+    alertsShort: string;
+    switchHost: string;
+    preferences: string;
+    appearance: string;
+    language: string;
+    done: string;
   };
   chart: {
     now: string;
@@ -332,6 +342,16 @@ const MESSAGES: Record<Locale, AppMessages> = {
       entryTooltip: '当前访问入口',
       connectingStream: '正在连接本机监控流…',
       toastRefreshed: '服务探活已刷新',
+      perfShort: '性能',
+      servicesShort: '服务',
+      containersShort: '容器',
+      logsShort: '日志',
+      alertsShort: '告警',
+      switchHost: '切换纳管主机',
+      preferences: '偏好与设置',
+      appearance: '外观主题',
+      language: '界面语言',
+      done: '完成',
     },
     chart: { now: '现在', noData: '暂无数据' },
     perf: {
@@ -648,6 +668,16 @@ const MESSAGES: Record<Locale, AppMessages> = {
       entryTooltip: 'Active Access Endpoint',
       connectingStream: 'Connecting to live host stream…',
       toastRefreshed: 'Service probes refreshed',
+      perfShort: 'Perf',
+      servicesShort: 'Services',
+      containersShort: 'Apps',
+      logsShort: 'Logs',
+      alertsShort: 'Alerts',
+      switchHost: 'Managed Hosts',
+      preferences: 'Preferences',
+      appearance: 'Appearance',
+      language: 'Language',
+      done: 'Done',
     },
     chart: { now: 'Now', noData: 'No data' },
     perf: {
@@ -964,6 +994,16 @@ const MESSAGES: Record<Locale, AppMessages> = {
       entryTooltip: '現在のアクセス入口',
       connectingStream: 'ローカル監視ストリームへ接続中…',
       toastRefreshed: 'サービス死活監視を更新しました',
+      perfShort: '性能',
+      servicesShort: 'サービス',
+      containersShort: 'コンテナ',
+      logsShort: 'ログ',
+      alertsShort: 'アラート',
+      switchHost: 'ホスト切替',
+      preferences: '環境設定',
+      appearance: '外観モード',
+      language: '表示言語',
+      done: '完了',
     },
     chart: { now: '現在', noData: 'データなし' },
     perf: {

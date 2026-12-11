@@ -69,6 +69,12 @@ export interface SiteCopy {
     navContainers: string;
     navLogs: string;
     navAlerts: string;
+    perfShort: string;
+    servicesShort: string;
+    containersShort: string;
+    logsShort: string;
+    alertsShort: string;
+    switchHost: string;
     light: string;
     dark: string;
     nodeModalTitle: string;
@@ -332,6 +338,12 @@ export const COPY: Record<Locale, SiteCopy> = {
       navContainers: '容器与进程',
       navLogs: '日志检索',
       navAlerts: '告警中心',
+      perfShort: '性能',
+      servicesShort: '服务',
+      containersShort: '容器',
+      logsShort: '日志',
+      alertsShort: '告警',
+      switchHost: '切换纳管主机',
       light: '浅色',
       dark: '深色',
       nodeModalTitle: '接入新主机节点',
@@ -602,6 +614,12 @@ export const COPY: Record<Locale, SiteCopy> = {
       navContainers: 'Containers',
       navLogs: 'Logs',
       navAlerts: 'Alerts',
+      perfShort: 'Perf',
+      servicesShort: 'Services',
+      containersShort: 'Apps',
+      logsShort: 'Logs',
+      alertsShort: 'Alerts',
+      switchHost: 'Managed Hosts',
       light: 'Light',
       dark: 'Dark',
       nodeModalTitle: 'Connect a New Host Node',
@@ -872,6 +890,12 @@ export const COPY: Record<Locale, SiteCopy> = {
       navContainers: 'コンテナ＆プロセス',
       navLogs: 'ログ検索',
       navAlerts: 'アラート',
+      perfShort: '性能',
+      servicesShort: 'サービス',
+      containersShort: 'コンテナ',
+      logsShort: 'ログ',
+      alertsShort: 'アラート',
+      switchHost: 'ホスト切替',
       light: 'ライト',
       dark: 'ダーク',
       nodeModalTitle: '新しいホストノードを接続',

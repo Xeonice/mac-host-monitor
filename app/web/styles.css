@@ -1369,16 +1369,497 @@ html.dark .mac-sel-menu {
   z-index: 100;
 }
 
+.perf-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* Mobile-only iOS Shell Elements (completely hidden on desktop > 900px) */
+.m-topbar,
+.m-tabbar,
+.m-sheet-bg {
+  display: none;
+}
+
 @media (max-width: 900px) {
-  html, body, #root { height: auto; overflow: auto; }
-  .app-layout { grid-template-columns: 1fr; height: auto; overflow: visible; }
-  .sidebar { height: auto; overflow-y: visible; border-right: none; border-bottom: 1px solid var(--w-border); }
-  .main, .main.locked { height: auto; overflow: visible; }
-  .main-inner, .main.locked .main-inner { padding: 16px; flex: none; }
-  .table-card { max-height: 70vh; }
-  .sort-bar-hint { display: none; }
-  .log-list { max-height: 70vh; }
-  .bento-2, .svc-grid { grid-template-columns: 1fr; }
-  .log-r { grid-template-columns: 68px 46px 1fr; }
-  .log-r .l-svc { display: none; }
+  html, body, #root {
+    height: auto;
+    min-height: 100dvh;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  .app-layout {
+    display: flex;
+    flex-direction: column;
+    min-height: 100dvh;
+    height: auto;
+    overflow: visible;
+  }
+
+  /* Hide desktop 560px stacked sidebar completely on mobile */
+  .sidebar {
+    display: none;
+  }
+
+  /* 1. Ultra-Slim Sticky iOS Top Bar (48px) */
+  .m-topbar {
+    display: flex;
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    min-height: 48px;
+    padding: calc(6px + env(safe-area-inset-top)) 12px 6px;
+    background: rgba(249, 249, 251, 0.86);
+    backdrop-filter: saturate(180%) blur(20px);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    border-bottom: 0.5px solid var(--w-border);
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  html.dark .m-topbar {
+    background: rgba(24, 24, 27, 0.84);
+  }
+  .m-host-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    border: 0.5px solid var(--w-border-strong);
+    background: var(--w-card);
+    color: var(--w-text);
+    padding: 5px 10px 5px 9px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: -0.015em;
+    cursor: pointer;
+    font-family: inherit;
+    max-width: calc(100vw - 104px);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  }
+  .m-host-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .m-host-cpu {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--w-text-2);
+    padding-left: 6px;
+    border-left: 0.5px solid var(--w-border-strong);
+    flex-shrink: 0;
+  }
+  .m-top-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .m-ico-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 999px;
+    border: 0.5px solid var(--w-border);
+    background: var(--w-card);
+    color: var(--w-text-2);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .m-ico-btn:active {
+    background: var(--w-card-sub);
+    color: var(--w-text);
+  }
+
+  /* 2. Core Monitoring Content (~84%+ of first viewport) */
+  .main,
+  .main.locked {
+    flex: 1;
+    height: auto;
+    overflow: visible;
+  }
+  .main-inner,
+  .main.locked .main-inner {
+    padding: 10px 12px calc(76px + env(safe-area-inset-bottom));
+    flex: none;
+    max-width: 100%;
+  }
+
+  .toolbar {
+    margin-bottom: 10px;
+    gap: 8px;
+  }
+  .page-title {
+    font-size: 17px;
+  }
+  .page-sub {
+    font-size: 11px;
+  }
+
+  /* Compact Performance Header: hide redundant hardware subtitle, keep live + range in 1 slim row */
+  .perf-toolbar {
+    margin-bottom: 9px;
+  }
+  .perf-title-block {
+    display: none;
+  }
+  .perf-controls {
+    width: 100%;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .bento-2,
+  .svc-grid {
+    grid-template-columns: 1fr;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .card {
+    padding: 12px 13px;
+    border-radius: 14px;
+  }
+  .big-val {
+    font-size: 22px;
+  }
+  .kv-strip {
+    gap: 6px;
+  }
+  .thermal-grid {
+    grid-template-columns: repeat(4, 1fr);
+  }
+
+  /* Containers & Processes: crisp 2-line iOS rows (zero column squishing) */
+  .table-card {
+    max-height: none;
+    overflow: visible;
+  }
+  .tbl-body {
+    max-height: none;
+    overflow: visible;
+  }
+  .sort-bar {
+    padding: 8px 10px;
+  }
+  .sort-bar-hint {
+    display: none;
+  }
+  .table-card .tbl-head {
+    display: none;
+  }
+  .tbl-row.tbl-grid-containers {
+    display: grid;
+    grid-template-columns: auto 1fr auto auto;
+    grid-template-areas:
+      "name name cpu mem"
+      "cat status status log";
+    gap: 4px 8px;
+    padding: 10px 12px;
+    align-items: center;
+  }
+  .tbl-row.tbl-grid-containers .tbl-cell {
+    padding: 0;
+  }
+  .tbl-row.tbl-grid-containers .c-name {
+    grid-area: name;
+    font-size: 12.5px;
+  }
+  .tbl-row.tbl-grid-containers .c-cat {
+    grid-area: cat;
+  }
+  .tbl-row.tbl-grid-containers .c-status {
+    grid-area: status;
+    font-size: 11px;
+  }
+  .tbl-row.tbl-grid-containers .c-cpu {
+    grid-area: cpu;
+    justify-content: flex-end;
+    font-weight: 600;
+    font-size: 11.5px;
+  }
+  .tbl-row.tbl-grid-containers .c-mem {
+    grid-area: mem;
+    justify-content: flex-end;
+    color: var(--w-text-2);
+    font-size: 11.5px;
+  }
+  .tbl-row.tbl-grid-containers .c-log {
+    grid-area: log;
+    justify-content: flex-end;
+  }
+
+  .tbl-row.tbl-grid-processes {
+    display: grid;
+    grid-template-columns: auto 1fr auto auto;
+    grid-template-areas:
+      "name name cpu mem"
+      "pid cmd cmd cmd";
+    gap: 4px 8px;
+    padding: 10px 12px;
+    align-items: center;
+  }
+  .tbl-row.tbl-grid-processes .tbl-cell {
+    padding: 0;
+  }
+  .tbl-row.tbl-grid-processes .p-name {
+    grid-area: name;
+    font-size: 12.5px;
+  }
+  .tbl-row.tbl-grid-processes .p-cpu {
+    grid-area: cpu;
+    justify-content: flex-end;
+    font-weight: 600;
+    font-size: 11.5px;
+  }
+  .tbl-row.tbl-grid-processes .p-mem {
+    grid-area: mem;
+    justify-content: flex-end;
+    color: var(--w-text-2);
+    font-size: 11px;
+  }
+  .tbl-row.tbl-grid-processes .p-pid {
+    grid-area: pid;
+    font-size: 10.5px;
+  }
+  .tbl-row.tbl-grid-processes .p-cmd {
+    grid-area: cmd;
+    font-size: 10.5px;
+  }
+
+  /* Logs: clean 2-row filter bar + 2-line full-width readable entries */
+  .log-bar {
+    gap: 6px;
+  }
+  .log-bar .mac-sel {
+    flex: 1 1 30%;
+    min-width: 0 !important;
+  }
+  .log-bar .mac-sel-btn {
+    padding: 0 6px 0 8px;
+    gap: 4px;
+    font-size: 11.5px;
+  }
+  .log-bar .mac-sel:last-of-type .mac-sel-menu {
+    left: auto;
+    right: 0;
+  }
+  .mac-sel-menu {
+    max-width: calc(100vw - 24px);
+  }
+  .log-bar .search-wrap.grow {
+    flex: 1 1 calc(100% - 96px);
+    min-width: 0;
+  }
+  .log-bar > button[type="submit"] {
+    flex-shrink: 0;
+  }
+  .log-list {
+    max-height: none;
+    overflow: visible;
+  }
+  .log-r {
+    display: grid;
+    grid-template-columns: auto auto 1fr;
+    grid-template-areas:
+      "ts lvl svc"
+      "msg msg msg";
+    gap: 3px 8px;
+    padding: 9px 11px;
+  }
+  .log-r .l-ts {
+    grid-area: ts;
+    font-size: 10.5px;
+  }
+  .log-r .l-lvl {
+    grid-area: lvl;
+    font-size: 10.5px;
+  }
+  .log-r .l-svc {
+    grid-area: svc;
+    display: block;
+    font-size: 10.5px;
+  }
+  .log-r .l-msg {
+    grid-area: msg;
+    font-size: 11px;
+    line-height: 1.45;
+  }
+
+  /* Alerts inline tables */
+  .tbl-grid-rules {
+    grid-template-columns: 1.3fr 1fr auto;
+  }
+  .tbl-grid-rules > :nth-child(3) {
+    display: none;
+  }
+  .inline-tbl-card .tbl-body.inline-body {
+    max-height: none;
+  }
+
+  /* 3. Native iOS Frosted Bottom Tab Bar */
+  .m-tabbar {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 45;
+    padding: 6px 4px calc(7px + env(safe-area-inset-bottom));
+    background: rgba(249, 249, 251, 0.88);
+    backdrop-filter: saturate(180%) blur(22px);
+    -webkit-backdrop-filter: saturate(180%) blur(22px);
+    border-top: 0.5px solid var(--w-border);
+  }
+  html.dark .m-tabbar {
+    background: rgba(24, 24, 27, 0.88);
+  }
+  .m-tab {
+    position: relative;
+    border: 0;
+    background: transparent;
+    color: var(--w-text-3);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    padding: 3px 0;
+    font-size: 10px;
+    font-weight: 500;
+    cursor: pointer;
+    font-family: inherit;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .m-tab.active {
+    color: var(--w-blue);
+  }
+  .m-tab-dot {
+    position: absolute;
+    top: 1px;
+    right: calc(50% - 14px);
+    width: 6.5px;
+    height: 6.5px;
+    border-radius: 50%;
+    background: var(--w-green-bar);
+  }
+  .m-tab-dot.warn {
+    background: var(--w-orange-bar);
+  }
+  .m-tab-dot.down {
+    background: var(--w-red-bar);
+  }
+
+  /* 4. Native iOS Bottom Sheet */
+  .m-sheet-bg {
+    display: flex;
+    position: fixed;
+    inset: 0;
+    z-index: 70;
+    background: rgba(0, 0, 0, 0.48);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    align-items: flex-end;
+    justify-content: center;
+  }
+  .m-sheet {
+    width: 100%;
+    max-width: 520px;
+    background: var(--w-card);
+    border-top: 0.5px solid var(--w-border-strong);
+    border-radius: 22px 22px 0 0;
+    padding: 10px 16px calc(22px + env(safe-area-inset-bottom));
+    box-shadow: 0 -16px 44px rgba(0, 0, 0, 0.32);
+  }
+  .m-sheet-handle {
+    width: 36px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--w-text-3);
+    opacity: 0.35;
+    margin: 0 auto 12px;
+  }
+  .m-sheet-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 14.5px;
+    font-weight: 650;
+    margin-bottom: 12px;
+    color: var(--w-text);
+  }
+  .m-sheet-row {
+    width: 100%;
+    border: 0.5px solid var(--w-border);
+    background: var(--w-card-sub);
+    color: var(--w-text);
+    border-radius: 12px;
+    padding: 10px 12px;
+    margin-bottom: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    cursor: pointer;
+    font-family: inherit;
+    text-align: left;
+  }
+  .m-sheet-row.active {
+    border-color: var(--w-blue);
+    background: var(--w-blue-soft);
+  }
+  .m-sheet-host-name {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .m-sheet-sub {
+    font-size: 10.5px;
+    color: var(--w-text-2);
+    margin-top: 2px;
+    padding-left: 12px;
+  }
+  .m-sheet-pct {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--w-text-2);
+  }
+  .m-sheet-pref {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--w-card-sub);
+    border: 0.5px solid var(--w-border);
+    margin-bottom: 8px;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .m-sheet-foot {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    margin-top: 10px;
+    font-size: 11px;
+    color: var(--w-text-3);
+  }
+
+  .toast {
+    right: auto;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: calc(70px + env(safe-area-inset-bottom));
+    white-space: nowrap;
+  }
 }

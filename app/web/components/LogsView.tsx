@@ -255,8 +255,8 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
             const col = isErr ? 'var(--w-red)' : isWarn ? 'var(--w-orange)' : 'var(--w-text-2)';
             return (
               <div className="log-r" key={`${r.ts}_${i}`}>
-                <span style={{ color: 'var(--w-text-3)' }}>{fmtLogTs(r.ts)}</span>
-                <span style={{ fontWeight: 600, color: col }}>{r.level.toUpperCase().slice(0, 5)}</span>
+                <span className="l-ts" style={{ color: 'var(--w-text-3)' }}>{fmtLogTs(r.ts)}</span>
+                <span className="l-lvl" style={{ fontWeight: 600, color: col }}>{r.level.toUpperCase().slice(0, 5)}</span>
                 <span
                   className="l-svc"
                   style={{ color: 'var(--w-text-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
@@ -264,7 +264,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
                 >
                   {r.service}
                 </span>
-                <span style={{ wordBreak: 'break-word' }}>{r.msg}</span>
+                <span className="l-msg" style={{ wordBreak: 'break-word' }}>{r.msg}</span>
               </div>
             );
           })

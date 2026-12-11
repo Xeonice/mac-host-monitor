@@ -253,6 +253,7 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
   const [extraEvents, setExtraEvents] = useState<Array<{ ts: string; title: string; ch: string; sev: 'up' | 'down' }>>([]);
 
   const [showNodeModal, setShowNodeModal] = useState(false);
+  const [showHostSheet, setShowHostSheet] = useState(false);
   const [toast, setToast] = useState('');
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
@@ -375,6 +376,21 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
   return (
     <div ref={frameRef} className="app-frame">
       <div className="app-layout">
+        {/* Compact Mobile Top Bar inside Preview (hidden on desktop > 880px) */}
+        <header className="pm-topbar">
+          <button type="button" className="pm-host-btn" onClick={() => setShowHostSheet(true)}>
+            <span className="sdot up" />
+            <span className="ellip">{h.name}</span>
+            <span className="pm-host-cpu tnum">{Math.round(h.cpu)}%</span>
+            <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+              <path d="M3 4.5 6 7.5l3-3" />
+            </svg>
+          </button>
+          <button type="button" className="pm-add-btn" onClick={() => setShowNodeModal(true)}>
+            {c.addNode}
+          </button>
+        </header>
+
         <aside className="sidebar">
           <div>
             <div className="sb-brand">
@@ -490,14 +506,14 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
         <main ref={mainRef} className={`w-main ${tab === 'containers' || tab === 'logs' ? 'locked' : ''}`}>
           {tab === 'perf' && (
             <div>
-              <div className="w-toolbar">
-                <div>
+              <div className="w-toolbar perf-toolbar">
+                <div className="perf-title-block">
                   <div className="w-page-title">{c.perf.title}</div>
                   <div className="w-page-sub tnum">
                     {h.chip} ({h.cores}) · {h.ram} GB {c.perf.unifiedMem} · {h.os} · {c.perf.uptimePrefix} {h.uptime[locale]}
                   </div>
                 </div>
-                <div className="w-toolbar-right">
+                <div className="w-toolbar-right perf-controls">
                   <span className="w-live-lbl">
                     <span className="sdot up" />
                     {c.perf.live2s}
@@ -1007,21 +1023,21 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
                     <div className="tbl-body tnum">
                       {sortedContainers.map((row) => (
                         <div key={row.name} className="tbl-row tbl-grid-c">
-                          <div className="tbl-cell ellip" title={row.name}>
+                          <div className="tbl-cell ellip c-name" title={row.name}>
                             <strong>{row.name}</strong>
                           </div>
-                          <div className="tbl-cell">
+                          <div className="tbl-cell c-cat">
                             <span className="pill-tag">{row.cat}</span>
                           </div>
-                          <div className="tbl-cell">
+                          <div className="tbl-cell c-status">
                             <span className="tbl-status">
                               <span className="sdot up" />
                               {row.status}
                             </span>
                           </div>
-                          <div className="tbl-cell">{row.cpu.toFixed(2)}%</div>
-                          <div className="tbl-cell">{row.mem} MB</div>
-                          <div className="tbl-cell right">
+                          <div className="tbl-cell c-cpu">{row.cpu.toFixed(2)}%</div>
+                          <div className="tbl-cell c-mem">{row.mem} MB</div>
+                          <div className="tbl-cell right c-log">
                             <button type="button" className="w-btn link flush-r" onClick={() => jumpToLogs(row.svc)}>
                               {c.containers.view}
                             </button>
@@ -1055,17 +1071,17 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
                     <div className="tbl-body tnum">
                       {sortedProcesses.map((p) => (
                         <div key={p.pid} className="tbl-row tbl-grid-p">
-                          <div className="tbl-cell mono" style={{ color: 'var(--w-text-3)' }}>
+                          <div className="tbl-cell mono p-pid" style={{ color: 'var(--w-text-3)' }}>
                             {p.pid}
                           </div>
-                          <div className="tbl-cell ellip">
+                          <div className="tbl-cell ellip p-name">
                             <strong>{p.name}</strong>
                           </div>
-                          <div className="tbl-cell">{p.cpu.toFixed(1)}%</div>
-                          <div className="tbl-cell">
+                          <div className="tbl-cell p-cpu">{p.cpu.toFixed(1)}%</div>
+                          <div className="tbl-cell p-mem">
                             {p.rssMb} MB ({p.memPct}%)
                           </div>
-                          <div className="tbl-cell mono ellip" style={{ color: 'var(--w-text-2)', fontSize: 10.5 }} title={p.args}>
+                          <div className="tbl-cell mono ellip p-cmd" style={{ color: 'var(--w-text-2)', fontSize: 10.5 }} title={p.args}>
                             {p.args}
                           </div>
                         </div>
@@ -1153,8 +1169,9 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
                 ) : (
                   filteredLogs.map((r, idx) => (
                     <div key={`${r.ts}_${idx}`} className="log-r">
-                      <span style={{ color: 'var(--w-text-3)' }}>{r.ts}</span>
+                      <span className="l-ts" style={{ color: 'var(--w-text-3)' }}>{r.ts}</span>
                       <span
+                        className="l-lvl"
                         style={{
                           fontWeight: 600,
                           color: r.lvl === 'ERROR' ? 'var(--w-red)' : r.lvl === 'WARN' ? 'var(--w-orange)' : 'var(--w-text-2)',
@@ -1162,10 +1179,10 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
                       >
                         {r.lvl}
                       </span>
-                      <span className="ellip" style={{ color: 'var(--w-text-2)' }}>
+                      <span className="ellip l-svc" style={{ color: 'var(--w-text-2)' }}>
                         {r.svc}
                       </span>
-                      <span style={{ wordBreak: 'break-word' }}>{r.msg}</span>
+                      <span className="l-msg" style={{ wordBreak: 'break-word' }}>{r.msg}</span>
                     </div>
                   ))
                 )}
@@ -1302,7 +1319,81 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
             </div>
           )}
         </main>
+
+        {/* Compact Mobile Bottom Tab Bar inside Preview (hidden on desktop > 880px) */}
+        <nav className="pm-tabbar" aria-label={c.views}>
+          <button type="button" className={`pm-tab ${tab === 'perf' ? 'active' : ''}`} onClick={() => setTab('perf')}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round"><path d="M3 12h4l3-7 4 14 3-7h4" /></svg>
+            <span>{c.perfShort}</span>
+          </button>
+          <button type="button" className={`pm-tab ${tab === 'services' ? 'active' : ''}`} onClick={() => setTab('services')}>
+            <span className="pm-tab-dot" />
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round"><circle cx="12" cy="12" r="9" /><path d="m9 12 2 2 4-4" /></svg>
+            <span>{c.servicesShort}</span>
+          </button>
+          <button type="button" className={`pm-tab ${tab === 'containers' ? 'active' : ''}`} onClick={() => setTab('containers')}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round"><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /></svg>
+            <span>{c.containersShort}</span>
+          </button>
+          <button type="button" className={`pm-tab ${tab === 'logs' ? 'active' : ''}`} onClick={() => setTab('logs')}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round"><path d="M4 6h16M4 12h12M4 18h8" /></svg>
+            <span>{c.logsShort}</span>
+          </button>
+          <button type="button" className={`pm-tab ${tab === 'alerts' ? 'active' : ''}`} onClick={() => setTab('alerts')}>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" /><path d="M13.73 21a2 2 0 0 1-3.46 0" /></svg>
+            <span>{c.alertsShort}</span>
+          </button>
+        </nav>
       </div>
+
+      {showHostSheet && (
+        <div
+          className="w-modal-bg open"
+          style={{ alignItems: 'flex-end', padding: 0 }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowHostSheet(false);
+          }}
+        >
+          <div className="pm-sheet">
+            <div className="pm-sheet-handle" />
+            <div className="w-modal-top">
+              <strong>{c.switchHost}</strong>
+              <button
+                type="button"
+                className="w-btn link"
+                onClick={() => {
+                  setShowHostSheet(false);
+                  setShowNodeModal(true);
+                }}
+              >
+                {c.addNode}
+              </button>
+            </div>
+            {HOSTS.map((item, i) => (
+              <button
+                key={item.name}
+                type="button"
+                className={`pm-sheet-row ${hostIdx === i ? 'active' : ''}`}
+                onClick={() => {
+                  setHostIdx(i);
+                  setShowHostSheet(false);
+                }}
+              >
+                <div>
+                  <div className="host-name-row">
+                    <span className="sdot up" />
+                    {item.name}
+                  </div>
+                  <div className="host-sub">
+                    {item.chip} · {item.ram} GB
+                  </div>
+                </div>
+                <span className="tnum host-pct">{Math.round(item.cpu)}%</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
 
       {showNodeModal && (
         <div

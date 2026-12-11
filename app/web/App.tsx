@@ -35,6 +35,7 @@ export const App: React.FC = () => {
   const [logTargetService, setLogTargetService] = useState('all');
   const [toast, setToast] = useState('');
   const [showNodeWizard, setShowNodeWizard] = useState(false);
+  const [mobileSheet, setMobileSheet] = useState<'host' | 'more' | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -107,9 +108,76 @@ export const App: React.FC = () => {
   const svcWarn = services.filter((s) => s.status === 'warn').length;
   const svcDown = services.filter((s) => s.status === 'down').length;
   const badgeCls = svcDown ? 'down' : svcWarn ? 'warn' : '';
+  const hostItems = hosts.length
+    ? hosts
+    : [
+        {
+          id: 'local',
+          name: overview?.host.name || 'local-host',
+          host: '127.0.0.1',
+          port: '45876',
+          status: 'up',
+          isLocal: true,
+          info: {},
+        },
+      ];
+  const activeHostObj = hostItems.find((h) => h.name === selectedHost) || hostItems[0];
+  const endpointHost =
+    window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost'
+      ? overview?.host.meta.tailscaleIp || window.location.hostname
+      : window.location.hostname;
 
   return (
     <div className="app-layout">
+      {/* Compact Mobile Top Bar (hidden on desktop > 900px) */}
+      <header className="m-topbar">
+        <button
+          type="button"
+          className="m-host-btn"
+          onClick={() => setMobileSheet('host')}
+          aria-label={t.sidebar.switchHost}
+        >
+          <span className={`sdot ${activeHostObj?.status === 'up' ? 'up' : 'down'}`} />
+          <span className="m-host-name">{activeHostObj?.name || 'Host Monitor'}</span>
+          {overview && <span className="m-host-cpu tnum">{Math.round(overview.cpu.pct)}%</span>}
+          <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+            <path d="M3 4.5 6 7.5l3-3" />
+          </svg>
+        </button>
+
+        <div className="m-top-actions">
+          <button
+            type="button"
+            className="m-ico-btn"
+            aria-label={dark ? t.sidebar.light : t.sidebar.dark}
+            onClick={() => setDark((d) => !d)}
+          >
+            {dark ? (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+              </svg>
+            ) : (
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              </svg>
+            )}
+          </button>
+          <button
+            type="button"
+            className="m-ico-btn"
+            aria-label={t.sidebar.preferences}
+            onClick={() => setMobileSheet('more')}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <circle cx="5" cy="12" r="1.8" />
+              <circle cx="12" cy="12" r="1.8" />
+              <circle cx="19" cy="12" r="1.8" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
       <aside className="sidebar">
         <div>
           {/* Clean Apple-style Brand Header (no decorative traffic light dots) */}
@@ -134,20 +202,7 @@ export const App: React.FC = () => {
               {t.sidebar.addNode}
             </button>
           </div>
-          {(hosts.length
-            ? hosts
-            : [
-                {
-                  id: 'local',
-                  name: overview?.host.name || 'local-host',
-                  host: '127.0.0.1',
-                  port: '45876',
-                  status: 'up',
-                  isLocal: true,
-                  info: {},
-                },
-              ]
-          ).map((h) => (
+          {hostItems.map((h) => (
             <button
               key={h.id}
               className={`host-item ${(selectedHost || h.name) === h.name ? 'active' : ''}`}
@@ -306,6 +361,150 @@ export const App: React.FC = () => {
           {tab === 'alerts' && <AlertsView onToast={showToast} />}
         </div>
       </main>
+
+      {/* Native iOS Frosted Bottom Tab Bar (hidden on desktop > 900px) */}
+      <nav className="m-tabbar" aria-label={t.sidebar.views}>
+        <button type="button" className={`m-tab ${tab === 'perf' ? 'active' : ''}`} onClick={() => setTab('perf')}>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
+            <path d="M3 12h4l3-7 4 14 3-7h4" />
+          </svg>
+          <span>{t.sidebar.perfShort}</span>
+        </button>
+
+        <button type="button" className={`m-tab ${tab === 'services' ? 'active' : ''}`} onClick={() => setTab('services')}>
+          {services.length > 0 && <span className={`m-tab-dot ${badgeCls || 'up'}`} />}
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
+            <circle cx="12" cy="12" r="9" />
+            <path d="m9 12 2 2 4-4" />
+          </svg>
+          <span>{t.sidebar.servicesShort}</span>
+        </button>
+
+        <button type="button" className={`m-tab ${tab === 'containers' ? 'active' : ''}`} onClick={() => setTab('containers')}>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
+            <rect x="3" y="4" width="18" height="7" rx="2" />
+            <rect x="3" y="13" width="18" height="7" rx="2" />
+          </svg>
+          <span>{t.sidebar.containersShort}</span>
+        </button>
+
+        <button type="button" className={`m-tab ${tab === 'logs' ? 'active' : ''}`} onClick={() => setTab('logs')}>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
+            <path d="M4 6h16M4 12h12M4 18h8" />
+          </svg>
+          <span>{t.sidebar.logsShort}</span>
+        </button>
+
+        <button type="button" className={`m-tab ${tab === 'alerts' ? 'active' : ''}`} onClick={() => setTab('alerts')}>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
+            <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+            <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+          </svg>
+          <span>{t.sidebar.alertsShort}</span>
+        </button>
+      </nav>
+
+      {/* Mobile Bottom Sheet: Host Switcher / Preferences */}
+      {mobileSheet && (
+        <div
+          className="m-sheet-bg"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setMobileSheet(null);
+          }}
+        >
+          <div className="m-sheet" role="dialog" aria-modal="true">
+            <div className="m-sheet-handle" />
+            {mobileSheet === 'host' ? (
+              <>
+                <div className="m-sheet-hdr">
+                  <span>{t.sidebar.switchHost}</span>
+                  <button
+                    type="button"
+                    className="btn link"
+                    onClick={() => {
+                      setMobileSheet(null);
+                      setShowNodeWizard(true);
+                    }}
+                  >
+                    {t.sidebar.addNode}
+                  </button>
+                </div>
+                {hostItems.map((h) => (
+                  <button
+                    key={h.id}
+                    type="button"
+                    className={`m-sheet-row ${(selectedHost || h.name) === h.name ? 'active' : ''}`}
+                    onClick={() => {
+                      setSelectedHost(h.name);
+                      setMobileSheet(null);
+                    }}
+                  >
+                    <div>
+                      <div className="m-sheet-host-name">
+                        <span className={`sdot ${h.status === 'up' ? 'up' : 'down'}`} />
+                        {h.name}
+                      </div>
+                      <div className="m-sheet-sub">
+                        {h.isLocal
+                          ? `${overview?.host.meta.chip || 'macOS'} · ${overview?.memory.totalGb || '—'} GB · ${overview?.host.meta.osVersion || ''}`
+                          : `${h.host}:${h.port}`}
+                      </div>
+                    </div>
+                    {(selectedHost || h.name) === h.name && overview && (
+                      <span className="tnum m-sheet-pct">{Math.round(overview.cpu.pct)}%</span>
+                    )}
+                  </button>
+                ))}
+              </>
+            ) : (
+              <>
+                <div className="m-sheet-hdr">
+                  <span>{t.sidebar.preferences}</span>
+                  <button type="button" className="btn link" onClick={() => setMobileSheet(null)}>
+                    {t.sidebar.done}
+                  </button>
+                </div>
+                <div className="m-sheet-pref">
+                  <span>{t.sidebar.appearance}</span>
+                  <div className="seg sm">
+                    <button type="button" className={!dark ? 'active' : ''} onClick={() => setDark(false)}>
+                      {t.sidebar.light}
+                    </button>
+                    <button type="button" className={dark ? 'active' : ''} onClick={() => setDark(true)}>
+                      {t.sidebar.dark}
+                    </button>
+                  </div>
+                </div>
+                <div className="m-sheet-pref">
+                  <span>{t.sidebar.language}</span>
+                  <div className="seg sm">
+                    {(
+                      [
+                        ['zh', '中文'],
+                        ['en', 'EN'],
+                        ['ja', '日本語'],
+                      ] as Array<[Locale, string]>
+                    ).map(([k, lbl]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        className={locale === k ? 'active' : ''}
+                        onClick={() => setLocale(k)}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="m-sheet-foot mono">
+                  <span className="sdot up" />
+                  <span>{endpointHost}</span>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {showNodeWizard && (
         <NodeWizardModal onClose={() => setShowNodeWizard(false)} onToast={showToast} />

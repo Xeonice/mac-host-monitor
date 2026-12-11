@@ -482,21 +482,21 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
                 const isUp = c.status.toLowerCase().startsWith('up');
                 return (
                   <div className="tbl-row tbl-grid-containers" key={c.id}>
-                    <div className="tbl-cell ellip" title={info.display}>
+                    <div className="tbl-cell ellip c-name" title={info.display}>
                       <strong>{info.display}</strong>
                     </div>
-                    <div className="tbl-cell">
+                    <div className="tbl-cell c-cat">
                       <span className="pill-tag">{info.category}</span>
                     </div>
-                    <div className="tbl-cell">
+                    <div className="tbl-cell c-status">
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' }}>
                         <span className={`sdot ${isUp ? 'up' : 'down'}`} />
                         <span style={{ color: 'var(--w-text-2)' }}>{c.status}</span>
                       </span>
                     </div>
-                    <div className="tbl-cell">{c.cpu.toFixed(2)}%</div>
-                    <div className="tbl-cell">{fmtMemMb(c.memory)}</div>
-                    <div className="tbl-cell right">
+                    <div className="tbl-cell c-cpu">{c.cpu.toFixed(2)}%</div>
+                    <div className="tbl-cell c-mem">{fmtMemMb(c.memory)}</div>
+                    <div className="tbl-cell right c-log">
                       <button className="btn link flush-r" onClick={() => onJumpLogs(info.logSvc)}>
                         {cv.view}
                       </button>
@@ -510,17 +510,17 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
           ) : sortedProcesses.length > 0 ? (
             sortedProcesses.map((p) => (
               <div className="tbl-row tbl-grid-processes" key={p.pid}>
-                <div className="tbl-cell mono" style={{ color: 'var(--w-text-3)' }}>
+                <div className="tbl-cell mono p-pid" style={{ color: 'var(--w-text-3)' }}>
                   {p.pid}
                 </div>
-                <div className="tbl-cell ellip" title={p.name}>
+                <div className="tbl-cell ellip p-name" title={p.name}>
                   <strong>{p.name}</strong>
                 </div>
-                <div className="tbl-cell">{p.cpu.toFixed(1)}%</div>
-                <div className="tbl-cell">
+                <div className="tbl-cell p-cpu">{p.cpu.toFixed(1)}%</div>
+                <div className="tbl-cell p-mem">
                   {fmtMemMb(p.rssMb)} ({p.memPct.toFixed(1)}%)
                 </div>
-                <div className="tbl-cell mono ellip" style={{ color: 'var(--w-text-2)', fontSize: 11 }} title={p.args}>
+                <div className="tbl-cell mono ellip p-cmd" style={{ color: 'var(--w-text-2)', fontSize: 11 }} title={p.args}>
                   {p.args}
                 </div>
               </div>
