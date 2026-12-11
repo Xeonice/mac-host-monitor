@@ -49,12 +49,42 @@ resolve_bin() {
   return 1
 }
 
+node_meets_min() {
+  local bin="$1"
+  [[ -n "$bin" && -x "$bin" ]] || return 1
+  "$bin" -e 'const [maj, min] = process.versions.node.split(".").map(Number); process.exit(maj > 22 || (maj === 22 && min >= 18) ? 0 : 1);' >/dev/null 2>&1
+}
+
 resolve_stable_node() {
-  if [[ -n "${NODE_BIN:-}" && -x "$NODE_BIN" ]]; then
-    echo "$NODE_BIN"
-    return 0
+  local candidates=()
+  [[ -n "${NODE_BIN:-}" ]] && candidates+=("$NODE_BIN")
+  candidates+=(
+    "${BREW_PREFIX}/bin/node"
+    "/opt/homebrew/bin/node"
+    "/usr/local/bin/node"
+    "$HOME/.local/share/fnm/aliases/default/bin/node"
+  )
+  # Include stable fnm / nvm version paths (newest first), excluding ephemeral fnm_multishells
+  for p in \
+    "$HOME"/.local/share/fnm/node-versions/v2[2-9]*/installation/bin/node \
+    "$HOME"/.nvm/versions/node/v2[2-9]*/bin/node; do
+    [[ -x "$p" ]] && candidates+=("$p")
+  done
+  local cur_node
+  cur_node="$(command -v node 2>/dev/null || true)"
+  if [[ -n "$cur_node" && "$cur_node" != *"fnm_multishells"* ]]; then
+    candidates+=("$cur_node")
   fi
-  for p in "${BREW_PREFIX}/bin/node" "/opt/homebrew/bin/node" "/usr/local/bin/node" "$(command -v node 2>/dev/null || true)"; do
+
+  # Prefer first stable binary meeting Node >= 22.18
+  for p in "${candidates[@]}"; do
+    if [[ -n "$p" && -x "$p" && "$p" != *"fnm_multishells"* ]] && node_meets_min "$p"; then
+      echo "$p"
+      return 0
+    fi
+  done
+  # Fallback to first stable binary so require_bins reports its actual version
+  for p in "${candidates[@]}"; do
     if [[ -n "$p" && -x "$p" && "$p" != *"fnm_multishells"* ]]; then
       echo "$p"
       return 0
@@ -101,8 +131,8 @@ NODE_BIN_RESOLVED="$(resolve_stable_node || true)"
 
 require_bins() {
   local missing=()
-  [[ -z "$BESZEL_BIN" ]] && missing+=("beszel")
-  [[ -z "$BESZEL_AGENT_BIN" ]] && missing+=("beszel-agent")
+  [[ -z "$BESZEL_BIN" ]] && missing+=("beszel (brew install beszel)")
+  [[ -z "$BESZEL_AGENT_BIN" ]] && missing+=("beszel-agent (brew install beszel-agent)")
   [[ -z "$VICTORIALOGS_BIN" ]] && missing+=("victoria-logs (brew install victorialogs)")
   [[ -z "$VECTOR_BIN" ]] && missing+=("vector (brew install vectordotdev/brew/vector)")
   [[ -z "$NODE_BIN_RESOLVED" ]] && missing+=("node >= 22.18 (brew install node)")
@@ -113,10 +143,8 @@ require_bins() {
     exit 1
   fi
 
-  local node_major
-  node_major="$("$NODE_BIN_RESOLVED" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
-  if (( node_major < 22 )); then
-    echo "当前 Node 版本过低（$("$NODE_BIN_RESOLVED" -v)），需要 Node >= 22.18（内置 node:sqlite）。" >&2
+  if ! node_meets_min "$NODE_BIN_RESOLVED"; then
+    echo "当前 Node 版本过低（$("$NODE_BIN_RESOLVED" -v 2>/dev/null || echo unknown)），需要 Node >= 22.18（内置 node:sqlite）。" >&2
     exit 1
   fi
 
@@ -275,6 +303,7 @@ EOF
   <key>ProgramArguments</key>
   <array>
     <string>${NODE_BIN_RESOLVED}</string>
+    <string>--no-warnings=ExperimentalWarning</string>
     <string>${APP_RUNTIME_DIR}/server.mjs</string>
   </array>
   <key>WorkingDirectory</key>
@@ -470,9 +499,14 @@ PY
   return 0
 }
 
-# 全新 Mac 首次部署时，自动为本机 Beszel 注册初始本机节点，免去手动访问 :8090 点配
+# 全新 Mac 首次部署时，自动为本机 Beszel 创建管理员用户并注册初始本机节点，免去手动访问 :8090 点配
 bootstrap_beszel_local_host() {
   local db_path="$DATA_ROOT/beszel/data.db"
+
+  for _ in $(seq 1 25); do
+    curl -fsS "http://${BESZEL_HTTP}/api/health" >/dev/null 2>&1 && break
+    sleep 0.4
+  done
   [[ ! -f "$db_path" ]] && return 0
 
   local sys_count
@@ -497,40 +531,82 @@ PY
   local admin_pass=""
 
   if [[ -f "$admin_env" ]]; then
+    admin_email="$(grep -E '^BESZEL_ADMIN_EMAIL=' "$admin_env" | head -n 1 | cut -d'=' -f2- || true)"
     admin_pass="$(grep -E '^BESZEL_ADMIN_PASS=' "$admin_env" | head -n 1 | cut -d'=' -f2- || true)"
   fi
+  admin_email="${admin_email:-admin@localhost.local}"
   if [[ -z "$admin_pass" ]]; then
     admin_pass="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
     printf 'BESZEL_ADMIN_EMAIL=%s\nBESZEL_ADMIN_PASS=%s\n' "$admin_email" "$admin_pass" > "$admin_env"
     chmod 600 "$admin_env"
   fi
 
-  "$BESZEL_BIN" superuser upsert "$admin_email" "$admin_pass" --dir="$DATA_ROOT/beszel" >/dev/null 2>&1 || return 0
-
-  for _ in $(seq 1 20); do
-    curl -fsS "http://${BESZEL_HTTP}/api/health" >/dev/null 2>&1 && break
-    sleep 0.4
-  done
+  "$BESZEL_BIN" superuser upsert "$admin_email" "$admin_pass" --dir="$DATA_ROOT/beszel" >/dev/null 2>&1 || true
 
   python3 - "http://${BESZEL_HTTP}" "$admin_email" "$admin_pass" "$host_name" <<'PY'
-import json, sys, urllib.request
+import json, sys, urllib.error, urllib.request
+
 base, email, pw, host_name = sys.argv[1:5]
+
+def api_req(method, path, body=None, token=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = token
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=8) as r:
+        return json.loads(r.read().decode("utf-8"))
+
 try:
-    req = urllib.request.Request(
-        f"{base}/api/collections/_superusers/auth-with-password",
-        data=json.dumps({"identity": email, "password": pw}).encode(),
-        headers={"Content-Type": "application/json"},
+    auth = api_req("POST", "/api/collections/_superusers/auth-with-password", {"identity": email, "password": pw})
+    token = auth["token"]
+
+    # Beszel >= 0.9 / 0.21 requires a non-empty `users` relation on `systems`
+    users_res = api_req("GET", "/api/collections/users/records?perPage=5", token=token)
+    items = users_res.get("items") or []
+    user_id = None
+    for u in items:
+        if u.get("role") == "admin":
+            user_id = u.get("id")
+            break
+    if not user_id and items:
+        user_id = items[0].get("id")
+
+    if not user_id:
+        created_user = api_req(
+            "POST",
+            "/api/collections/users/records",
+            {
+                "email": email,
+                "password": pw,
+                "passwordConfirm": pw,
+                "role": "admin",
+                "verified": True,
+                "emailVisibility": True,
+            },
+            token=token,
+        )
+        user_id = created_user["id"]
+
+    api_req(
+        "POST",
+        "/api/collections/systems/records",
+        {
+            "name": host_name,
+            "host": "127.0.0.1",
+            "port": "45876",
+            "users": [user_id],
+        },
+        token=token,
     )
-    with urllib.request.urlopen(req, timeout=5) as r:
-        token = json.loads(r.read())["token"]
-    req2 = urllib.request.Request(
-        f"{base}/api/collections/systems/records",
-        data=json.dumps({"name": host_name, "host": "127.0.0.1", "port": "45876"}).encode(),
-        headers={"Content-Type": "application/json", "Authorization": token},
-    )
-    with urllib.request.urlopen(req2, timeout=5) as r:
-        r.read()
     print(f"[OK] 已为全新节点自动注册 Beszel 本机系统：{host_name} (127.0.0.1:45876)")
+except urllib.error.HTTPError as e:
+    detail = ""
+    try:
+        detail = e.read().decode("utf-8", "replace").strip()
+    except Exception:
+        pass
+    print(f"[WARN] Beszel 自动注册失败（可手动访问 http://127.0.0.1:8090 添加）：HTTP {e.code} {detail}")
 except Exception as e:
     print(f"[WARN] Beszel 自动注册跳过（可手动访问 http://127.0.0.1:8090 添加）：{e}")
 PY
@@ -557,7 +633,7 @@ install_mhm_wrapper() {
   fi
   cat > "${bin_dir}/mhm" <<EOF
 #!/usr/bin/env bash
-exec "${NODE_BIN_RESOLVED}" "${APP_RUNTIME_DIR}/mhm.mjs" "\$@"
+exec "${NODE_BIN_RESOLVED}" --no-warnings=ExperimentalWarning "${APP_RUNTIME_DIR}/mhm.mjs" "\$@"
 EOF
   chmod 755 "${bin_dir}/mhm"
   echo "[OK] 已安装全局 CLI 命令：${bin_dir}/mhm"
@@ -792,6 +868,7 @@ usage() {
   restart           重启全部服务
   status            查看服务 PID、HTTP 健康状态与入口状态
   sync-key          将 Beszel Hub 公钥同步到 beszel-agent.env 并重启 Agent
+  bootstrap-beszel  补齐 Beszel 管理员用户与本机系统注册（适用于 systems 为空时）
   tunnel-on         启动 Cloudflare Tunnel LaunchAgent（需先配置 ~/.config/macmini-monitor/cloudflared.env）
   tunnel-off        停止 Cloudflare Tunnel LaunchAgent
   tailscale-on      开启 Tailscale Serve HTTPS 入口 (443 -> 127.0.0.1:${WEB_PORT})
@@ -807,7 +884,8 @@ case "${1:-}" in
   stop)          cmd_stop ;;
   restart)       cmd_stop; cmd_start ;;
   status)        cmd_status ;;
-  sync-key)      sync_beszel_key "true" && bootstrap_label "local.monitor.beszel-agent" && sleep 1 && cmd_status ;;
+  sync-key)         sync_beszel_key "true" && bootstrap_label "local.monitor.beszel-agent" && sleep 1 && cmd_status ;;
+  bootstrap-beszel) sync_beszel_key "false" || true; bootstrap_beszel_local_host; launchctl kickstart -k "gui/${UID_NUM}/local.monitor.beszel-agent" >/dev/null 2>&1 || true; sleep 1; cmd_status ;;
   tunnel-on)     cmd_tunnel_on ;;
   tunnel-off)    cmd_tunnel_off ;;
   tailscale-on)  cmd_tailscale_on ;;

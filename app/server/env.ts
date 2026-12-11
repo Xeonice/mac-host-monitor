@@ -60,8 +60,9 @@ export function getMonitorEnv(): Record<string, string> {
 export function getDefaultHostname(): string {
   const envName = (process.env.LOCAL_HOST_NAME || getMonitorEnv().LOCAL_HOST_NAME || '').trim();
   if (envName) return envName;
-  const raw = os.hostname().replace(/\.local$/i, '').trim();
-  return raw || 'local-mac';
+  const raw = os.hostname().trim();
+  const shortName = raw.split('.')[0]?.trim() || raw.replace(/\.local$/i, '').trim();
+  return shortName || 'local-mac';
 }
 
 export function findExecutable(candidates: string[]): string | null {

@@ -26,7 +26,7 @@ When the user asks to install Mac Host Monitor on a Mac:
    ```bash
    mhm doctor --json
    ```
-   Confirm `ok: true` and `endpoints.web.ok`, `endpoints.beszel.ok`, `endpoints.victorialogs.ok` are all `true`.
+   Confirm `ok: true`, `beszelSystems >= 1`, and `endpoints.web.ok`, `endpoints.beszel.ok`, `endpoints.victorialogs.ok` are all `true`.
 3. Immediately scan the host for services the user may want to monitor:
    ```bash
    mhm discover --unmonitored-only --json

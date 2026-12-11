@@ -15,7 +15,7 @@ Optional environment variables:
 - `MHM_HOST_NAME="my-mac"` — override the default hostname shown in the dashboard.
 - `MHM_INSTALL_DIR="$HOME/mac-host-monitor"` — override clone directory.
 
-The installer verifies macOS + Homebrew + Node >= 22.18, installs missing dependencies (`beszel`, `victorialogs`, `vector`, `node`, `pnpm`, and `macmon` on Apple Silicon), preserves any existing files under `~/.config/macmini-monitor/`, builds the web UI + server + global `mhm` CLI, and starts all LaunchAgents.
+The installer verifies macOS + Homebrew + Node >= 22.18, installs missing dependencies (`beszel`, `beszel-agent`, `victorialogs`, `vector`, `node`, `pnpm`, and `macmon` on Apple Silicon), preserves any existing files under `~/.config/macmini-monitor/`, builds the web UI + server + global `mhm` CLI, auto-registers the local Beszel node, and starts all LaunchAgents.
 
 ## Step 2: Verify Installation Health
 
@@ -23,7 +23,7 @@ The installer verifies macOS + Homebrew + Node >= 22.18, installs missing depend
 mhm doctor --json
 ```
 
-Verify that `ok` is `true` and `endpoints.web.ok`, `endpoints.beszel.ok`, and `endpoints.victorialogs.ok` are all `true`.
+Verify that `ok` is `true`, `beszelSystems >= 1`, and `endpoints.web.ok`, `endpoints.beszel.ok`, and `endpoints.victorialogs.ok` are all `true`.
 Local dashboard URL: `http://127.0.0.1:8095`.
 
 ## Step 3: Discover Local Services & Ask the User

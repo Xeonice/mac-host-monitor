@@ -17,6 +17,7 @@ import {
   getDefaultSearchPath,
 } from './env.js';
 import { discoverLocalServices, getNodeOnboardingInfo } from './discovery.js';
+import { listBeszelHosts } from './beszel.js';
 import { listLogHosts, listLogServices, queryLogs } from './logs.js';
 import {
   deleteDropinService,
@@ -312,14 +313,19 @@ export async function runDoctor() {
   ]);
 
   const dockerSocket = detectDockerSocket();
+  const beszelHosts = listBeszelHosts();
   const coreHealthy = webHealth.ok && beszelHealth.ok && vlHealth.ok;
   const issues: string[] = [];
-  if (!bins.beszel || !bins.beszelAgent) issues.push('Missing beszel / beszel-agent (brew install beszel)');
+  if (!bins.beszel) issues.push('Missing beszel (brew install beszel)');
+  if (!bins.beszelAgent) issues.push('Missing beszel-agent (brew install beszel-agent)');
   if (!bins.victoriaLogs) issues.push('Missing victoria-logs (brew install victorialogs)');
   if (!bins.vector) issues.push('Missing vector (brew install vectordotdev/brew/vector)');
   if (os.arch() === 'arm64' && !bins.macmon) issues.push('Recommended: brew install macmon for Apple Silicon GPU/power/fan telemetry');
   if (!webHealth.ok) issues.push('Web UI (127.0.0.1:8095) is not reachable');
   if (!beszelHealth.ok) issues.push('Beszel Hub (127.0.0.1:8090) is not reachable');
+  if (beszelHealth.ok && beszelHosts.length === 0) {
+    issues.push('Beszel has 0 registered systems — run ~/mac-host-monitor/scripts/manage.sh bootstrap-beszel');
+  }
   if (!vlHealth.ok) issues.push('VictoriaLogs (127.0.0.1:9428) is not reachable');
 
   return {
@@ -331,6 +337,7 @@ export async function runDoctor() {
     vectorDDir: VECTOR_D_DIR,
     dataDir: DATA_DIR,
     dockerSocket,
+    beszelSystems: beszelHosts.length,
     binaries: bins,
     launchAgents: agents,
     endpoints: {
@@ -816,7 +823,7 @@ async function main() {
     out(report, asJson, () => {
       console.log(`Host: ${report.host} (${report.platform})  Status: ${report.ok ? 'OK' : 'ISSUES FOUND'}`);
       console.log(`Endpoints: web=${report.endpoints.web.ok ? 'UP' : 'DOWN'}  beszel=${report.endpoints.beszel.ok ? 'UP' : 'DOWN'}  victorialogs=${report.endpoints.victorialogs.ok ? 'UP' : 'DOWN'}`);
-      console.log(`Docker Socket: ${report.dockerSocket || 'none'}`);
+      console.log(`Beszel Systems: ${report.beszelSystems}  Docker Socket: ${report.dockerSocket || 'none'}`);
       for (const a of report.launchAgents) {
         console.log(`  [${a.loaded ? 'LOADED' : 'OFF   '}] ${a.label}${a.pid ? ` (PID ${a.pid})` : ''}`);
       }
