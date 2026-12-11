@@ -15,6 +15,7 @@ import {
   expandHome,
   findExecutable,
   getDefaultSearchPath,
+  readEnvFile,
 } from './env.js';
 
 const execFileAsync = promisify(execFile);
@@ -318,10 +319,15 @@ async function checkHttp(
   url: string,
   timeoutMs = 3500,
   method = 'GET',
+  headers?: Record<string, string>,
 ): Promise<{ ok: boolean; status: number; ms: number; text: string }> {
   const t0 = Date.now();
   try {
-    const res = await fetch(url, { method, signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetch(url, {
+      method,
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
     const text = await res.text().catch(() => '');
     return { ok: res.ok, status: res.status, ms: Date.now() - t0, text };
   } catch {
@@ -538,7 +544,7 @@ async function collectSharedBatch(services: ServiceDef[]): Promise<SharedBatchCo
     ) || Boolean(dockerSocket);
   const needsTailscale = services.some((s) => s.type === 'tailscale');
   const needsLaunchd = services.some(
-    (s) => Array.isArray(s.checks) && s.checks.some((c) => c.type === 'launchd'),
+    (s) => Boolean(s.launchd_label) || (Array.isArray(s.checks) && s.checks.some((c) => c.type === 'launchd')),
   );
 
   await Promise.all([
@@ -852,62 +858,194 @@ async function runSingleProbe(
 
   if (type === 'hermes_health') {
     const layers: ProbeLayer[] = [];
-    const detailed = await checkHttp(def.url, 3000);
+
+    // 1. Optional LaunchAgent supervision check (Hermes v1.0+ uses ai.hermes.gateway)
+    let launchdOk = true;
+    if (def.launchd_label) {
+      const pid = ctx.launchctlLoaded.get(def.launchd_label);
+      if (pid && pid !== '-') {
+        layers.push({ text: `Launchd PID ${pid}`, state: 'ok' });
+      } else if (pid === '-') {
+        launchdOk = false;
+        layers.push({ text: `Launchd 未运行`, state: 'down' });
+      } else {
+        launchdOk = false;
+        layers.push({ text: `Launchd 未加载`, state: 'down' });
+      }
+    }
+
+    // 2. Load Bearer key from env file (never logged or persisted in config) for Hermes v1.0.2+ /health/detailed
+    let apiKey = (process.env.HERMES_API_SERVER_KEY || '').trim();
+    if (!apiKey) {
+      const envPath = expandHome(def.api_key_env_file || '~/.hermes/.env');
+      if (envPath && fs.existsSync(envPath)) {
+        const envMap = readEnvFile(envPath);
+        apiKey = (envMap.API_SERVER_KEY || '').trim();
+      }
+    }
+    const authHeaders = apiKey ? { Authorization: `Bearer ${apiKey}` } : undefined;
+    const detailed = await checkHttp(def.url, 3000, 'GET', authHeaders);
+
     let runtime: any = null;
+    let version = '';
+    let endpointOk = false;
+    let latencyMs = detailed.ms;
+
     if (detailed.ok) {
+      endpointOk = true;
       try {
         runtime = JSON.parse(detailed.text);
-        layers.push({ text: `/health/detailed 200`, state: 'ok' });
+        version = String(runtime?.version || runtime?.code_version || '').trim();
+        layers.push({
+          text: version ? `API /health/detailed v${version}` : `/health/detailed 200`,
+          state: 'ok',
+        });
       } catch {
         layers.push({ text: `/health/detailed 解析失败`, state: 'warn' });
       }
     } else {
-      const wh = def.fallback_webhook_url ? await checkHttp(def.fallback_webhook_url, 2500) : { ok: false, ms: 0 };
-      if (wh.ok) {
-        layers.push({ text: `Webhook :8644 OK`, state: 'ok' });
-      } else {
-        layers.push({ text: `Hermes 端口无响应`, state: 'down' });
+      // Fallback: check public /health on same origin (if /health/detailed returned 401) + webhook :8644 + state_file
+      let baseHealthUrl = '';
+      try {
+        const u = new URL(def.url);
+        baseHealthUrl = `${u.origin}/health`;
+      } catch {
+        baseHealthUrl = '';
       }
+      const [pubHealth, wh] = await Promise.all([
+        baseHealthUrl && detailed.status === 401 ? checkHttp(baseHealthUrl, 2500) : Promise.resolve({ ok: false, status: 0, ms: 0, text: '' }),
+        def.fallback_webhook_url ? checkHttp(def.fallback_webhook_url, 2500) : Promise.resolve({ ok: false, status: 0, ms: 0, text: '' }),
+      ]);
+
+      if (pubHealth.ok) {
+        endpointOk = true;
+        latencyMs = pubHealth.ms;
+        try {
+          const pubJson = JSON.parse(pubHealth.text);
+          version = String(pubJson?.version || '').trim();
+        } catch {
+          // ignore
+        }
+        layers.push({
+          text: version ? `API /health v${version} (detailed 401)` : `API /health 200 (detailed 401)`,
+          state: 'warn',
+        });
+      }
+      if (wh.ok) {
+        endpointOk = true;
+        if (!pubHealth.ok) latencyMs = wh.ms;
+        layers.push({ text: `Webhook :8644 OK`, state: 'ok' });
+      } else if (!pubHealth.ok) {
+        layers.push({
+          text: detailed.status === 401 ? `/health/detailed 401` : `Hermes 端口无响应`,
+          state: 'down',
+        });
+      }
+
       const stateFile = expandHome(def.state_file);
       if (stateFile && fs.existsSync(stateFile)) {
         try {
           runtime = JSON.parse(fs.readFileSync(stateFile, 'utf-8'));
+          if (!version) version = String(runtime?.code_version || '').trim();
         } catch {
           runtime = null;
         }
       }
     }
 
-    let status: 'up' | 'warn' | 'down' = detailed.ok || layers.some((l) => l.state === 'ok') ? 'up' : 'down';
+    let status: 'up' | 'warn' | 'down' = endpointOk && launchdOk ? 'up' : 'down';
     let summary = '正常';
+    if (!launchdOk) summary = 'LaunchAgent 未运行';
+    else if (!endpointOk) summary = 'Hermes 端口无响应';
 
+    // 3. Gateway runtime state
     if (runtime?.gateway_state && runtime.gateway_state !== 'running') {
       status = runtime.gateway_state === 'starting' ? 'warn' : 'down';
       summary = `gateway_state: ${runtime.gateway_state}`;
       layers.push({ text: `Gateway: ${runtime.gateway_state}`, state: status === 'warn' ? 'warn' : 'down' });
     }
 
-    const reqPlatforms: string[] = def.require_platforms || ['telegram', 'webhook'];
+    // 4. Hermes v1.0.2 readiness.checks (state_db, session_store, config, model, disk, gateway, background_queues)
+    const readinessChecks = runtime?.readiness?.checks;
+    if (readinessChecks && typeof readinessChecks === 'object') {
+      const entries = Object.entries(readinessChecks) as Array<[string, any]>;
+      const bad = entries.filter(([, v]) => String(v?.status || 'ok').toLowerCase() !== 'ok');
+      if (bad.length === 0 && entries.length > 0) {
+        layers.push({ text: `Readiness ${entries.length}/${entries.length}`, state: 'ok' });
+      } else {
+        const softKeys = new Set(['disk', 'background_queues']);
+        for (const [k, v] of bad) {
+          const stVal = String(v?.status || 'error');
+          const isWarnOnly = softKeys.has(k) || stVal === 'warn' || stVal === 'degraded';
+          layers.push({ text: `${k}: ${stVal}`, state: isWarnOnly ? 'warn' : 'down' });
+          if (isWarnOnly) {
+            if (status === 'up') {
+              status = 'warn';
+              summary = `自检降级: ${k} (${stVal})`;
+            }
+          } else {
+            status = 'down';
+            summary = `自检异常: ${k} (${stVal})`;
+          }
+        }
+      }
+    }
+
+    // 5. Required platform channels + needs_attention / retrying_since
+    const reqPlatforms: string[] = def.require_platforms || ['telegram', 'webhook', 'api_server'];
     const plats = runtime?.platforms || {};
     for (const p of reqPlatforms) {
-      const st = plats[p]?.state || 'unknown';
-      if (st === 'connected') {
+      const pObj = plats[p] || {};
+      const st = pObj.state || 'unknown';
+      const needsAttn = Boolean(pObj.needs_attention);
+      const retrying = Boolean(pObj.retrying_since);
+      const errMsg = pObj.error_message ? String(pObj.error_message).slice(0, 60) : '';
+
+      if (st === 'connected' && !needsAttn && !retrying) {
         layers.push({ text: `${p}: connected`, state: 'ok' });
-      } else if (st === 'connecting') {
-        if (status === 'up') status = 'warn';
-        summary = `${p} 连接中`;
+      } else if (st === 'connected' && (needsAttn || retrying)) {
+        if (status === 'up') {
+          status = 'warn';
+          summary = errMsg ? `${p}: ${errMsg}` : `${p} 需要关注`;
+        }
+        layers.push({ text: `${p}: attention`, state: 'warn' });
+      } else if (st === 'connecting' || retrying) {
+        if (status === 'up') {
+          status = 'warn';
+          summary = `${p} 连接中`;
+        }
         layers.push({ text: `${p}: connecting`, state: 'warn' });
       } else {
         status = 'down';
-        summary = `${p}: ${st}`;
+        summary = errMsg ? `${p}: ${st} (${errMsg})` : `${p}: ${st}`;
         layers.push({ text: `${p}: ${st}`, state: 'down' });
+      }
+    }
+
+    // 6. Heartbeat / state staleness detection (guards against wedged event loop or stale state file)
+    const staleSec = Number(def.heartbeat_stale_sec || 180);
+    const hbRaw = runtime?.last_heartbeat || runtime?.updated_at;
+    if (hbRaw) {
+      const hbMs = Date.parse(String(hbRaw));
+      if (Number.isFinite(hbMs)) {
+        const ageSec = Math.round((Date.now() - hbMs) / 1000);
+        if (ageSec > staleSec) {
+          if (status === 'up') {
+            status = 'warn';
+            summary = `心跳超时 (${ageSec}s)`;
+          }
+          layers.push({ text: `心跳停滞 ${ageSec}s`, state: 'warn' });
+        }
       }
     }
 
     return {
       status,
-      latencyMs: detailed.ms,
-      summary: status === 'up' ? `全部通道已连接 (${detailed.ms} ms)` : summary,
+      latencyMs,
+      summary:
+        status === 'up'
+          ? `${version ? `v${version} · ` : ''}全部通道已连接 (${latencyMs} ms)`
+          : summary,
       layers,
     };
   }
