@@ -313,35 +313,43 @@ export interface HostProcessInfo {
   args: string;
 }
 
-export async function sampleTopHostProcesses(limit = 30): Promise<HostProcessInfo[]> {
+function extractProcessName(args: string): string {
+  const macOsBin = args.match(/\/Contents\/MacOS\/([^/\n]+?)(?:\s+--|\s+-\S|\s+\/|$)/);
+  if (macOsBin?.[1]) {
+    return macOsBin[1].trim().slice(0, 64);
+  }
+  const firstTok = args.split(/\s+/)[0] || args;
+  return (firstTok.split('/').pop() || firstTok).replace(/:$/, '').slice(0, 64);
+}
+
+export async function sampleTopHostProcesses(): Promise<HostProcessInfo[]> {
   try {
-    const { stdout } = await execFileAsync('ps', ['-axo', 'pid=,pcpu=,pmem=,rss=,comm=,args='], {
-      maxBuffer: 4 * 1024 * 1024,
-      timeout: 3000,
+    const { stdout } = await execFileAsync('ps', ['-axo', 'pid=,pcpu=,pmem=,rss=,args='], {
+      maxBuffer: 16 * 1024 * 1024,
+      timeout: 4000,
     });
     const rows: HostProcessInfo[] = [];
     for (const line of stdout.split('\n')) {
       const t = line.trim();
       if (!t) continue;
-      const m = t.match(/^(\d+)\s+([\d.]+)\s+([\d.]+)\s+(\d+)\s+(\S+)\s*(.*)$/);
+      const m = t.match(/^(\d+)\s+([\d.]+)\s+([\d.]+)\s+(\d+)\s+(.*)$/);
       if (!m) continue;
       const pid = Number(m[1]);
       const cpu = Number(m[2]);
       const memPct = Number(m[3]);
       const rssKb = Number(m[4]);
-      const comm = m[5];
-      const args = (m[6] || comm).trim();
-      const baseName = comm.split('/').pop() || comm;
+      const args = (m[5] || '').trim();
+      if (!args) continue;
       rows.push({
         pid,
         cpu: Number(cpu.toFixed(1)),
         memPct: Number(memPct.toFixed(1)),
-        rssMb: Math.round(rssKb / 1024),
-        name: baseName,
+        rssMb: Number((rssKb / 1024).toFixed(1)),
+        name: extractProcessName(args),
         args: args.slice(0, 180),
       });
     }
-    return rows.slice(0, Math.max(limit * 4, 200));
+    return rows;
   } catch {
     return [];
   }
@@ -375,7 +383,7 @@ export async function listWorkloads(opts: {
 
   let processes: HostProcessInfo[] = [];
   if ((kind === 'all' || kind === 'processes') && (!target || target.isLocal)) {
-    processes = await sampleTopHostProcesses(limit);
+    processes = await sampleTopHostProcesses();
     if (q) {
       processes = processes.filter(
         (p) =>
@@ -384,7 +392,11 @@ export async function listWorkloads(opts: {
           String(p.pid) === q,
       );
     }
-    processes.sort((a, b) => (sortBy === 'memory' ? b.rssMb - a.rssMb : b.cpu - a.cpu));
+    processes.sort((a, b) =>
+      sortBy === 'memory'
+        ? b.rssMb - a.rssMb || b.cpu - a.cpu
+        : b.cpu - a.cpu || b.rssMb - a.rssMb,
+    );
   }
 
   return {

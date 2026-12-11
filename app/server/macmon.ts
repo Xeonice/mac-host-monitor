@@ -286,7 +286,10 @@ class LocalCollector {
 
   private async refreshProcesses() {
     try {
-      const { stdout } = await execFileAsync('ps', ['-axo', 'pid=,pcpu=,pmem=,rss=,args=', '-r']);
+      const { stdout } = await execFileAsync('ps', ['-axo', 'pid=,pcpu=,pmem=,rss=,args=', '-r'], {
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: 4000,
+      });
       const lines = stdout.trim().split('\n');
       const all: HostProcess[] = [];
       for (const line of lines) {
@@ -300,18 +303,18 @@ class LocalCollector {
         if (rssMb < 10 && cpu < 0.2) continue;
 
         let name = args;
-        const macOsBin = args.match(/\/Contents\/MacOS\/([^\s-][^/]*?)(?:\s+--|\s+-|$)/);
+        const macOsBin = args.match(/\/Contents\/MacOS\/([^/\n]+?)(?:\s+--|\s+-\S|\s+\/|$)/);
         if (macOsBin?.[1]) {
           name = macOsBin[1].trim();
         } else {
           const firstTok = args.split(/\s+/)[0] || args;
           name = firstTok.split('/').pop() || firstTok;
         }
-        all.push({ pid, cpu, memPct, rssMb, name: name.slice(0, 40), args: args.slice(0, 140) });
+        all.push({ pid, cpu, memPct, rssMb, name: name.slice(0, 48), args: args.slice(0, 140) });
       }
-      // Keep union of Top 35 by CPU and Top 35 by Memory so sorting by either metric is accurate
-      const topCpu = [...all].sort((a, b) => b.cpu - a.cpu).slice(0, 35);
-      const topMem = [...all].sort((a, b) => b.rssMb - a.rssMb).slice(0, 35);
+      // Keep union of Top 40 by CPU and Top 40 by Memory so sorting by either metric is accurate
+      const topCpu = [...all].sort((a, b) => b.cpu - a.cpu || b.rssMb - a.rssMb).slice(0, 40);
+      const topMem = [...all].sort((a, b) => b.rssMb - a.rssMb || b.cpu - a.cpu).slice(0, 40);
       const seen = new Set<number>();
       const merged: HostProcess[] = [];
       for (const p of [...topCpu, ...topMem]) {
