@@ -22,7 +22,12 @@ import {
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const RELEASE_CACHE_TTL_MS = 60 * 60 * 1000;
+const DEFAULT_RELEASE_CHECK_INTERVAL_MS = 2 * 60 * 1000;
+const RELEASE_CACHE_TTL_MS = (() => {
+  const raw = Number(process.env.MONITOR_RELEASE_CHECK_INTERVAL_MS || DEFAULT_RELEASE_CHECK_INTERVAL_MS);
+  if (!Number.isFinite(raw)) return DEFAULT_RELEASE_CHECK_INTERVAL_MS;
+  return Math.max(30_000, Math.min(3_600_000, Math.round(raw)));
+})();
 const UPDATER_LABEL = 'local.monitor.updater';
 const WEB_LABEL = 'local.monitor.web';
 const WEB_PORT = Number(process.env.PORT || 8095);
@@ -85,8 +90,25 @@ export interface UpdateJobState {
 
 interface ReleaseCacheFile {
   checkedAt: number;
+  etag?: string;
   release: ReleaseInfo | null;
 }
+
+interface FetchLatestOutcome {
+  status: number;
+  notModified: boolean;
+  etag: string;
+  release: ReleaseInfo | null;
+}
+
+export interface VersionStreamSnapshot {
+  boot: BuildMeta;
+  version: UpdateCheckResult | null;
+  job: UpdateJobState | null;
+}
+
+let inFlightFetch: Promise<FetchLatestOutcome> | null = null;
+let rateLimitResetMs = 0;
 
 interface UpdateLockFile {
   pid: number;
@@ -279,20 +301,35 @@ function githubHeaders(): Record<string, string> {
   return headers;
 }
 
-async function fetchReleaseByPath(apiPath: string): Promise<{ status: number; release: ReleaseInfo | null }> {
+async function fetchReleaseByPath(
+  apiPath: string,
+  opts?: { etag?: string },
+): Promise<FetchLatestOutcome> {
   const url = `https://api.github.com/repos/${REPO_SLUG}/${apiPath}`;
+  const headers = githubHeaders();
+  if (opts?.etag) {
+    headers['If-None-Match'] = opts.etag;
+  }
   const res = await fetch(url, {
-    headers: githubHeaders(),
+    headers,
     signal: AbortSignal.timeout(10_000),
   });
+  const responseEtag = res.headers.get('etag') || opts?.etag || '';
+  if (res.status === 304) {
+    return { status: 304, notModified: true, etag: responseEtag, release: null };
+  }
+  if ((res.status === 403 || res.status === 429) && res.headers.get('x-ratelimit-remaining') === '0') {
+    const resetSec = Number(res.headers.get('x-ratelimit-reset') || 0);
+    rateLimitResetMs = resetSec > 0 ? resetSec * 1000 + 2_000 : Date.now() + 5 * 60_000;
+  }
   if (res.status === 404) {
-    return { status: 404, release: null };
+    return { status: 404, notModified: false, etag: responseEtag, release: null };
   }
   if (!res.ok) {
     throw new Error(`GitHub API HTTP ${res.status}`);
   }
   const json = await res.json();
-  return { status: res.status, release: parseGitHubRelease(json) };
+  return { status: res.status, notModified: false, etag: responseEtag, release: parseGitHubRelease(json) };
 }
 
 function readReleaseCache(): ReleaseCacheFile | null {
@@ -307,62 +344,189 @@ function readReleaseCache(): ReleaseCacheFile | null {
   }
 }
 
-export async function checkForUpdates(opts: { force?: boolean } = {}): Promise<UpdateCheckResult> {
-  const current = getBuildMeta();
+export async function checkForUpdates(opts: {
+  force?: boolean;
+  currentOverride?: BuildMeta;
+} = {}): Promise<UpdateCheckResult> {
+  const current = opts.currentOverride || getBuildMeta();
   const cached = readReleaseCache();
   const now = Date.now();
 
-  if (!opts.force && cached && now - cached.checkedAt < RELEASE_CACHE_TTL_MS) {
-    const latest = cached.release;
+  const buildResult = (
+    ok: boolean,
+    checkedAtMs: number,
+    cachedFlag: boolean,
+    latest: ReleaseInfo | null,
+    error?: string,
+  ): UpdateCheckResult => {
     const updateAvailable = Boolean(latest && compareSemver(latest.version, current.version) > 0);
     return {
-      ok: true,
-      checkedAt: new Date(cached.checkedAt).toISOString(),
-      cached: true,
+      ok,
+      checkedAt: new Date(checkedAtMs).toISOString(),
+      cached: cachedFlag,
       repo: REPO_SLUG,
       releasesUrl: RELEASES_PAGE_URL,
       current,
       latest,
       updateAvailable,
+      ...(error ? { error } : {}),
     };
+  };
+
+  if (!opts.force && cached && now - cached.checkedAt < RELEASE_CACHE_TTL_MS) {
+    return buildResult(true, cached.checkedAt, true, cached.release);
+  }
+
+  if (!opts.force && rateLimitResetMs > now && cached) {
+    return buildResult(true, cached.checkedAt, true, cached.release);
   }
 
   try {
-    const { release: latest } = await fetchReleaseByPath('releases/latest');
+    const conditionalEtag = cached?.release ? cached.etag : undefined;
+    if (!inFlightFetch) {
+      inFlightFetch = fetchReleaseByPath('releases/latest', { etag: conditionalEtag }).finally(() => {
+        inFlightFetch = null;
+      });
+    }
+    const outcome = await inFlightFetch;
+    const latest = outcome.notModified ? (cached?.release ?? null) : outcome.release;
+    const nextEtag = outcome.etag || (outcome.notModified ? cached?.etag : undefined) || undefined;
+    const checkedMs = Date.now();
     try {
-      writeJsonAtomic(getReleaseCachePath(), { checkedAt: now, release: latest } satisfies ReleaseCacheFile);
+      writeJsonAtomic(getReleaseCachePath(), {
+        checkedAt: checkedMs,
+        ...(nextEtag ? { etag: nextEtag } : {}),
+        release: latest,
+      } satisfies ReleaseCacheFile);
     } catch {
       // non-fatal cache write error
     }
-    const updateAvailable = Boolean(latest && compareSemver(latest.version, current.version) > 0);
-    return {
-      ok: true,
-      checkedAt: new Date(now).toISOString(),
-      cached: false,
-      repo: REPO_SLUG,
-      releasesUrl: RELEASES_PAGE_URL,
-      current,
-      latest,
-      updateAvailable,
-    };
+    return buildResult(true, checkedMs, false, latest);
   } catch (err: any) {
     const fallbackLatest = cached?.release ?? null;
-    const updateAvailable = Boolean(
-      fallbackLatest && compareSemver(fallbackLatest.version, current.version) > 0,
+    return buildResult(
+      false,
+      cached ? cached.checkedAt : now,
+      Boolean(cached),
+      fallbackLatest,
+      err?.message || 'Failed to query GitHub Releases',
     );
-    return {
-      ok: false,
-      checkedAt: cached ? new Date(cached.checkedAt).toISOString() : new Date(now).toISOString(),
-      cached: Boolean(cached),
-      repo: REPO_SLUG,
-      releasesUrl: RELEASES_PAGE_URL,
-      current,
-      latest: fallbackLatest,
-      updateAvailable,
-      error: err?.message || 'Failed to query GitHub Releases',
-    };
   }
 }
+
+class ReleaseWatcher {
+  private bootMeta: BuildMeta | null = null;
+  private latestCheck: UpdateCheckResult | null = null;
+  private bootTimer: NodeJS.Timeout | null = null;
+  private pollTimer: NodeJS.Timeout | null = null;
+  private listeners = new Set<() => void>();
+  private lastReleaseSig = '';
+
+  start(bootMeta: BuildMeta): void {
+    this.stop();
+    this.bootMeta = bootMeta;
+
+    const cached = readReleaseCache();
+    if (cached) {
+      const latest = cached.release;
+      const updateAvailable = Boolean(latest && compareSemver(latest.version, bootMeta.version) > 0);
+      this.latestCheck = {
+        ok: true,
+        checkedAt: new Date(cached.checkedAt).toISOString(),
+        cached: true,
+        repo: REPO_SLUG,
+        releasesUrl: RELEASES_PAGE_URL,
+        current: bootMeta,
+        latest,
+        updateAvailable,
+      };
+      this.lastReleaseSig = this.releaseSignature(this.latestCheck);
+    }
+
+    if (process.env.DISABLE_RELEASE_WATCHER === '1') {
+      return;
+    }
+
+    this.bootTimer = setTimeout(() => {
+      this.bootTimer = null;
+      void this.refresh(false);
+    }, 3_000);
+    this.pollTimer = setInterval(() => {
+      void this.refresh(false);
+    }, RELEASE_CACHE_TTL_MS);
+  }
+
+  stop(): void {
+    if (this.bootTimer) {
+      clearTimeout(this.bootTimer);
+      this.bootTimer = null;
+    }
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  async refresh(force = false): Promise<UpdateCheckResult> {
+    const boot = this.bootMeta || getBuildMeta();
+    const res = await checkForUpdates({ force, currentOverride: boot });
+    this.recordCheck(res);
+    return res;
+  }
+
+  recordCheck(res: UpdateCheckResult): void {
+    const boot = this.bootMeta || res.current;
+    const normalized: UpdateCheckResult = {
+      ...res,
+      current: boot,
+      updateAvailable: Boolean(res.latest && compareSemver(res.latest.version, boot.version) > 0),
+    };
+    this.latestCheck = normalized;
+    const nextSig = this.releaseSignature(normalized);
+    if (nextSig !== this.lastReleaseSig) {
+      this.lastReleaseSig = nextSig;
+      this.notify();
+    }
+  }
+
+  notify(): void {
+    for (const fn of Array.from(this.listeners)) {
+      try {
+        fn();
+      } catch {
+        // ignore listener failure
+      }
+    }
+  }
+
+  getSnapshot(bootMeta: BuildMeta): VersionStreamSnapshot {
+    const base = this.latestCheck;
+    return {
+      boot: bootMeta,
+      version: base
+        ? {
+            ...base,
+            current: bootMeta,
+            updateAvailable: Boolean(base.latest && compareSemver(base.latest.version, bootMeta.version) > 0),
+          }
+        : null,
+      job: readUpdateJobState(),
+    };
+  }
+
+  subscribe(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  }
+
+  private releaseSignature(res: UpdateCheckResult): string {
+    return `${res.ok}|${res.latest?.tag || ''}|${res.latest?.publishedAt || ''}|${res.latest?.body?.length || 0}|${res.checkedAt}`;
+  }
+}
+
+export const releaseWatcher = new ReleaseWatcher();
 
 async function downloadFile(url: string, destPath: string): Promise<number> {
   const res = await fetch(url, {
@@ -906,6 +1070,7 @@ export async function runAtomicUpdate(opts: RunAtomicUpdateOptions = {}): Promis
       if (existingCache) {
         writeJsonAtomic(getReleaseCachePath(), {
           checkedAt: Date.now(),
+          ...(existingCache.etag ? { etag: existingCache.etag } : {}),
           release: existingCache.release || release,
         } satisfies ReleaseCacheFile);
       }

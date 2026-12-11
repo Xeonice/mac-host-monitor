@@ -8,6 +8,7 @@ import type {
   ServiceStatus,
   UpdateJobStatePayload,
   VersionPayload,
+  VersionStreamPayload,
 } from './types';
 import { PerfView } from './components/PerfView';
 import { ServicesView } from './components/ServicesView';
@@ -55,8 +56,14 @@ export const App: React.FC = () => {
   const [startingUpdate, setStartingUpdate] = useState(false);
   const [updateReconnecting, setUpdateReconnecting] = useState(false);
   const [updateReloading, setUpdateReloading] = useState(false);
+  const [reloadingTag, setReloadingTag] = useState('');
+  const [pendingReload, setPendingReload] = useState<{ tag: string; serverKey: string } | null>(null);
   const bootBuiltAtRef = useRef<string>('');
+  const initialServerBuildRef = useRef<string>('');
   const reloadScheduledRef = useRef<boolean>(false);
+  const reloadDueRef = useRef<boolean>(false);
+  const pendingReloadRef = useRef<{ tag: string; serverKey: string } | null>(null);
+  const lastVersionSyncAtRef = useRef<number>(0);
   const langPopRef = useRef<HTMLDivElement | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
 
@@ -116,7 +123,100 @@ export const App: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Load current version + cached GitHub Release status on mount (and every 6h)
+  const buildKeyOf = (
+    boot: { version?: string; tag?: string; commit?: string; builtAt?: string } | null | undefined,
+  ): string => {
+    if (!boot || (!boot.version && !boot.tag)) return '';
+    return `${boot.tag || boot.version || ''}|${boot.commit || ''}|${boot.builtAt || ''}`;
+  };
+
+  const applyHydratedJob = (job: UpdateJobStatePayload | null, updateAvailable: boolean) => {
+    if (!job) {
+      setUpdateJob(null);
+      return;
+    }
+    const jobIsActive = isUpdateActivePhase(job.phase);
+    const jobIsRecentError =
+      (job.phase === 'rolled_back' || job.phase === 'failed') &&
+      updateAvailable &&
+      Date.now() - Date.parse(job.updatedAt || job.startedAt || '') < 10 * 60_000;
+    setUpdateJob(jobIsActive || jobIsRecentError ? job : null);
+  };
+
+  const hasBlockingFormModal = (): boolean => Boolean(document.querySelector('.modal-backdrop'));
+
+  const scheduleAutoReload = (tag: string, serverKey = '') => {
+    if (reloadScheduledRef.current) return;
+    if (serverKey) {
+      try {
+        if (sessionStorage.getItem('mhm-reloaded-build') === serverKey) return;
+      } catch {
+        // ignore storage errors
+      }
+    }
+    if (hasBlockingFormModal()) {
+      const next = { tag, serverKey };
+      pendingReloadRef.current = next;
+      setPendingReload(next);
+      return;
+    }
+    reloadScheduledRef.current = true;
+    reloadDueRef.current = true;
+    pendingReloadRef.current = null;
+    setPendingReload(null);
+    setReloadingTag(tag);
+    setUpdateReconnecting(false);
+    setUpdateReloading(true);
+    try {
+      sessionStorage.setItem('mhm-just-updated', tag);
+      if (serverKey) {
+        sessionStorage.setItem('mhm-reloaded-build', serverKey);
+      }
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      window.location.reload();
+    }, 900);
+  };
+
+  const handleServerBootMeta = (
+    boot: { version?: string; tag?: string; commit?: string; builtAt?: string } | null | undefined,
+  ) => {
+    const key = buildKeyOf(boot);
+    if (!key || !boot?.version) return;
+    if (!initialServerBuildRef.current) {
+      initialServerBuildRef.current = key;
+      if (!bootBuiltAtRef.current && boot.builtAt) {
+        bootBuiltAtRef.current = boot.builtAt;
+      }
+      const bundleVer = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__.replace(/^v/i, '') : '';
+      const serverVer = boot.version.replace(/^v/i, '');
+      const isDev = boot.commit === 'dev' || boot.commit === 'unknown';
+      if (bundleVer && serverVer && !isDev && bundleVer !== serverVer) {
+        scheduleAutoReload(boot.tag || `v${serverVer}`, key);
+      }
+      return;
+    }
+    if (initialServerBuildRef.current !== key) {
+      scheduleAutoReload(boot.tag || `v${boot.version}`, key);
+    }
+  };
+
+  // Deferred auto-reload watcher when user was editing a form modal during server upgrade
+  useEffect(() => {
+    if (!pendingReload) return;
+    const timer = setInterval(() => {
+      if (!hasBlockingFormModal() && pendingReloadRef.current) {
+        const { tag, serverKey } = pendingReloadRef.current;
+        scheduleAutoReload(tag, serverKey);
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingReload]);
+
+  // Load current version + release status on mount, foreground return, and as SSE fallback
   useEffect(() => {
     let cancelled = false;
     const loadVersion = () => {
@@ -124,49 +224,43 @@ export const App: React.FC = () => {
         .getVersion(false)
         .then((res) => {
           if (cancelled) return;
+          lastVersionSyncAtRef.current = Date.now();
+          handleServerBootMeta(res.current);
           setVersionInfo(res);
-          if (!bootBuiltAtRef.current && res.current.builtAt) {
-            bootBuiltAtRef.current = res.current.builtAt;
-          }
-          if (res.job) {
-            const jobIsActive = isUpdateActivePhase(res.job.phase);
-            const jobIsRecentError =
-              (res.job.phase === 'rolled_back' || res.job.phase === 'failed') &&
-              res.updateAvailable &&
-              Date.now() - Date.parse(res.job.updatedAt || res.job.startedAt || '') < 10 * 60_000;
-            if (jobIsActive || jobIsRecentError) {
-              setUpdateJob(res.job);
-            } else {
-              setUpdateJob(null);
-            }
-          }
+          applyHydratedJob(res.job, res.updateAvailable);
         })
         .catch(() => {
           // ignore transient error
         });
     };
+    const onForegroundWake = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (reloadDueRef.current) {
+        window.location.reload();
+        return;
+      }
+      if (Date.now() - lastVersionSyncAtRef.current > 30_000) {
+        loadVersion();
+      }
+    };
     loadVersion();
-    const timer = setInterval(loadVersion, 6 * 3600_000);
+    const timer = setInterval(() => {
+      if (Date.now() - lastVersionSyncAtRef.current >= 90_000) {
+        loadVersion();
+      }
+    }, 2 * 60_000);
+    document.addEventListener('visibilitychange', onForegroundWake);
+    window.addEventListener('focus', onForegroundWake);
+    window.addEventListener('online', onForegroundWake);
     return () => {
       cancelled = true;
       clearInterval(timer);
+      document.removeEventListener('visibilitychange', onForegroundWake);
+      window.removeEventListener('focus', onForegroundWake);
+      window.removeEventListener('online', onForegroundWake);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  const scheduleAutoReload = (tag: string) => {
-    if (reloadScheduledRef.current) return;
-    reloadScheduledRef.current = true;
-    setUpdateReconnecting(false);
-    setUpdateReloading(true);
-    try {
-      sessionStorage.setItem('mhm-just-updated', tag);
-    } catch {
-      // ignore
-    }
-    setTimeout(() => {
-      window.location.reload();
-    }, 1200);
-  };
 
   const isUpdateRunning = isUpdateActivePhase(updateJob?.phase) || updateReconnecting;
 
@@ -183,6 +277,7 @@ export const App: React.FC = () => {
         if (cancelled) return;
         const job = res.job;
         if (job) setUpdateJob(job);
+        handleServerBootMeta(res.boot);
 
         const newBootDetected = Boolean(
           bootBuiltAtRef.current && res.boot.builtAt && res.boot.builtAt !== bootBuiltAtRef.current,
@@ -195,7 +290,7 @@ export const App: React.FC = () => {
 
         if (job?.phase === 'completed' || (updateReconnecting && (newBootDetected || targetMatchesBoot))) {
           setUpdateReconnecting(false);
-          scheduleAutoReload(job?.targetTag || expectedTag || res.boot.tag);
+          scheduleAutoReload(job?.targetTag || expectedTag || res.boot.tag, buildKeyOf(res.boot));
           return;
         }
         if (job?.phase === 'rolled_back' || job?.phase === 'failed') {
@@ -212,11 +307,12 @@ export const App: React.FC = () => {
           try {
             const health = await api.getHealth();
             if (cancelled) return;
+            handleServerBootMeta(health);
             const newBoot = Boolean(
               bootBuiltAtRef.current && health.builtAt && health.builtAt !== bootBuiltAtRef.current,
             );
             if (health.status === 'ok' && newBoot) {
-              scheduleAutoReload(health.tag || expectedTag);
+              scheduleAutoReload(health.tag || expectedTag, buildKeyOf(health));
             }
           } catch {
             // still restarting
@@ -237,12 +333,10 @@ export const App: React.FC = () => {
     setCheckingUpdate(true);
     try {
       const res = await api.getVersion(true);
+      lastVersionSyncAtRef.current = Date.now();
+      handleServerBootMeta(res.current);
       setVersionInfo(res);
-      if (res.job && isUpdateActivePhase(res.job.phase)) {
-        setUpdateJob(res.job);
-      } else {
-        setUpdateJob(null);
-      }
+      applyHydratedJob(res.job, res.updateAvailable);
       showToast(res.ok ? t.update.toastChecked : t.update.toastCheckFailed);
     } catch {
       showToast(t.update.toastCheckFailed);
@@ -254,6 +348,9 @@ export const App: React.FC = () => {
   const handleStartUpdate = async (targetTag?: string) => {
     setStartingUpdate(true);
     reloadScheduledRef.current = false;
+    reloadDueRef.current = false;
+    pendingReloadRef.current = null;
+    setPendingReload(null);
     try {
       const res = await api.startUpdate(targetTag);
       setUpdateJob(res.state);
@@ -265,7 +362,7 @@ export const App: React.FC = () => {
     }
   };
 
-  // Live SSE stream for overview metrics
+  // Live SSE stream for overview metrics + real-time version / backend-upgrade push
   useEffect(() => {
     if (!selectedHost) return;
     void api.getOverview(selectedHost, range).then((ov) => {
@@ -287,7 +384,21 @@ export const App: React.FC = () => {
         // ignore parse error
       }
     });
+    es.addEventListener('version', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data) as VersionStreamPayload;
+        handleServerBootMeta(parsed.boot);
+        if (parsed.version) {
+          lastVersionSyncAtRef.current = Date.now();
+          setVersionInfo({ ...parsed.version, current: parsed.boot, job: parsed.job });
+        }
+        applyHydratedJob(parsed.job, Boolean(parsed.version?.updateAvailable));
+      } catch {
+        // ignore parse error
+      }
+    });
     return () => es.close();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedHost, range]);
 
   const lastProbeCycleTs = services[0]?.checkedAt || 0;
@@ -884,7 +995,7 @@ export const App: React.FC = () => {
       {updateReloading && (
         <div className="upd-reload-curtain" role="status" aria-live="polite">
           <span className="upd-spin lg" />
-          <span>{t.update.reloading(updateJob?.targetTag || versionInfo?.latest?.tag || '')}</span>
+          <span>{t.update.reloading(reloadingTag || updateJob?.targetTag || versionInfo?.latest?.tag || '')}</span>
         </div>
       )}
       {toast && <div className="toast">{toast}</div>}

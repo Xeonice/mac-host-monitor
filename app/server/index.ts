@@ -40,7 +40,9 @@ import { handleHttpMcpPost, loadMcpHttpConfig } from './mcp.js';
 import {
   checkForUpdates,
   readUpdateJobState,
+  releaseWatcher,
   startBackgroundWebUpdate,
+  type UpdateJobState,
 } from './updater.js';
 import { getBuildMeta } from './version.js';
 
@@ -326,7 +328,8 @@ app.get('/api/health', (c) => {
 
 app.get('/api/version', async (c) => {
   const force = c.req.query('refresh') === '1' || c.req.query('force') === '1';
-  const check = await checkForUpdates({ force });
+  const check = await checkForUpdates({ force, currentOverride: BOOT_META });
+  releaseWatcher.recordCheck(check);
   const job = readUpdateJobState();
   return c.json({
     ...check,
@@ -348,6 +351,7 @@ app.post('/api/update/start', async (c) => {
     const res = await startBackgroundWebUpdate({
       version: typeof body.version === 'string' && body.version.trim() ? body.version.trim() : undefined,
     });
+    releaseWatcher.notify();
     return c.json(res, 202);
   } catch (err: any) {
     return c.json({ error: err?.message || 'Failed to start update' }, 400);
@@ -383,25 +387,51 @@ app.get('/api/overview', (c) => {
   return c.json(buildOverview(host, range));
 });
 
+function jobSignature(job: UpdateJobState | null): string {
+  return job ? `${job.jobId}|${job.phase}|${job.progress}|${job.updatedAt}` : '';
+}
+
 app.get('/api/stream', (c) => {
   const host = c.req.query('host');
   const range = c.req.query('range') || '1h';
   return streamSSE(c, async (stream) => {
+    let lastJobSig = '';
     const push = async () => {
       await stream.writeSSE({
         event: 'overview',
         data: JSON.stringify(buildOverview(host, range)),
       });
     };
+    const pushVersion = async () => {
+      if (stream.aborted) return;
+      const snap = releaseWatcher.getSnapshot(BOOT_META);
+      lastJobSig = jobSignature(snap.job);
+      await stream.writeSSE({
+        event: 'version',
+        data: JSON.stringify(snap),
+      });
+    };
     await push();
+    await pushVersion();
+    const unsubVersion = releaseWatcher.subscribe(() => {
+      void pushVersion();
+    });
     const timer = setInterval(() => {
       void push();
+      const curJobSig = jobSignature(readUpdateJobState());
+      if (curJobSig !== lastJobSig) {
+        void pushVersion();
+      }
     }, 2500);
-    stream.onAbort(() => clearInterval(timer));
+    const cleanup = () => {
+      clearInterval(timer);
+      unsubVersion();
+    };
+    stream.onAbort(cleanup);
     while (!stream.aborted) {
       await stream.sleep(15_000);
     }
-    clearInterval(timer);
+    cleanup();
   });
 });
 
@@ -661,6 +691,7 @@ app.get('*', (c) => {
 // ==================== LIFECYCLE ====================
 localCollector.start();
 probeScheduler.start();
+releaseWatcher.start(BOOT_META);
 
 // Hardware alert evaluation every 30s across all connected hosts
 const hwTimer = setInterval(() => {
@@ -688,6 +719,7 @@ const server = serve({ fetch: app.fetch, port: PORT, hostname: HOST }, () => {
 function shutdown() {
   clearInterval(hwTimer);
   clearInterval(pruneTimer);
+  releaseWatcher.stop();
   localCollector.stop();
   probeScheduler.stop();
   server.close();

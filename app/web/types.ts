@@ -323,6 +323,12 @@ export interface VersionPayload {
   job: UpdateJobStatePayload | null;
 }
 
+export interface VersionStreamPayload {
+  boot: BuildMetaInfo;
+  version: Omit<VersionPayload, 'job'> | null;
+  job: UpdateJobStatePayload | null;
+}
+
 export interface LogServiceStat {
   service: string;
   source_type: string;
