@@ -58,7 +58,7 @@ function formatReleaseDate(iso: string | undefined, langTag: string): string {
   if (!iso) return '';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleDateString(langTag, { year: 'numeric', month: 'short', day: 'numeric' });
+  return d.toLocaleDateString(langTag, { month: 'short', day: 'numeric' });
 }
 
 export const UpdateModal: React.FC<UpdateModalProps> = ({
@@ -91,6 +91,10 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
   const currentVer = versionInfo?.current.version || '—';
   const currentTag = versionInfo?.current.tag || `v${currentVer}`;
+  const currentCommit =
+    versionInfo?.current.commit && versionInfo.current.commit !== 'unknown' && versionInfo.current.commit !== 'dev'
+      ? versionInfo.current.commit
+      : '';
   const latest = versionInfo?.latest || null;
   const targetTag = job?.targetTag || latest?.tag || '';
   const updateAvailable = Boolean(versionInfo?.updateAvailable && latest);
@@ -133,24 +137,11 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
               ? u.titleAvail
               : u.titleLatest;
 
-  const subtitle =
-    mode === 'updating'
-      ? u.subUpdating
-      : mode === 'completed'
-        ? u.subDone
-        : mode === 'recovered'
-          ? u.subRecovered(currentVer)
-          : mode === 'failed'
-            ? u.subFailed
-            : mode === 'available'
-              ? u.subAvail(formatReleaseDate(latest?.publishedAt, t.langTag))
-              : latest
-                ? u.subLatest
-                : u.subNoRelease;
-
   const releaseUrl = job?.releaseUrl || latest?.htmlUrl || versionInfo?.releasesUrl || '#';
+  const releaseDate = formatReleaseDate(latest?.publishedAt, t.langTag);
   const releaseNotes = latest?.notes?.length ? latest.notes : u.notesFallback;
   const latestViewNotes = latest?.notes?.length ? latest.notes : u.notesLatest;
+  const notesVersionTag = mode === 'available' ? latest?.tag || currentTag : latest?.tag || currentTag;
   const stepIdx = phaseToStepIndex(job?.phase, reconnecting);
   const progress = mode === 'completed' ? 100 : reconnecting ? Math.max(job?.progress ?? 88, 90) : job?.progress ?? 10;
   const lastLog = reconnecting
@@ -171,6 +162,19 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
     }
   };
 
+  const ledTone =
+    mode === 'available' || mode === 'updating'
+      ? 'blue'
+      : mode === 'recovered' || mode === 'failed'
+        ? 'warn'
+        : 'ok';
+
+  const closeIcon = (
+    <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
+      <path d="M2.5 2.5l7 7M9.5 2.5l-7 7" />
+    </svg>
+  );
+
   return (
     <div
       className="upd-backdrop"
@@ -181,98 +185,152 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
       <div className="upd-modal" role="dialog" aria-modal="true" aria-label={title}>
         <div className="upd-sheet-handle" />
 
-        {/* Mobile-friendly header when coming from Preferences sheet */}
-        <div className="upd-head">
-          <div className="upd-head-left">
-            {fromMobilePrefs && onBack ? (
-              <button type="button" className="btn link upd-back-btn" onClick={onBack}>
-                ‹ {u.back}
-              </button>
-            ) : (
-              <div className="upd-app-ico" aria-hidden="true">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                  <rect x="2" y="7" width="20" height="10" rx="3" />
-                  <circle cx="17.5" cy="12" r="1" fill="currentColor" stroke="none" />
-                </svg>
-                {(mode === 'available' || mode === 'updating') && <span className="upd-ico-dot" />}
+        {fromMobilePrefs && onBack ? (
+          <div className="upd-mobile-nav">
+            <button type="button" className="upd-mobile-back" onClick={onBack}>
+              ‹ {u.back}
+            </button>
+            <button type="button" className="upd-close static" onClick={onClose} aria-label={t.serviceModal.close}>
+              {closeIcon}
+            </button>
+          </div>
+        ) : (
+          <button type="button" className="upd-close" onClick={onClose} aria-label={t.serviceModal.close}>
+            {closeIcon}
+          </button>
+        )}
+
+        <div className="upd-scroll">
+          {/* Centered Apple Hardware Identity Hero */}
+          <div className="upd-hero">
+            <div className="upd-hero-icon" aria-hidden="true">
+              <div className="upd-mac-glyph">
+                <span className="upd-mac-slot" />
+                <span className={`upd-mac-led ${ledTone}`} />
               </div>
-            )}
-            <div style={{ minWidth: 0 }}>
-              <div className="upd-title">{title}</div>
-              <div className="upd-sub">{subtitle}</div>
+
+              {(mode === 'latest' || mode === 'completed') && (
+                <span className="upd-hero-badge ok">
+                  <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M2.4 6.2 4.9 8.7 9.6 3.4" />
+                  </svg>
+                </span>
+              )}
+              {mode === 'available' && (
+                <span className="upd-hero-badge avail">
+                  <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M6 2.2v6.6M3.3 6.2 6 8.9l2.7-2.7" />
+                  </svg>
+                </span>
+              )}
+              {mode === 'updating' && (
+                <span className="upd-hero-badge run">
+                  <span className="upd-spin xs white" />
+                </span>
+              )}
+              {(mode === 'recovered' || mode === 'failed') && (
+                <span className="upd-hero-badge warn">
+                  <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round">
+                    <path d="M6 3v3.5" />
+                    <circle cx="6" cy="9.1" r="0.6" fill="currentColor" stroke="none" />
+                  </svg>
+                </span>
+              )}
+            </div>
+
+            <div className="upd-hero-text">
+              <h2 className="upd-hero-title">{title}</h2>
+
+              {mode === 'latest' && (
+                <div className="upd-hero-sub">
+                  <span className="upd-ver-strong mono">{currentTag}</span>
+                  {currentCommit && (!latest || latest.tag === currentTag) && (
+                    <>
+                      <span className="upd-sep">·</span>
+                      <span className="mono">{currentCommit}</span>
+                    </>
+                  )}
+                  <span className="upd-sep">·</span>
+                  <span>{latest ? checkedLabel : u.subNoRelease}</span>
+                </div>
+              )}
+
+              {mode === 'available' && latest && (
+                <div className="upd-hero-sub">
+                  <span className="mono">{currentTag}</span>
+                  <span className="upd-sep">→</span>
+                  <span className="upd-ver-new mono">{latest.tag}</span>
+                  {releaseDate && (
+                    <>
+                      <span className="upd-sep">·</span>
+                      <span>{releaseDate}</span>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {mode === 'updating' && (
+                <div className="upd-hero-sub">
+                  <span>{u.subUpdating}</span>
+                </div>
+              )}
+
+              {mode === 'completed' && (
+                <div className="upd-hero-sub">
+                  <span className="mono">{currentTag} → {targetTag || latest?.tag || currentTag}</span>
+                  <span className="upd-sep">·</span>
+                  <span>{u.subDone}</span>
+                </div>
+              )}
+
+              {mode === 'recovered' && (
+                <div className="upd-hero-sub">
+                  <span>{u.subRecovered(currentVer)}</span>
+                </div>
+              )}
+
+              {mode === 'failed' && (
+                <div className="upd-hero-sub">
+                  <span>{u.subFailed}</span>
+                </div>
+              )}
             </div>
           </div>
-          <button type="button" className="modal-close" onClick={onClose} aria-label={t.serviceModal.close}>
-            ×
-          </button>
-        </div>
 
-        <div className="upd-body">
-          {/* Mode: Available */}
-          {mode === 'available' && latest && (
-            <>
-              <div className="ver-compare">
-                <div className="ver-pair mono">
-                  <span className="v-chip">{currentTag}</span>
-                  <span className="v-arrow">→</span>
-                  <span className="v-chip target">{latest.tag}</span>
-                </div>
+          {/* Serene Single Inset Surface */}
+          {(mode === 'latest' || mode === 'available') && (
+            <div className="upd-well">
+              <div className="upd-well-hdr">
+                <span className="upd-well-label">
+                  <span className="mono">{notesVersionTag}</span> {u.whatsNew}
+                </span>
                 <a href={releaseUrl} target="_blank" rel="noreferrer" className="upd-gh-link">
                   {u.viewRelease}
                 </a>
               </div>
-
-              <div className="upd-notes-box">
-                <div className="upd-notes-hdr">
-                  <span>{u.whatsNew}</span>
-                  <span className="mono">{latest.tag}</span>
-                </div>
-                <ul className="upd-notes-list">
-                  {releaseNotes.map((line, i) => (
-                    <li key={i}>{line}</li>
-                  ))}
-                </ul>
-              </div>
-
-              <button
-                type="button"
-                className="btn primary upd-mobile-cta"
-                disabled={starting}
-                onClick={() => onStartUpdate(latest.tag)}
-              >
-                {starting ? u.btnStarting : u.btnUpdateNow(latest.tag)}
-              </button>
-
-              <div className="upd-meta-note">
-                <span>{u.safeHint}</span>
-                <button type="button" className="upd-mini-link" onClick={() => setShowCli((s) => !s)}>
-                  {u.cliToggle}
-                </button>
-              </div>
-
-              {showCli && (
-                <div className="upd-cli-box">
-                  <code className="mono">$ mhm update</code>
-                  <button type="button" className="btn link" onClick={() => void copyCli()}>
-                    {copiedCli ? u.copied : u.copy}
-                  </button>
-                </div>
-              )}
-            </>
+              <ul className="upd-notes-list">
+                {(mode === 'available' ? releaseNotes : latestViewNotes).map((line, i) => (
+                  <li key={i}>{line}</li>
+                ))}
+              </ul>
+            </div>
           )}
 
-          {/* Mode: Updating / Completed */}
           {(mode === 'updating' || mode === 'completed') && (
-            <>
-              <div className="upd-prog-card">
+            <div className="upd-well">
+              <div className="upd-prog-wrap">
                 <div className="upd-prog-top">
-                  <span>{mode === 'completed' ? u.titleDone : u.steps[Math.min(stepIdx, u.steps.length - 1)]}</span>
-                  <span className={`mono tnum ${mode === 'completed' ? 'is-done' : 'is-run'}`}>{progress}%</span>
+                  <span className="upd-prog-stage">
+                    {mode === 'completed' ? u.titleDone : u.steps[Math.min(stepIdx, u.steps.length - 1)]}
+                  </span>
+                  <span className={`upd-prog-pct mono tnum ${mode === 'completed' ? 'is-done' : 'is-run'}`}>
+                    {progress}%
+                  </span>
                 </div>
                 <div className="upd-prog-bar">
                   <div
                     className={`upd-prog-fill ${mode === 'completed' ? 'done' : ''}`}
-                    style={{ width: `${Math.max(5, Math.min(100, progress))}%` }}
+                    style={{ width: `${Math.max(6, Math.min(100, progress))}%` }}
                   />
                 </div>
                 <ul className="upd-step-list">
@@ -284,7 +342,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                         <span className="upd-step-ico" aria-hidden="true">
                           {done ? (
                             <span className="upd-step-ok">
-                              <svg width="9" height="9" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                              <svg width="8.5" height="8.5" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
                                 <path d="M2.5 6.3 5 8.8 9.5 3.5" />
                               </svg>
                             </span>
@@ -301,22 +359,12 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 </ul>
                 {lastLog && <div className="upd-live-log mono">{lastLog}</div>}
               </div>
-
-              {mode === 'completed' && (
-                <div className="upd-done-banner">
-                  <strong>{u.doneMsg(targetTag || latest?.tag || currentTag)}</strong>
-                  <button type="button" className="btn" onClick={onReloadNow}>
-                    {u.btnRefreshNow}
-                  </button>
-                </div>
-              )}
-            </>
+            </div>
           )}
 
-          {/* Mode: Automatically Recovered / Failed */}
           {(mode === 'recovered' || mode === 'failed') && (
-            <>
-              <div className="upd-err-banner">
+            <div className="upd-well is-warn">
+              <div className="upd-warn-wrap">
                 <div className="upd-err-title">
                   {mode === 'recovered' ? u.recoveredTitle(currentVer) : u.failedTitle}
                 </div>
@@ -324,121 +372,120 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                   {mode === 'recovered' ? u.recoveredDesc : job?.error || job?.message}
                 </div>
                 {(job?.error || lastLog) && (
-                  <div className="upd-err-log mono">{job?.error || lastLog}</div>
+                  <div className="upd-live-log mono">{job?.error || lastLog}</div>
                 )}
               </div>
+            </div>
+          )}
+        </div>
 
-              {latest && (
+        {/* Native Apple Action Area (Gray / Tinted / Filled hierarchy — no heavy footer bar) */}
+        <div className="upd-actions">
+          {mode === 'latest' && (
+            <div className="upd-btn-row">
+              <button type="button" className="upd-btn gray" disabled={checking} onClick={onRecheck}>
+                {checking ? (
+                  <>
+                    <span className="upd-spin sm" />
+                    <span>{u.checking}</span>
+                  </>
+                ) : (
+                  <>
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65" />
+                      <path d="M13.5 2.5v2.7h-2.7" />
+                    </svg>
+                    <span>{u.recheck}</span>
+                  </>
+                )}
+              </button>
+              <button type="button" className="upd-btn tinted" onClick={onClose}>
+                {t.sidebar.done}
+              </button>
+            </div>
+          )}
+
+          {mode === 'available' && latest && (
+            <>
+              <button
+                type="button"
+                className="upd-btn filled"
+                disabled={starting}
+                onClick={() => onStartUpdate(latest.tag)}
+              >
+                {starting ? (
+                  <>
+                    <span className="upd-spin sm white" />
+                    <span>{u.btnStarting}</span>
+                  </>
+                ) : (
+                  u.btnUpdateNow(latest.tag)
+                )}
+              </button>
+
+              {showCli && (
+                <div className="upd-cli-pill">
+                  <code className="mono">$ mhm update</code>
+                  <button type="button" className="upd-gh-link" onClick={() => void copyCli()}>
+                    {copiedCli ? u.copied : u.copy}
+                  </button>
+                </div>
+              )}
+
+              <div className="upd-caption-row">
+                <span className="upd-caption-text">{u.safeHint}</span>
+                <span className="upd-caption-links">
+                  <button type="button" className="upd-inline-btn" disabled={checking} onClick={onRecheck}>
+                    {checking ? u.checking : u.recheck}
+                  </button>
+                  <span className="upd-sep">·</span>
+                  <button type="button" className="upd-inline-btn" onClick={() => setShowCli((s) => !s)}>
+                    {u.cliToggle}
+                  </button>
+                </span>
+              </div>
+            </>
+          )}
+
+          {mode === 'updating' && (
+            <>
+              <button type="button" className="upd-btn tinted" onClick={onClose}>
+                {u.btnBackground}
+              </button>
+              <div className="upd-caption-center">{u.subDone}</div>
+            </>
+          )}
+
+          {mode === 'completed' && (
+            <>
+              <button type="button" className="upd-btn filled" onClick={onReloadNow}>
+                {u.btnRefreshNow}
+              </button>
+              <div className="upd-caption-center">{u.doneMsg(targetTag || latest?.tag || currentTag)}</div>
+            </>
+          )}
+
+          {(mode === 'recovered' || mode === 'failed') && (
+            <div className="upd-btn-row">
+              <button type="button" className="upd-btn gray" disabled={checking} onClick={onRecheck}>
+                {checking ? u.checking : u.recheck}
+              </button>
+              {latest ? (
                 <button
                   type="button"
-                  className="btn primary upd-mobile-cta"
+                  className="upd-btn filled"
                   disabled={starting}
                   onClick={() => onStartUpdate(latest.tag)}
                 >
                   {starting ? u.btnStarting : u.btnRetry}
                 </button>
-              )}
-            </>
-          )}
-
-          {/* Mode: Latest / Up to Date */}
-          {mode === 'latest' && (
-            <>
-              <div className="ver-compare">
-                <div className="ver-pair mono">
-                  <span className="v-chip ok">
-                    {currentTag} · {u.upToDate}
-                  </span>
-                </div>
-                <a href={releaseUrl} target="_blank" rel="noreferrer" className="upd-gh-link">
-                  {u.viewRelease}
-                </a>
-              </div>
-
-              <div className="upd-notes-box">
-                <div className="upd-notes-hdr">
-                  <span>{u.whatsNew}</span>
-                  <span className="mono">
-                    {latest?.tag || currentTag}
-                    {versionInfo?.current.commit &&
-                    versionInfo.current.commit !== 'unknown' &&
-                    (!latest || latest.tag === currentTag)
-                      ? ` · ${versionInfo.current.commit}`
-                      : ''}
-                  </span>
-                </div>
-                <ul className="upd-notes-list">
-                  {latestViewNotes.map((line, i) => (
-                    <li key={i}>{line}</li>
-                  ))}
-                </ul>
-              </div>
-            </>
-          )}
-        </div>
-
-        <div className="upd-foot">
-          <span className="upd-checked">
-            {mode === 'updating' ? u.subUpdating : mode === 'completed' ? `${currentTag} → ${targetTag}` : checkedLabel}
-          </span>
-          <div className="upd-foot-btns">
-            {mode === 'available' && latest && (
-              <>
-                <button type="button" className="btn" disabled={checking} onClick={onRecheck}>
-                  {checking ? u.checking : u.recheck}
-                </button>
-                <button
-                  type="button"
-                  className="btn primary upd-desktop-cta"
-                  disabled={starting}
-                  onClick={() => onStartUpdate(latest.tag)}
-                >
-                  {starting ? u.btnStarting : u.btnUpdateNow(latest.tag)}
-                </button>
-              </>
-            )}
-
-            {mode === 'updating' && (
-              <button type="button" className="btn" onClick={onClose}>
-                {u.btnBackground}
-              </button>
-            )}
-
-            {mode === 'completed' && (
-              <button type="button" className="btn primary" onClick={onReloadNow}>
-                {u.btnRefreshNow}
-              </button>
-            )}
-
-            {(mode === 'recovered' || mode === 'failed') && (
-              <>
-                <button type="button" className="btn" onClick={onRecheck} disabled={checking}>
-                  {checking ? u.checking : u.recheck}
-                </button>
-                {latest && (
-                  <button
-                    type="button"
-                    className="btn primary upd-desktop-cta"
-                    disabled={starting}
-                    onClick={() => onStartUpdate(latest.tag)}
-                  >
-                    {starting ? u.btnStarting : u.btnRetry}
-                  </button>
-                )}
-              </>
-            )}
-
-            {mode === 'latest' && (
-              <>
-                <button type="button" className="btn" disabled={checking} onClick={onRecheck}>
-                  {checking ? u.checking : u.recheck}
-                </button>
-                <button type="button" className="btn" onClick={onClose}>
+              ) : (
+                <button type="button" className="upd-btn tinted" onClick={onClose}>
                   {t.sidebar.done}
                 </button>
-              </>
-            )}
-          </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </div>
