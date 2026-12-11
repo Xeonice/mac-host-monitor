@@ -97,22 +97,13 @@ const INITIAL_SERVICES = [
     layers: ['K8s Pod 1/1 Ready', 'TCP 8080 OK'],
   },
   {
-    id: 'victorialogs',
-    name: 'VictoriaLogs',
+    id: 'monitor-stack',
+    name: 'Monitor & Log Stack',
     group: 'monitor' as const,
     uptime: 100.0,
     ms: 4,
-    logSvc: 'victorialogs',
-    layers: ['Launchd running', 'HTTP /health 200'],
-  },
-  {
-    id: 'beszel-hub',
-    name: 'Beszel Hub & Agent',
-    group: 'monitor' as const,
-    uptime: 100.0,
-    ms: 6,
-    logSvc: 'beszel',
-    layers: ['Hub 200', 'Agent SSE 2s'],
+    logSvc: 'node-agent',
+    layers: ['Node Gateway :8096', 'VictoriaLogs :9428', 'Vector active', 'CF Tunnel online'],
   },
 ];
 
@@ -140,7 +131,7 @@ const INITIAL_LOGS = [
   { ts: '16:59:09', lvl: 'WARN', svc: 'sandbox-system/manager', msg: 'warm sandbox pool below threshold (ready=2/3), scaling' },
   { ts: '16:58:55', lvl: 'INFO', svc: 'cloudflared', msg: 'quic edge connection healthy rtt=16ms access_jwt=rs256' },
   { ts: '16:58:42', lvl: 'ERROR', svc: 'sandbox-system/manager', msg: 'error getting mmds token: dial tcp 169.254.169.254:80: connection refused' },
-  { ts: '16:58:31', lvl: 'INFO', svc: 'beszel', msg: 'telemetry stream frame pushed host=mac-mini-hub cpu=22.6%' },
+  { ts: '16:58:31', lvl: 'INFO', svc: 'node-agent', msg: 'telemetry pushed host=mac-studio-node cpu=36.4% rpc=connected' },
   { ts: '16:58:19', lvl: 'INFO', svc: 'sandbox-system/gateway', msg: '10.42.0.1 "GET /healthz HTTP/1.1" 200 kube-probe/1.35' },
 ];
 
@@ -552,10 +543,14 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
     r2: true,
     r3: true,
     r4: true,
+    r5: true,
   });
   const [extraEvents, setExtraEvents] = useState<Array<{ ts: string; title: string; ch: string; sev: 'up' | 'down' }>>([]);
 
   const [showNodeModal, setShowNodeModal] = useState(false);
+  const [nodeTab, setNodeTab] = useState<'pair' | 'nodes'>('pair');
+  const [nodeCmdMode, setNodeCmdMode] = useState<'fresh' | 'join'>('fresh');
+  const [nodeUpdated, setNodeUpdated] = useState(false);
   const [showHostSheet, setShowHostSheet] = useState(false);
   const [toast, setToast] = useState('');
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1153,6 +1148,10 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
                       {services
                         .filter((s) => s.group === g)
                         .map((s) => {
+                          const effectiveLayers =
+                            s.id === 'monitor-stack' && hostIdx === 1
+                              ? ['Node Agent running', 'Hub Gateway online', 'Vector forwarding']
+                              : s.layers;
                           const { buckets, uptimePct } = buildPreviewBuckets(
                             s.id,
                             s.ms,
@@ -1170,7 +1169,7 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
                                 <span className="svc-card-st">{c.services.statusUp}</span>
                               </div>
                               <div className="svc-layers">
-                                {s.layers.map((l) => (
+                                {effectiveLayers.map((l) => (
                                   <span key={l} className="pill-tag">
                                     {l}
                                   </span>
@@ -1725,26 +1724,151 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
             if (e.target === e.currentTarget) setShowNodeModal(false);
           }}
         >
-          <div className="w-modal">
-            <div className="w-modal-top">
-              <strong>{c.nodeModalTitle}</strong>
-              <button type="button" className="w-btn" onClick={() => setShowNodeModal(false)}>
-                {c.nodeModalClose}
+          <div className="pnm-sheet" role="dialog" aria-modal="true" aria-label={c.nodeModalTitle}>
+            <div className="pnm-head">
+              <div className="pnm-seg" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={nodeTab === 'pair'}
+                  className={nodeTab === 'pair' ? 'active' : ''}
+                  onClick={() => setNodeTab('pair')}
+                >
+                  {c.nodeTabPair}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={nodeTab === 'nodes'}
+                  className={nodeTab === 'nodes' ? 'active' : ''}
+                  onClick={() => setNodeTab('nodes')}
+                >
+                  {c.nodeTabNodes(HOSTS.length)}
+                </button>
+              </div>
+              <button
+                type="button"
+                className="pnm-close"
+                aria-label={c.nodeModalClose}
+                onClick={() => setShowNodeModal(false)}
+              >
+                ×
               </button>
             </div>
-            <p className="w-modal-desc">{c.nodeModalDesc}</p>
-            <pre className="w-modal-pre">mhm onboarding --host mac-studio-node --hub https://monitor.example.com</pre>
-            <button
-              type="button"
-              className="w-btn primary"
-              onClick={() => {
-                navigator.clipboard?.writeText('mhm onboarding --host mac-studio-node --hub https://monitor.example.com').catch(() => {});
-                setShowNodeModal(false);
-                showToast(c.nodeModalCopied);
-              }}
-            >
-              {c.nodeModalCopy}
-            </button>
+
+            {nodeTab === 'pair' ? (
+              <div className="pnm-body">
+                <div className="pnm-well">
+                  <div className="pnm-well-top">
+                    <span>{c.nodeCodeLabel}</span>
+                    <span className="tnum">14:58</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="pnm-code-hero"
+                    onClick={() => {
+                      navigator.clipboard?.writeText('MHM-7492-3018').catch(() => {});
+                      showToast('MHM-7492-3018');
+                    }}
+                  >
+                    <span className="pnm-code-val tnum">MHM-7492-3018</span>
+                    <span className="pnm-code-hint">{c.nodeCodeHint}</span>
+                  </button>
+                  <div className="pnm-waiting">
+                    <span className="pnm-pulse" />
+                    <span>{c.nodeWaiting}</span>
+                  </div>
+                </div>
+
+                <div className="pnm-cmd-card">
+                  <div className="pnm-cmd-top">
+                    <div className="pnm-mini-seg">
+                      <button
+                        type="button"
+                        className={nodeCmdMode === 'fresh' ? 'active' : ''}
+                        onClick={() => setNodeCmdMode('fresh')}
+                      >
+                        {c.nodeCmdFresh}
+                      </button>
+                      <button
+                        type="button"
+                        className={nodeCmdMode === 'join' ? 'active' : ''}
+                        onClick={() => setNodeCmdMode('join')}
+                      >
+                        {c.nodeCmdJoin}
+                      </button>
+                    </div>
+                    <span className="pnm-ep tnum">100.64.0.10:8096</span>
+                  </div>
+                  <div className="pnm-cmd-line">
+                    {nodeCmdMode === 'fresh'
+                      ? 'curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash -s -- --node --hub http://100.64.0.10:8096 --token MHM-7492-3018'
+                      : 'mhm join --hub http://100.64.0.10:8096 --token MHM-7492-3018'}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  className="pnm-cta"
+                  onClick={() => {
+                    const cmd =
+                      nodeCmdMode === 'fresh'
+                        ? 'curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash -s -- --node --hub http://100.64.0.10:8096 --token MHM-7492-3018'
+                        : 'mhm join --hub http://100.64.0.10:8096 --token MHM-7492-3018';
+                    navigator.clipboard?.writeText(cmd).catch(() => {});
+                    setShowNodeModal(false);
+                    showToast(c.nodeModalCopied);
+                  }}
+                >
+                  {c.nodeModalCopy}
+                </button>
+                <div className="pnm-foot">{c.nodeOutboundHint}</div>
+              </div>
+            ) : (
+              <div className="pnm-body">
+                <div className="pnm-group">
+                  {HOSTS.map((item, idx) => (
+                    <div key={item.name} className="pnm-node-row">
+                      <button
+                        type="button"
+                        className="pnm-node-main"
+                        onClick={() => {
+                          setHostIdx(idx);
+                          setShowNodeModal(false);
+                        }}
+                      >
+                        <span className="sdot up" />
+                        <div className="pnm-node-txt">
+                          <div className="pnm-node-title">
+                            <span>{item.name}</span>
+                            {idx === 0 && <span className="pnm-hub-pill">{c.nodeHubBadge}</span>}
+                          </div>
+                          <div className="pnm-node-sub tnum">
+                            {item.chip} · {item.ram} GB · {idx === 0 || nodeUpdated ? 'v1.3.1' : 'v1.3.0'}
+                          </div>
+                        </div>
+                      </button>
+                      {idx === 0 ? (
+                        <span className="pnm-hub-tag">{c.nodeCurrentHub}</span>
+                      ) : !nodeUpdated ? (
+                        <button
+                          type="button"
+                          className="pnm-upd-pill"
+                          onClick={() => {
+                            setNodeUpdated(true);
+                            showToast(c.nodeUpdatedToast(item.name));
+                          }}
+                        >
+                          {c.nodeUpdateBtn}
+                        </button>
+                      ) : (
+                        <span className="pnm-hub-tag">v1.3.1</span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

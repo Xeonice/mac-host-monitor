@@ -6,7 +6,7 @@ import { ElasticChromeCanvas } from './ElasticChromeCanvas';
 import { HostMonitorPreview } from './HostMonitorPreview';
 import { MacSelect } from './MacSelect';
 
-type CmdMode = 'agent' | 'skill' | 'cli';
+type CmdMode = 'agent' | 'hub' | 'node' | 'skill';
 type OutMode = 'agent' | 'cli' | 'yaml';
 
 const PRESETS: Record<ProbeType, { name: string; target: string; assert: string; log: string }> = {
@@ -104,7 +104,9 @@ export default function HomeClient() {
 
   const currentCmd = useMemo(() => {
     if (cmdMode === 'skill') return 'npx skills add Xeonice/mac-host-monitor';
-    if (cmdMode === 'cli') return `curl -fsSL ${SITE_URL}/install.sh | bash`;
+    if (cmdMode === 'hub') return `curl -fsSL ${SITE_URL}/install.sh | bash`;
+    if (cmdMode === 'node')
+      return `curl -fsSL ${SITE_URL}/install.sh | bash -s -- --node --hub http://<HUB_IP>:8096 --token <MHM-XXXX-YYYY>`;
     return t.hero.agentPrompt;
   }, [cmdMode, t.hero.agentPrompt]);
 
@@ -124,13 +126,29 @@ export default function HomeClient() {
       return t.act3.agentSentence(id, bType, tg, as, lg);
     }
     if (outMode === 'cli') {
-      const flag = bType === 'http' ? `--url ${tg}` : `--target ${tg}`;
-      const af = bType === 'http' && as ? ` --assert-json ${as}` : '';
-      return `mhm service add ${id} --type ${bType} ${flag}${af} --test` + (lg ? `\nmhm log-source add ${id} --file ${lg}` : '');
+      const targetFlagMap: Record<ProbeType, string> = {
+        http: `--http ${JSON.stringify(tg)}`,
+        tcp: `--tcp ${JSON.stringify(tg)}`,
+        docker: `--docker ${JSON.stringify(tg)}`,
+        launchd: `--launchd ${JSON.stringify(tg)}`,
+        k8s_pod: `--k8s-pod ${JSON.stringify(tg)}`,
+      };
+      const af = bType === 'http' && as ? ` --assert ${JSON.stringify(as)}` : '';
+      const groupFlag = bType === 'k8s_pod' ? ' --group k8s' : '';
+      return (
+        `mhm service add --id ${JSON.stringify(id)} --name ${JSON.stringify(id)}${groupFlag} ${targetFlagMap[bType]}${af} --test --json` +
+        (lg ? `\nmhm log-source add --service ${JSON.stringify(id)} --path ${JSON.stringify(lg)} --json` : '')
+      );
     }
-    const key = bType === 'http' ? 'url' : 'target';
-    const ay = bType === 'http' && as ? `\n  assert_json:\n    ${as.replace('=', ': ')}` : '';
-    return `# services.d/${id}.yaml\nid: ${id}\nprobe:\n  type: ${bType}\n  ${key}: ${tg}${ay}\ninterval: 30s\nalert_after_failures: 3`;
+    const checkBlockMap: Record<ProbeType, string> = {
+      http: `  - type: http\n    url: ${tg}` + (as ? `\n    assert_json:\n      - path: ${as.split('=')[0]}\n        equals: ${as.includes('=') ? as.split('=').slice(1).join('=') : 'true'}` : ''),
+      tcp: `  - type: tcp\n    host: ${tg.includes(':') ? tg.split(':')[0] : '127.0.0.1'}\n    port: ${tg.includes(':') ? tg.split(':')[1] : tg}`,
+      docker: `  - type: docker\n    container: ${tg}`,
+      launchd: `  - type: launchd\n    launchd_label: ${tg}`,
+      k8s_pod: `  - type: k8s_pod\n    namespace: ${tg.includes('/') ? tg.split('/')[0] : 'default'}\n    prefix: ${tg.includes('/') ? tg.split('/')[1] : tg}`,
+    };
+    const groupYaml = bType === 'k8s_pod' ? 'k8s' : 'host';
+    return `# ~/.config/macmini-monitor/services.d/${id}.yaml\nid: ${id}\nname: ${id}\nhost: local\ngroup: ${groupYaml}\ntype: composite\n${lg ? `log_service: ${id}\n` : ''}checks:\n${checkBlockMap[bType]}`;
   }, [bName, bType, bTarget, bAssert, bLog, outMode, t.act3]);
 
   const applyPreset = (tp: ProbeType) => {
@@ -239,8 +257,9 @@ export default function HomeClient() {
               {(
                 [
                   ['agent', t.hero.tabAgent],
+                  ['hub', t.hero.tabHub],
+                  ['node', t.hero.tabNode],
                   ['skill', t.hero.tabSkill],
-                  ['cli', t.hero.tabCli],
                 ] as Array<[CmdMode, string]>
               ).map(([k, lbl]) => (
                 <button key={k} type="button" className={cmdMode === k ? 'active' : ''} onClick={() => setCmdMode(k)}>
@@ -286,7 +305,7 @@ export default function HomeClient() {
             ))}
           </div>
 
-          <div className="apple-trio">
+          <div className="apple-quad">
             {t.act2.tiles.map((tile) => (
               <article key={tile.title} className="apple-tile">
                 <h3>{tile.title}</h3>
@@ -469,7 +488,7 @@ export default function HomeClient() {
             </div>
 
             {mcpOpen && (
-              <pre className="mcp-drawer">{`// 1. Local stdio MCP (18 tools + 3 prompts + 3 resources, zero open ports)
+              <pre className="mcp-drawer">{`// 1. Local stdio MCP (20 tools + 3 prompts + 4 resources, read-only fleet inspection, zero open ports)
 {
   "mcpServers": {
     "mac-host-monitor": {

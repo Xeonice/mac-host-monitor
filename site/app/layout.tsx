@@ -4,9 +4,9 @@ import { SITE_URL } from '../lib/i18n';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'Mac Host Monitor — Unified macOS Monitoring for Humans & AI Agents',
+  title: 'Mac Host Monitor — Native Multi-Mac Fleet Control Plane for Humans & AI Agents',
   description:
-    'Open-source GPLv3 Apple-style macOS host monitor combining Apple Silicon telemetry, composable service probes, VictoriaLogs, Telegram alerts, and AI Agent one-prompt install.',
+    'Open-source GPLv3 macOS monitoring hub & zero-port outbound sub-node pairing combining Apple Silicon telemetry, 30-day local SQLite rollups, composable probes, VictoriaLogs, prebuilt atomic updates, and read-only 20-tool fleet MCP.',
   metadataBase: new URL(SITE_URL),
   alternates: {
     canonical: SITE_URL,
@@ -15,9 +15,9 @@ export const metadata: Metadata = {
     },
   },
   openGraph: {
-    title: 'Mac Host Monitor — Unified macOS Monitoring for Humans & AI Agents',
+    title: 'Mac Host Monitor — One Hub Mac for Your Entire Mac Fleet',
     description:
-      'One-prompt AI Agent installation, deterministic mhm CLI & optional stdio MCP, composable service probes, and unified VictoriaLogs.',
+      'Zero-port sub-node pairing (MHM-XXXX-YYYY), Apple Silicon telemetry, composable service probes, VictoriaLogs, background atomic updates, and deterministic mhm CLI + read-only 20-tool fleet MCP.',
     url: SITE_URL,
     type: 'website',
     images: [{ url: '/screenshots/overview-light.png', width: 2880, height: 1800 }],
