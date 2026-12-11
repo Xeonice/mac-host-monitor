@@ -1,10 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import yaml from 'js-yaml';
-import { VECTOR_D_DIR, expandHome } from './env.js';
+import { VECTOR_D_DIR, expandHome, loadNodeConfig } from './env.js';
 import { discoverLocalServices, getNodeOnboardingInfo } from './discovery.js';
 import { queryLogs } from './logs.js';
 import { MCP_SERVER_VERSION, runMcpStdioServer } from './mcp.js';
+import { joinHub, leaveHub, runNodeAgent } from './node-agent.js';
+import { nodeRegistry, queryHubInternal } from './nodes.js';
 import {
   addLogSource,
   getAlertsOverview,
@@ -64,6 +66,8 @@ function parseArgv(argv: string[]): ParsedArgs {
     'force',
     'run-job',
     'skip-restart',
+    'keep-local-web',
+    'skip-launchd',
   ]);
 
   for (let i = 0; i < argv.length; i++) {
@@ -278,8 +282,13 @@ Usage:
   mhm version [--json]                        查看当前运行版本、Release 标签与构建时间
   mhm update [--check] [--version <vX.Y.Z>] [--force] [--json]
                                               检查或升级至官方 GitHub Release（原子切换 + 失败自动恢复）
-  mhm onboarding [--json]                     输出 Beszel SSH 公钥与多节点回连信息
-  mhm mcp                                     以 stdio 模式运行本地 MCP Server（19 工具 + Prompts + Resources）
+  mhm join --hub <URL> --token <CODE> [--name <名>] [--cf-client-id <id> --cf-client-secret <sec>] [--keep-local-web] [--json]
+                                              将本台 Mac 配对并切换为轻量子节点（零监听端口）
+  mhm leave [--json]                          解除子节点配对并停止 node-agent
+  mhm nodes [--json]                          查看 Hub 与全部已配对子 Mac 节点状态
+  mhm node-agent                              在前台运行子节点心跳与反向 RPC 守护进程
+  mhm onboarding [--json]                     输出节点配对与可选 Beszel 兼容信息
+  mhm mcp                                     以 stdio 模式运行本地 MCP Server（支持全集群只读巡检）
 
 Probe Flags (可重复组合):
   --http <url>               HTTP/HTTPS 健康检查
@@ -331,14 +340,21 @@ async function main() {
     const report = await runDoctor();
     out(report, asJson, () => {
       console.log(
-        `Host: ${report.host} (${report.platform})  Version: v${report.version.version}  Status: ${report.ok ? 'OK' : 'ISSUES FOUND'}`,
+        `Host: ${report.host} (${report.platform})  Role: ${report.role || 'hub'}  Version: v${report.version.version}  Status: ${report.ok ? 'OK' : 'ISSUES FOUND'}`,
       );
-      console.log(
-        `Endpoints: web=${report.endpoints.web.ok ? 'UP' : 'DOWN'}  beszel=${report.endpoints.beszel.ok ? 'UP' : 'DOWN'}  victorialogs=${report.endpoints.victorialogs.ok ? 'UP' : 'DOWN'}`,
-      );
-      console.log(
-        `Beszel Systems: ${report.beszelSystems}  HTTP MCP: ${report.mcpHttpEnabled ? 'ON' : 'OFF'}  Docker Socket: ${report.dockerSocket || 'none'}`,
-      );
+      if (report.role === 'node') {
+        console.log(
+          `Hub: ${report.hubUrl || '(unpaired)'}  Reachable: ${report.hubReachable ? 'YES' : 'NO'}  Docker Socket: ${report.dockerSocket || 'none'}`,
+        );
+      } else {
+        const ep = report.endpoints;
+        console.log(
+          `Endpoints: web=${ep?.web?.ok ? 'UP' : 'DOWN'}  gateway(:${report.nodeGateway?.port ?? 8096})=${ep?.nodeGateway?.ok ? 'UP' : 'DOWN'}  victorialogs=${ep?.victorialogs?.ok ? 'UP' : 'DOWN'}  beszel=${ep?.beszel?.ok ? 'UP' : 'OFF (optional)'}`,
+        );
+        console.log(
+          `Paired Nodes: ${report.pairedNodes?.online ?? 0}/${report.pairedNodes?.total ?? 0} online  Beszel Systems: ${report.beszelSystems ?? 0}  HTTP MCP: ${report.mcpHttpEnabled ? 'ON' : 'OFF'}  Docker Socket: ${report.dockerSocket || 'none'}`,
+        );
+      }
       for (const a of report.launchAgents) {
         console.log(`  [${a.loaded ? 'LOADED' : 'OFF   '}] ${a.label}${a.pid ? ` (PID ${a.pid})` : ''}`);
       }
@@ -353,7 +369,7 @@ async function main() {
 
   if (cmd === 'metrics') {
     const range = normalizeRange(getFlag(parsed, 'range') || '1h');
-    const data = getHostMetrics({
+    const data = await getHostMetrics({
       host: getFlag(parsed, 'host'),
       range,
       includeSeries: parsed.booleans.has('series'),
@@ -755,6 +771,62 @@ async function main() {
       }
     });
     if (result.phase !== 'completed') process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'join') {
+    const hubUrl = getFlag(parsed, 'hub') || '';
+    const token = getFlag(parsed, 'token') || '';
+    const res = await joinHub({
+      hubUrl,
+      token,
+      name: getFlag(parsed, 'name'),
+      cfClientId: getFlag(parsed, 'cf-client-id'),
+      cfClientSecret: getFlag(parsed, 'cf-client-secret'),
+      keepLocalWeb: parsed.booleans.has('keep-local-web'),
+      skipLaunchd: parsed.booleans.has('skip-launchd'),
+    });
+    out(res, asJson, () => {
+      console.log(`[OK] 已配对至 Hub (${res.hubName || res.hubUrl})`);
+      console.log(`  Node:   ${res.nodeName} (id=${res.nodeId})`);
+      console.log(`  Config: ${res.nodeEnvFile}`);
+      if (res.nodePlist) console.log(`  Agent:  local.monitor.node (${res.nodePlist})`);
+      if (res.vectorConfigured) console.log('  Vector: 已配置转发日志至 Hub (/api/node/logs/ingest)');
+    });
+    return;
+  }
+
+  if (cmd === 'leave') {
+    const res = await leaveHub({ skipLaunchd: parsed.booleans.has('skip-launchd') });
+    out(res, asJson, () => {
+      console.log(res.previousNode ? `[OK] 已取消节点配对：${res.previousNode}` : '[OK] 本机当前未处于子节点模式');
+    });
+    return;
+  }
+
+  if (cmd === 'node-agent') {
+    await runNodeAgent();
+    return;
+  }
+
+  if (cmd === 'nodes') {
+    const nodeCfg = loadNodeConfig();
+    if (nodeCfg) {
+      out({ role: 'node', hubUrl: nodeCfg.hubUrl, nodeId: nodeCfg.nodeId, nodeName: nodeCfg.nodeName }, asJson, () => {
+        console.log(`当前机器运行在子 Node 模式：${nodeCfg.nodeName} -> Hub ${nodeCfg.hubUrl}`);
+      });
+      return;
+    }
+    const live = await queryHubInternal<{ hosts: any[] }>('/api/internal/nodes');
+    const hosts = live?.hosts || nodeRegistry.listManagedHosts();
+    out({ role: 'hub', total: hosts.length, hosts }, asJson, () => {
+      console.log(`Managed Nodes (${hosts.length}):`);
+      for (const h of hosts) {
+        console.log(
+          `  [${(h.status || 'up').toUpperCase().padEnd(4)}] ${h.name} (${h.role}) · ${h.chip || 'Mac'}${h.memoryGb ? ` ${h.memoryGb}GB` : ''} · ${h.agentVersion || '-'} · ${h.host}`,
+        );
+      }
+    });
     return;
   }
 

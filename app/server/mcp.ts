@@ -2,13 +2,16 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import readline from 'node:readline';
 import type { Context } from 'hono';
+import { getLocalHostName } from './beszel.js';
 import { CONFIG_DIR, readEnvFile } from './env.js';
 import { discoverLocalServices, getNodeOnboardingInfo } from './discovery.js';
 import { queryLogs } from './logs.js';
 import {
   addLogSource,
+  callReadonlyNodeRpc,
   getAlertsOverview,
   getHostMetrics,
+  getManagedHostsAsync,
   getServicesOverview,
   listLogHosts,
   listLogServices,
@@ -16,6 +19,7 @@ import {
   listWorkloads,
   normalizeRange,
   removeLogSource,
+  resolvePairedNodeAsync,
   runDoctor,
   safeId,
   setAlertRule,
@@ -30,7 +34,7 @@ import {
   type ServiceDef,
 } from './probes.js';
 import { checkForUpdates } from './updater.js';
-import { APP_VERSION } from './version.js';
+import { APP_VERSION, getBuildMeta } from './version.js';
 
 export const MCP_SERVER_VERSION = APP_VERSION;
 export type McpScope = 'admin' | 'readonly';
@@ -51,6 +55,19 @@ export interface McpToolDef {
 }
 
 export const MCP_TOOLS: McpToolDef[] = [
+  {
+    name: 'list_nodes',
+    description:
+      'List the central Hub Mac, all paired Mac Sub-Nodes (with hardware chip/RAM, online/offline status, agent version, and reverse-RPC state), and any optional legacy Beszel hosts.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: {
+      title: 'List Managed Hub & Paired Sub-Nodes',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
   {
     name: 'get_host_overview',
     description:
@@ -98,8 +115,14 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: 'get_monitor_doctor',
     description:
-      'Inspect mac-host-monitor installation health: Homebrew binaries, LaunchAgents, Beszel registered systems count, Docker socket, and local endpoints.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      'Inspect mac-host-monitor installation health on the Hub (Node Gateway :8096, VictoriaLogs, Vector, paired nodes, optional Beszel) or on a paired Mac sub-node.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        host: { type: 'string', description: 'Optional paired Mac node name/ID (defaults to local Hub).' },
+      },
+      additionalProperties: false,
+    },
     annotations: {
       title: 'Run Monitor Doctor Self-Check',
       readOnlyHint: true,
@@ -115,7 +138,10 @@ export const MCP_TOOLS: McpToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        host: { type: 'string' },
+        host: {
+          type: 'string',
+          description: 'Optional host name/ID, or "all" to aggregate local Hub and all paired Mac sub-nodes.',
+        },
         range: { type: 'string', enum: ['1h', '24h', '7d', '30d'], default: '24h' },
         incidents_only: {
           type: 'boolean',
@@ -136,17 +162,18 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: 'discover_services',
     description:
-      'Scan this Mac for listening TCP ports, running Docker/Kubernetes containers, and user LaunchAgents so the user can choose which services to monitor.',
+      'Scan the local Mac Hub or a paired Mac sub-node for listening TCP ports, running Docker/Kubernetes containers, and user LaunchAgents.',
     inputSchema: {
       type: 'object',
       properties: {
+        host: { type: 'string', description: 'Optional paired Mac node name/ID (defaults to local Hub).' },
         kind: { type: 'string', enum: ['port', 'container', 'launchagent'] },
         unmonitored_only: { type: 'boolean', description: 'Return only candidates not yet monitored.' },
       },
       additionalProperties: false,
     },
     annotations: {
-      title: 'Discover Local Services',
+      title: 'Discover Host Services',
       readOnlyHint: true,
       destructiveHint: false,
       idempotentHint: true,
@@ -155,8 +182,14 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'list_services',
-    description: 'List all currently configured, drop-in, and auto-discovered service probe definitions.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    description: 'List all currently configured, drop-in, and auto-discovered service probe definitions for the Hub or a paired node.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        host: { type: 'string', description: 'Optional paired Mac node name/ID (defaults to local Hub).' },
+      },
+      additionalProperties: false,
+    },
     annotations: {
       title: 'List Service Definitions',
       readOnlyHint: true,
@@ -167,13 +200,14 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'test_service',
-    description: 'Dry-run a composable service probe definition without writing it to disk.',
+    description: 'Dry-run a composable service probe definition on the local Hub without writing it to disk.',
     inputSchema: {
       type: 'object',
       required: ['name', 'checks'],
       properties: {
         id: { type: 'string' },
         name: { type: 'string' },
+        host: { type: 'string', description: 'Local Hub only; remote sub-node tests via MCP are disabled.' },
         group: { type: 'string', enum: ['host', 'k8s', 'monitor'] },
         checks: {
           type: 'array',
@@ -194,7 +228,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: 'upsert_service',
     description:
-      'Add or update a drop-in monitored service in ~/.config/macmini-monitor/services.d/. Tests the probe live first by default and rejects if unhealthy unless allow_unhealthy is true. Never modifies base services.yaml.',
+      'Add or update a drop-in monitored service on the local Hub (~/.config/macmini-monitor/services.d/). Rejects remote paired node hosts (manage sub-nodes in the Hub Web UI or directly on the node).',
     inputSchema: {
       type: 'object',
       required: ['name', 'checks'],
@@ -203,7 +237,7 @@ export const MCP_TOOLS: McpToolDef[] = [
         name: { type: 'string' },
         badge: { type: 'string' },
         group: { type: 'string', enum: ['host', 'k8s', 'monitor'] },
-        host: { type: 'string' },
+        host: { type: 'string', description: 'Local Hub only; paired sub-node writes are rejected.' },
         log_service: { type: 'string' },
         force_direct_telegram: { type: 'boolean' },
         checks: { type: 'array', items: { type: 'object' } },
@@ -221,11 +255,14 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'remove_service',
-    description: 'Remove a drop-in monitored service by id from ~/.config/macmini-monitor/services.d/.',
+    description: 'Remove a local Hub drop-in monitored service by id from ~/.config/macmini-monitor/services.d/. Rejects remote paired node hosts.',
     inputSchema: {
       type: 'object',
       required: ['id'],
-      properties: { id: { type: 'string' } },
+      properties: {
+        id: { type: 'string' },
+        host: { type: 'string', description: 'Local Hub only; paired sub-node writes are rejected.' },
+      },
       additionalProperties: false,
     },
     annotations: {
@@ -280,8 +317,14 @@ export const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'list_log_sources',
-    description: 'List custom Vector drop-in log source YAML files under ~/.config/macmini-monitor/vector.d/.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    description: 'List custom Vector drop-in log source YAML files under ~/.config/macmini-monitor/vector.d/ on the Hub or a paired node.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        host: { type: 'string', description: 'Optional paired Mac node name/ID (defaults to local Hub).' },
+      },
+      additionalProperties: false,
+    },
     annotations: {
       title: 'List Custom Vector Log Sources',
       readOnlyHint: true,
@@ -293,12 +336,13 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: 'manage_log_source',
     description:
-      'Add or remove a custom local log file glob under ~/.config/macmini-monitor/vector.d/. Runs vector validate with automatic rollback on syntax errors and reloads Vector.',
+      'Add or remove a custom local Hub log file glob under ~/.config/macmini-monitor/vector.d/. Rejects remote paired node hosts.',
     inputSchema: {
       type: 'object',
       required: ['action', 'service'],
       properties: {
         action: { type: 'string', enum: ['add', 'remove'] },
+        host: { type: 'string', description: 'Local Hub only; paired sub-node writes are rejected.' },
         service: { type: 'string', description: 'Logical service name used in VictoriaLogs & alerts.' },
         path: { type: 'string', description: 'Required for action=add. File glob path, e.g. ~/logs/my-api/*.log' },
       },
@@ -398,7 +442,7 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: 'get_onboarding_info',
     description:
-      'Retrieve this Hub node Beszel SSH public key, recommended LAN/Tailscale return IP, and VictoriaLogs push endpoint for onboarding additional Mac/Linux/NAS nodes.',
+      'Retrieve Hub pairing/gateway metadata (port 8096 URL, pairing API path), optional Beszel compatibility key, and VictoriaLogs push endpoint.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: {
       title: 'Get Multi-Node Onboarding Info',
@@ -411,10 +455,19 @@ export const MCP_TOOLS: McpToolDef[] = [
   {
     name: 'check_for_updates',
     description:
-      'Check whether a newer official GitHub Release of Mac Host Monitor is available, returning current build metadata, latest release tag, release notes, and upgrade guidance.',
+      'Check whether a newer official GitHub Release of Mac Host Monitor is available for the Hub and paired Mac sub-nodes, returning build metadata, latest release tag, release notes, and per-node versions.',
     inputSchema: {
       type: 'object',
       properties: {
+        host: {
+          type: 'string',
+          description: 'Optional paired Mac node name/ID to run a live check on that node.',
+        },
+        include_nodes: {
+          type: 'boolean',
+          default: true,
+          description: 'Include version comparison for paired sub-nodes against latest Release.',
+        },
         force: {
           type: 'boolean',
           default: false,
@@ -526,6 +579,12 @@ function buildPromptMessages(name: string, args: Record<string, string> = {}) {
 
 const MCP_RESOURCES = [
   {
+    uri: 'monitor://nodes/list',
+    name: 'Managed Hub & Paired Sub-Nodes',
+    description: 'Hub Mac and all paired Mac sub-nodes with chip, memory, status, version, and RPC state.',
+    mimeType: 'application/json',
+  },
+  {
     uri: 'monitor://host/overview',
     name: 'Host Hardware Overview',
     description: 'Current CPU, unified memory, GPU, power, thermals, disk, network, and 1h trend summary.',
@@ -547,8 +606,17 @@ const MCP_RESOURCES = [
 
 async function readMcpResource(uri: string, useCachedSnapshots: boolean) {
   let payload: unknown;
-  if (uri === 'monitor://host/overview') {
-    payload = getHostMetrics({ range: '1h' });
+  if (uri === 'monitor://nodes/list') {
+    const nodes = await getManagedHostsAsync();
+    payload = {
+      hubName: getLocalHostName(),
+      hubVersion: getBuildMeta().tag,
+      total: nodes.length,
+      online: nodes.filter((n) => n.status === 'up').length,
+      nodes,
+    };
+  } else if (uri === 'monitor://host/overview') {
+    payload = await getHostMetrics({ range: '1h' });
   } else if (uri === 'monitor://services/status') {
     payload = await getServicesOverview({ range: '24h', useCachedSnapshots });
   } else if (uri === 'monitor://alerts/recent') {
@@ -565,6 +633,36 @@ async function readMcpResource(uri: string, useCachedSnapshots: boolean) {
       },
     ],
   };
+}
+
+function assertLocalHostMutationOnly(hostArg: unknown, toolName: string): void {
+  const h = String(hostArg || '').trim();
+  if (!h) return;
+  const lower = h.toLowerCase();
+  const localLower = getLocalHostName().toLowerCase();
+  if (lower === 'local' || lower === 'localhost' || lower === '127.0.0.1' || lower === localLower) {
+    return;
+  }
+  const err = new Error(
+    `Forbidden: MCP tool "${toolName}" only allows mutating the local Hub host (received host="${h}"). Manage paired sub-nodes via the Hub Web UI or directly on the node.`,
+  );
+  (err as any).rpcCode = -32003;
+  throw err;
+}
+
+function compareSemverTag(cur?: string | null, target?: string | null): boolean {
+  const parse = (s?: string | null) => {
+    const m = String(s || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  };
+  const c = parse(cur);
+  const t = parse(target);
+  if (!c || !t) return false;
+  for (let i = 0; i < 3; i++) {
+    if (t[i] > c[i]) return true;
+    if (t[i] < c[i]) return false;
+  }
+  return false;
 }
 
 // ==================== TOOL DISPATCH ====================
@@ -584,6 +682,17 @@ export async function handleMcpToolCall(
   }
 
   switch (name) {
+    case 'list_nodes': {
+      const nodes = await getManagedHostsAsync();
+      return {
+        hubName: getLocalHostName(),
+        hubVersion: getBuildMeta().tag,
+        total: nodes.length,
+        online: nodes.filter((n) => n.status === 'up').length,
+        nodes,
+      };
+    }
+
     case 'get_host_overview':
       return getHostMetrics({
         host: args.host,
@@ -600,14 +709,19 @@ export async function handleMcpToolCall(
         limit: args.limit,
       });
 
-    case 'get_monitor_doctor':
+    case 'get_monitor_doctor': {
+      const paired = await resolvePairedNodeAsync(args.host);
+      if (paired) {
+        return callReadonlyNodeRpc(paired.id, paired.name, 'get_doctor', {});
+      }
       return runDoctor();
+    }
 
     // Legacy compatibility alias
     case 'get_host_health': {
       const [doctor, services] = await Promise.all([
         runDoctor(),
-        getServicesOverview({ range: '24h', useCachedSnapshots }),
+        getServicesOverview({ host: args.host, range: '24h', useCachedSnapshots }),
       ]);
       return { doctor, services };
     }
@@ -621,22 +735,51 @@ export async function handleMcpToolCall(
       });
 
     case 'discover_services': {
-      const res = await discoverLocalServices();
-      let candidates = res.candidates;
-      if (args.kind) candidates = candidates.filter((c) => c.kind === args.kind);
-      if (args.unmonitored_only) candidates = candidates.filter((c) => !c.alreadyMonitored);
-      return { scannedAt: res.scannedAt, total: candidates.length, candidates };
+      const paired = await resolvePairedNodeAsync(args.host);
+      const res = paired
+        ? await callReadonlyNodeRpc<{ scannedAt: number; candidates: any[] }>(
+            paired.id,
+            paired.name,
+            'discover_services',
+            {},
+          )
+        : await discoverLocalServices();
+      let candidates = Array.isArray(res?.candidates) ? res.candidates : [];
+      if (args.kind) candidates = candidates.filter((c: any) => c.kind === args.kind);
+      if (args.unmonitored_only) candidates = candidates.filter((c: any) => !c.alreadyMonitored);
+      return {
+        host: paired ? paired.name : getLocalHostName(),
+        scannedAt: res?.scannedAt || Date.now(),
+        total: candidates.length,
+        candidates,
+      };
     }
 
     case 'list_services': {
+      const paired = await resolvePairedNodeAsync(args.host);
+      if (paired) {
+        const res = await callReadonlyNodeRpc<{ interval_seconds?: number; services?: any[] }>(
+          paired.id,
+          paired.name,
+          'list_services',
+          {},
+        );
+        return {
+          host: paired.name,
+          interval_seconds: res?.interval_seconds ?? 30,
+          services: res?.services || [],
+        };
+      }
       const cfg = loadServicesConfig();
       return {
+        host: getLocalHostName(),
         interval_seconds: cfg.interval_seconds,
         services: cfg.services.map(({ _sourceFile, ...rest }) => rest),
       };
     }
 
     case 'test_service': {
+      assertLocalHostMutationOnly(args.host, name);
       const def: ServiceDef = {
         id: safeId(args.id || args.name || 'test'),
         name: String(args.name || 'Test Service'),
@@ -649,12 +792,13 @@ export async function handleMcpToolCall(
 
     case 'upsert_service':
     case 'add_service': {
+      assertLocalHostMutationOnly(args.host, name);
       const def: ServiceDef = {
         id: safeId(args.id || args.name),
         name: String(args.name || ''),
         badge: args.badge,
         group: args.group || 'host',
-        host: args.host || 'local',
+        host: 'local',
         type: 'composite',
         checks: Array.isArray(args.checks) ? args.checks : [],
         log_service: args.log_service || 'all',
@@ -677,6 +821,7 @@ export async function handleMcpToolCall(
     }
 
     case 'remove_service':
+      assertLocalHostMutationOnly(args.host, name);
       return deleteDropinService(String(args.id || ''));
 
     case 'list_log_services': {
@@ -695,10 +840,16 @@ export async function handleMcpToolCall(
         limit: Math.min(Number(args.limit || 50), 200),
       });
 
-    case 'list_log_sources':
-      return { sources: listLogSources() };
+    case 'list_log_sources': {
+      const paired = await resolvePairedNodeAsync(args.host);
+      if (paired) {
+        return callReadonlyNodeRpc(paired.id, paired.name, 'list_log_sources', {});
+      }
+      return { host: getLocalHostName(), sources: listLogSources() };
+    }
 
     case 'manage_log_source': {
+      assertLocalHostMutationOnly(args.host, name);
       const action = String(args.action || '');
       const service = String(args.service || '');
       if (action === 'add') {
@@ -712,6 +863,7 @@ export async function handleMcpToolCall(
 
     // Legacy compatibility alias
     case 'add_log_source':
+      assertLocalHostMutationOnly(args.host, name);
       return addLogSource({ service: String(args.service || ''), logPath: String(args.path || '') });
 
     case 'get_alerts':
@@ -744,8 +896,29 @@ export async function handleMcpToolCall(
     case 'get_onboarding_info':
       return getNodeOnboardingInfo();
 
-    case 'check_for_updates':
-      return checkForUpdates({ force: Boolean(args.force) });
+    case 'check_for_updates': {
+      const paired = await resolvePairedNodeAsync(args.host);
+      if (paired) {
+        return callReadonlyNodeRpc(paired.id, paired.name, 'check_updates', { force: Boolean(args.force) });
+      }
+      const hubCheck = await checkForUpdates({ force: Boolean(args.force) });
+      if (args.include_nodes === false) {
+        return hubCheck;
+      }
+      const hosts = await getManagedHostsAsync();
+      const targetTag = hubCheck.latest?.tag || hubCheck.current.tag || getBuildMeta().tag;
+      const nodes = hosts
+        .filter((h) => h.source === 'paired')
+        .map((n) => ({
+          id: n.id,
+          name: n.name,
+          status: n.status,
+          agentVersion: n.agentVersion || null,
+          latestTag: targetTag,
+          updateAvailable: compareSemverTag(n.agentVersion, targetTag),
+        }));
+      return { ...hubCheck, nodes };
+    }
 
     default: {
       const err = new Error(`Unknown MCP tool: ${name}`);

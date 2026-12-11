@@ -8,6 +8,7 @@ import type {
   LogServiceStat,
   ProbeLayer,
   ServiceDef,
+  ServiceRange,
   ServiceStatus,
 } from '../types';
 import { MacSelect, type MacSelectOption } from './MacSelect';
@@ -34,13 +35,36 @@ function createEmptyCheck(type: AtomicCheckDef['type'] = 'http'): AtomicCheckDef
 interface ServiceEditorModalProps {
   initial?: ServiceDef | null;
   hosts: HostSummary[];
+  defaultHost?: string;
+  range?: ServiceRange;
   onClose: () => void;
-  onSaved: (services: ServiceStatus[], msg: string) => void;
+  onSaved: (services: ServiceStatus[], msg: string, savedHost?: string) => void;
 }
+
+const DOCKER_ZEROCFG_SNIPPET = `# Docker Compose labels (scanned every 30s on Hub & Sub-Nodes)
+labels:
+  monitor.enable: "true"
+  monitor.name: "My App"
+  monitor.port: "8080"
+  monitor.health_path: "/health"
+  monitor.log_service: "my-app"`;
+
+const DROPIN_ZEROCFG_SNIPPET = `# Host YAML drop-in + log auto-forwarding (Hub & Sub-Nodes)
+# 1) ~/.config/macmini-monitor/services.d/my-app.yaml
+id: my-app
+name: My App
+group: host
+log_service: my-app
+checks:
+  - type: http
+    url: http://127.0.0.1:8080/health
+# 2) Write or symlink logs -> ~/logs/my-app/*.log`;
 
 export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   initial,
   hosts,
+  defaultHost,
+  range = '24h',
   onClose,
   onSaved,
 }) => {
@@ -48,11 +72,21 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const sm = t.serviceModal;
   const sv = t.services;
 
+  const isLocalHostName = (name?: string) =>
+    !name || name === 'local' || Boolean(hosts.find((h) => h.name === name)?.isLocal);
+
+  const resolvedDefaultHost =
+    initial?.host && initial.host !== 'local'
+      ? initial.host
+      : defaultHost && !isLocalHostName(defaultHost)
+        ? defaultHost
+        : 'local';
+
   const isEdit = Boolean(initial && initial._source === 'dropin');
   const [name, setName] = useState(initial?.name || '');
   const [id, setId] = useState(initial?.id || '');
   const [group, setGroup] = useState<'host' | 'k8s' | 'monitor'>(initial?.group || 'host');
-  const [host, setHost] = useState(initial?.host || 'local');
+  const [host, setHost] = useState(resolvedDefaultHost);
   const [logService, setLogService] = useState(initial?.log_service || 'all');
   const [forceDirect, setForceDirect] = useState(Boolean(initial?.force_direct_telegram));
   const [checks, setChecks] = useState<AtomicCheckDef[]>(
@@ -60,6 +94,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   );
   const [logServices, setLogServices] = useState<LogServiceStat[]>([]);
   const [testing, setTesting] = useState(false);
+  const [copiedZeroCfg, setCopiedZeroCfg] = useState<'docker' | 'dropin' | null>(null);
   const [testResult, setTestResult] = useState<{
     status: 'up' | 'warn' | 'down';
     latencyMs: number;
@@ -147,12 +182,27 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
     );
   };
 
+  const resolveTargetHost = (): string | undefined => {
+    if (!host || host === 'local' || isLocalHostName(host)) return undefined;
+    return host;
+  };
+
+  const handleCopySnippet = async (kind: 'docker' | 'dropin', text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedZeroCfg(kind);
+      setTimeout(() => setCopiedZeroCfg((cur) => (cur === kind ? null : cur)), 1800);
+    } catch {
+      // ignore clipboard errors inside modal
+    }
+  };
+
   const handleTest = async () => {
     setError('');
     setTesting(true);
     setTestResult(null);
     try {
-      const res = await api.testService(buildPayload());
+      const res = await api.testService(buildPayload(), resolveTargetHost());
       setTestResult(res);
     } catch (e: any) {
       setError(e?.message || sm.errTestFailed);
@@ -173,8 +223,9 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
     }
     setSaving(true);
     try {
-      const res = await api.saveService(buildPayload());
-      onSaved(res.services, isEdit ? sm.toastUpdated(name.trim()) : sm.toastAdded(name.trim()));
+      const targetHost = resolveTargetHost();
+      const res = await api.saveService(buildPayload(), targetHost, range);
+      onSaved(res.services, isEdit ? sm.toastUpdated(name.trim()) : sm.toastAdded(name.trim()), host);
       onClose();
     } catch (e: any) {
       setError(e?.message || sm.errSaveFailed);
@@ -460,6 +511,39 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
           )}
 
           {error && <div style={{ color: 'var(--w-red)', fontSize: 12, marginTop: 8 }}>{error}</div>}
+
+          <details className="svc-zerocfg">
+            <summary>{sm.zeroCfgTitle}</summary>
+            <div className="svc-zerocfg-body">
+              <p className="svc-zerocfg-desc">{sm.zeroCfgDesc}</p>
+              <div className="svc-zerocfg-block">
+                <div className="svc-zerocfg-bar">
+                  <span>Docker Labels</span>
+                  <button
+                    type="button"
+                    className="btn link"
+                    onClick={() => void handleCopySnippet('docker', DOCKER_ZEROCFG_SNIPPET)}
+                  >
+                    {copiedZeroCfg === 'docker' ? t.wizard.copied : t.wizard.copy}
+                  </button>
+                </div>
+                <pre className="svc-zerocfg-pre mono">{DOCKER_ZEROCFG_SNIPPET}</pre>
+              </div>
+              <div className="svc-zerocfg-block">
+                <div className="svc-zerocfg-bar">
+                  <span>services.d &amp; ~/logs</span>
+                  <button
+                    type="button"
+                    className="btn link"
+                    onClick={() => void handleCopySnippet('dropin', DROPIN_ZEROCFG_SNIPPET)}
+                  >
+                    {copiedZeroCfg === 'dropin' ? t.wizard.copied : t.wizard.copy}
+                  </button>
+                </div>
+                <pre className="svc-zerocfg-pre mono">{DROPIN_ZEROCFG_SNIPPET}</pre>
+              </div>
+            </div>
+          </details>
         </div>
 
         <div className="modal-foot">
@@ -481,12 +565,14 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
 };
 
 interface ServiceDiscoveryModalProps {
+  hostName?: string;
   onClose: () => void;
   onQuickAdd: (draft: ServiceDef) => Promise<void>;
   onCustomize: (draft: ServiceDef) => void;
 }
 
 export const ServiceDiscoveryModal: React.FC<ServiceDiscoveryModalProps> = ({
+  hostName,
   onClose,
   onQuickAdd,
   onCustomize,
@@ -502,7 +588,7 @@ export const ServiceDiscoveryModal: React.FC<ServiceDiscoveryModalProps> = ({
   const scan = async () => {
     setLoading(true);
     try {
-      const res = await api.discoverServices();
+      const res = await api.discoverServices(hostName);
       setCandidates(res.candidates);
     } finally {
       setLoading(false);
@@ -516,7 +602,8 @@ export const ServiceDiscoveryModal: React.FC<ServiceDiscoveryModalProps> = ({
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onClose, hostName]);
 
   const visible = candidates.filter((c) => filter === 'all' || c.kind === filter);
 
@@ -526,7 +613,7 @@ export const ServiceDiscoveryModal: React.FC<ServiceDiscoveryModalProps> = ({
         <div className="modal-head">
           <div>
             <div className="modal-title">{dm.title}</div>
-            <div className="modal-sub">{dm.sub}</div>
+            <div className="modal-sub">{hostName ? `${hostName} · ${dm.sub}` : dm.sub}</div>
           </div>
           <button type="button" className="modal-close" onClick={onClose} aria-label={t.serviceModal.close}>
             ×

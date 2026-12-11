@@ -86,6 +86,60 @@ db.exec(`
     delivered INTEGER NOT NULL DEFAULT 1
   );
   CREATE INDEX IF NOT EXISTS idx_alert_events_ts ON alert_events (ts DESC);
+
+  CREATE TABLE IF NOT EXISTS macmon_samples_hourly (
+    hour_ts INTEGER NOT NULL,
+    host_id TEXT NOT NULL,
+    samples INTEGER NOT NULL DEFAULT 0,
+    cpu_sum REAL NOT NULL DEFAULT 0,
+    cpu_max REAL NOT NULL DEFAULT 0,
+    mem_sum REAL NOT NULL DEFAULT 0,
+    mem_max REAL NOT NULL DEFAULT 0,
+    mem_pressure_sum REAL NOT NULL DEFAULT 0,
+    gpu_sum REAL NOT NULL DEFAULT 0,
+    temp_max REAL NOT NULL DEFAULT 0,
+    sys_power_sum REAL NOT NULL DEFAULT 0,
+    disk_read_sum REAL NOT NULL DEFAULT 0,
+    disk_write_sum REAL NOT NULL DEFAULT 0,
+    net_in_sum REAL NOT NULL DEFAULT 0,
+    net_out_sum REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (host_id, hour_ts)
+  );
+  CREATE INDEX IF NOT EXISTS idx_macmon_hourly_lookup ON macmon_samples_hourly (host_id, hour_ts);
+
+  CREATE TABLE IF NOT EXISTS pairing_tokens (
+    id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    code_hint TEXT NOT NULL,
+    hub_url TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    used_by_node_id TEXT,
+    revoked_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_pairing_tokens_expires ON pairing_tokens (expires_at);
+
+  CREATE TABLE IF NOT EXISTS paired_nodes (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    token_hash TEXT NOT NULL,
+    chip TEXT NOT NULL DEFAULT '',
+    os_version TEXT NOT NULL DEFAULT '',
+    arch TEXT NOT NULL DEFAULT '',
+    core_count INTEGER NOT NULL DEFAULT 0,
+    memory_gb REAL NOT NULL DEFAULT 0,
+    lan_ip TEXT NOT NULL DEFAULT '',
+    tailscale_ip TEXT NOT NULL DEFAULT '',
+    agent_version TEXT NOT NULL DEFAULT '',
+    agent_commit TEXT NOT NULL DEFAULT '',
+    agent_built_at TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'offline',
+    last_seen_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    meta_json TEXT NOT NULL DEFAULT '{}'
+  );
+  CREATE INDEX IF NOT EXISTS idx_paired_nodes_token ON paired_nodes (token_hash);
 `);
 
 export interface AlertRuleRow {
@@ -159,6 +213,16 @@ const DEFAULT_RULES: AlertRuleRow[] = [
     channel: 'hermes_with_fallback',
     enabled: 1,
     description: '主磁盘占用率高于阈值',
+  },
+  {
+    id: 'node_offline',
+    name: '子节点离线告警',
+    kind: 'node',
+    threshold: 1,
+    duration_mins: 2,
+    channel: 'hermes_with_fallback',
+    enabled: 1,
+    description: '已配对子 Mac 心跳超时离线时告警，重连上线后发恢复通知',
   },
 ];
 
@@ -352,11 +416,124 @@ export function recordServiceCheckHourly(row: {
   }
 })();
 
+const insertMacmonSampleStmt = db.prepare(`
+  INSERT INTO macmon_samples (
+    ts, host_id, cpu_pct, mem_pct, mem_pressure, gpu_pct,
+    cpu_temp, gpu_temp, fan_rpm, sys_power, chip_power,
+    disk_read_mb, disk_write_mb, net_in_mb, net_out_mb
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+
+const upsertMacmonHourlyStmt = db.prepare(`
+  INSERT INTO macmon_samples_hourly (
+    hour_ts, host_id, samples,
+    cpu_sum, cpu_max, mem_sum, mem_max, mem_pressure_sum,
+    gpu_sum, temp_max, sys_power_sum,
+    disk_read_sum, disk_write_sum, net_in_sum, net_out_sum
+  ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(host_id, hour_ts) DO UPDATE SET
+    samples = macmon_samples_hourly.samples + 1,
+    cpu_sum = macmon_samples_hourly.cpu_sum + excluded.cpu_sum,
+    cpu_max = MAX(macmon_samples_hourly.cpu_max, excluded.cpu_max),
+    mem_sum = macmon_samples_hourly.mem_sum + excluded.mem_sum,
+    mem_max = MAX(macmon_samples_hourly.mem_max, excluded.mem_max),
+    mem_pressure_sum = macmon_samples_hourly.mem_pressure_sum + excluded.mem_pressure_sum,
+    gpu_sum = macmon_samples_hourly.gpu_sum + excluded.gpu_sum,
+    temp_max = MAX(macmon_samples_hourly.temp_max, excluded.temp_max),
+    sys_power_sum = macmon_samples_hourly.sys_power_sum + excluded.sys_power_sum,
+    disk_read_sum = macmon_samples_hourly.disk_read_sum + excluded.disk_read_sum,
+    disk_write_sum = macmon_samples_hourly.disk_write_sum + excluded.disk_write_sum,
+    net_in_sum = macmon_samples_hourly.net_in_sum + excluded.net_in_sum,
+    net_out_sum = macmon_samples_hourly.net_out_sum + excluded.net_out_sum
+`);
+
+export function recordMacmonSample(row: {
+  ts: number;
+  hostId: string;
+  cpuPct: number;
+  memPct: number;
+  memPressure: number;
+  gpuPct: number;
+  cpuTemp: number;
+  gpuTemp: number;
+  fanRpm: number;
+  sysPower: number;
+  chipPower: number;
+  diskReadMb: number;
+  diskWriteMb: number;
+  netInMb: number;
+  netOutMb: number;
+}) {
+  insertMacmonSampleStmt.run(
+    row.ts,
+    row.hostId,
+    Number(row.cpuPct.toFixed(2)),
+    Number(row.memPct.toFixed(2)),
+    Number(row.memPressure.toFixed(2)),
+    Number(row.gpuPct.toFixed(2)),
+    Number(row.cpuTemp.toFixed(2)),
+    Number(row.gpuTemp.toFixed(2)),
+    Math.round(row.fanRpm || 0),
+    Number(row.sysPower.toFixed(2)),
+    Number(row.chipPower.toFixed(2)),
+    Number(row.diskReadMb.toFixed(3)),
+    Number(row.diskWriteMb.toFixed(3)),
+    Number(row.netInMb.toFixed(3)),
+    Number(row.netOutMb.toFixed(3)),
+  );
+  const hourTs = Math.floor(row.ts / 3600_000) * 3600_000;
+  const maxTemp = Math.max(row.cpuTemp, row.gpuTemp);
+  upsertMacmonHourlyStmt.run(
+    hourTs,
+    row.hostId,
+    row.cpuPct,
+    row.cpuPct,
+    row.memPct,
+    row.memPct,
+    row.memPressure,
+    row.gpuPct,
+    maxTemp,
+    row.sysPower,
+    row.diskReadMb,
+    row.diskWriteMb,
+    row.netInMb,
+    row.netOutMb,
+  );
+}
+
+export function getMacmonHourlyHistory(hostId: string, sinceTs: number) {
+  const rows = db
+    .prepare('SELECT * FROM macmon_samples_hourly WHERE host_id = ? AND hour_ts >= ? ORDER BY hour_ts ASC')
+    .all(hostId, sinceTs) as Array<any>;
+  return rows.map((r) => {
+    const n = Math.max(1, Number(r.samples || 1));
+    return {
+      ts: Number(r.hour_ts),
+      host_id: String(r.host_id),
+      cpu_pct: Number((Number(r.cpu_sum) / n).toFixed(2)),
+      mem_pct: Number((Number(r.mem_sum) / n).toFixed(2)),
+      mem_pressure: Number((Number(r.mem_pressure_sum) / n).toFixed(1)),
+      gpu_pct: Number((Number(r.gpu_sum) / n).toFixed(2)),
+      cpu_temp: Number(Number(r.temp_max || 0).toFixed(1)),
+      gpu_temp: Number(Number(r.temp_max || 0).toFixed(1)),
+      fan_rpm: 0,
+      sys_power: Number((Number(r.sys_power_sum) / n).toFixed(2)),
+      chip_power: 0,
+      disk_read_mb: Number((Number(r.disk_read_sum) / n).toFixed(2)),
+      disk_write_mb: Number((Number(r.disk_write_sum) / n).toFixed(2)),
+      net_in_mb: Number((Number(r.net_in_sum) / n).toFixed(2)),
+      net_out_mb: Number((Number(r.net_out_sum) / n).toFixed(2)),
+    };
+  });
+}
+
 export function pruneOldData() {
   const cutoff7d = Date.now() - 7 * 24 * 3600 * 1000;
   const cutoff30d = Date.now() - 30 * 24 * 3600 * 1000;
   db.prepare('DELETE FROM macmon_samples WHERE ts < ?').run(cutoff7d);
+  db.prepare('DELETE FROM macmon_samples_hourly WHERE hour_ts < ?').run(cutoff30d);
   db.prepare('DELETE FROM service_checks WHERE ts < ?').run(cutoff7d);
   db.prepare('DELETE FROM service_checks_hourly WHERE hour_ts < ?').run(cutoff30d);
   db.prepare('DELETE FROM alert_events WHERE ts < ?').run(cutoff30d);
+  db.prepare('DELETE FROM pairing_tokens WHERE expires_at < ?').run(cutoff7d);
 }

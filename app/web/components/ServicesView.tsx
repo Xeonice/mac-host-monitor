@@ -52,8 +52,9 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
 
   const handleOpenEdit = async (svcId: string) => {
     try {
-      const res = await api.getServiceDefinitions();
-      const found = res.definitions.find((d) => d.id === svcId);
+      const res = await api.getServiceDefinitions(hostName);
+      const defs = res.definitions || res.services || [];
+      const found = defs.find((d) => d.id === svcId);
       if (found) {
         setEditingDef(found);
         setShowEditor(true);
@@ -220,12 +221,17 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
         <ServiceEditorModal
           initial={editingDef}
           hosts={hosts}
+          defaultHost={hostName}
+          range={range}
           onClose={() => {
             setShowEditor(false);
             setEditingDef(null);
           }}
-          onSaved={(updated, msg) => {
-            onServicesUpdated(updated);
+          onSaved={(updated, msg, savedHost) => {
+            const curIsLocal = hosts.find((h) => h.name === hostName)?.isLocal ?? false;
+            if (!savedHost || !hostName || savedHost === hostName || (savedHost === 'local' && curIsLocal)) {
+              onServicesUpdated(updated);
+            }
             onToast(msg);
           }}
         />
@@ -233,6 +239,7 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
 
       {showDiscover && (
         <ServiceDiscoveryModal
+          hostName={hostName}
           onClose={() => setShowDiscover(false)}
           onQuickAdd={async (draft) => {
             const res = await api.saveService(draft, hostName, range);

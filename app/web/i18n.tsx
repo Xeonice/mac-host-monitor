@@ -290,6 +290,8 @@ export interface AppMessages {
     errSaveFailed: string;
     toastUpdated: (name: string) => string;
     toastAdded: (name: string) => string;
+    zeroCfgTitle: string;
+    zeroCfgDesc: string;
   };
   discoverModal: {
     title: string;
@@ -311,25 +313,52 @@ export interface AppMessages {
   };
   wizard: {
     title: string;
-    sub: (host: string, ip: string) => string;
-    tabLinux: string;
-    tabMac: string;
-    tabLabels: string;
-    tabDropin: string;
+    tabPair: string;
+    tabNodes: (n: number) => string;
+    codeLabel: string;
+    clickCopyCode: string;
+    regenCode: string;
+    waitingPair: string;
+    expiresIn: (mmss: string) => string;
+    expired: string;
+    pairedSuccess: (name: string) => string;
+    viewNodes: string;
+    cmdFresh: string;
+    cmdJoin: string;
+    expand: string;
+    collapse: string;
+    copyCmd: string;
+    copiedCmd: string;
+    outboundHint: string;
+    epMeshTitle: string;
+    epMeshSub: string;
+    epHttpsTitle: string;
+    epHttpsSub: string;
+    hubBadge: string;
+    currentHub: string;
+    offlineBadge: string;
+    updateBtn: string;
+    updatingBtn: string;
+    viewDashboard: string;
+    rotateToken: string;
+    toastRotated: (name: string, live: boolean) => string;
+    unpairNode: string;
+    confirmUnpairTitle: (name: string) => string;
+    confirmUnpairBtn: string;
+    cancel: string;
+    toastUnpaired: (name: string) => string;
+    toastUpdateSent: (name: string) => string;
+    toastRegenFailed: string;
+    emptyNodesHint: string;
+    beszelGroupTitle: string;
+    beszelFooterPrompt: string;
+    beszelFooterAction: string;
+    beszelFooterHint: string;
+    copyKey: string;
     copied: string;
     copy: string;
     toastCopied: string;
     toastCopyFailed: string;
-    linuxTip: string;
-    linuxAgentTitle: string;
-    linuxVectorTitle: string;
-    macTip: string;
-    macAgentTitle: string;
-    macVectorTitle: string;
-    labelsTip: string;
-    labelsCodeTitle: string;
-    dropinTip: (dir: string) => string;
-    dropinCodeTitle: string;
   };
   update: {
     menuLabel: string;
@@ -676,6 +705,9 @@ const MESSAGES: Record<Locale, AppMessages> = {
       errSaveFailed: '保存失败',
       toastUpdated: (name) => `已更新服务：${name}`,
       toastAdded: (name) => `已纳管服务：${name}`,
+      zeroCfgTitle: '进阶：容器标签与 Drop-in 零配置约定',
+      zeroCfgDesc:
+        '在任意 Hub 或子 Mac 上按下方约定声明，无需逐个手工建单，每 30 秒自动纳管并同步日志：',
     },
     discoverModal: {
       title: '扫描本机可监控服务',
@@ -696,30 +728,55 @@ const MESSAGES: Record<Locale, AppMessages> = {
       quickAdd: '+ 纳管',
     },
     wizard: {
-      title: '接入新主机与零配置应用',
-      sub: (host, ip) => `当前中心节点：${host} · 推荐回连地址：${ip}`,
-      tabLinux: 'Linux / NAS 节点',
-      tabMac: '其他 Mac 节点',
-      tabLabels: '容器自动发现标签',
-      tabDropin: '宿主机 Drop-in 与日志',
+      title: '接入新主机',
+      tabPair: '配对新 Mac',
+      tabNodes: (n) => `节点 (${n})`,
+      codeLabel: '一次性配对码',
+      clickCopyCode: '点击复制配对码',
+      regenCode: '换一个',
+      waitingPair: '等待目标 Mac 执行配对…',
+      expiresIn: (mmss) => `${mmss} 后失效`,
+      expired: '配对码已失效',
+      pairedSuccess: (name) => `已成功配对：${name}`,
+      viewNodes: '查看节点',
+      cmdFresh: '新 Mac',
+      cmdJoin: '已安装',
+      expand: '展开',
+      collapse: '收起',
+      copyCmd: '复制配对命令',
+      copiedCmd: '已复制配对命令 ✓',
+      outboundHint: '子机仅主动出向连接 · 无需开放端口',
+      epMeshTitle: 'Tailnet / LAN 网关',
+      epMeshSub: '直连免 CF Access · 推荐',
+      epHttpsTitle: '公网 HTTPS 入口',
+      epHttpsSub: '适合跨网临时配对',
+      hubBadge: 'Hub',
+      currentHub: '本机 Hub',
+      offlineBadge: '离线',
+      updateBtn: '更新',
+      updatingBtn: '更新中…',
+      viewDashboard: '查看监控面板',
+      rotateToken: '轮换节点凭证',
+      toastRotated: (name, live) =>
+        live ? `已轮换凭证并实时推送给 ${name}` : `已轮换 ${name} 凭证（节点重连时需重新 join）`,
+      unpairNode: '解绑节点…',
+      confirmUnpairTitle: (name) => `确认解绑「${name}」？`,
+      confirmUnpairBtn: '确认解绑',
+      cancel: '取消',
+      toastUnpaired: (name) => `已解绑节点：${name}`,
+      toastUpdateSent: (name) => `已向 ${name} 下发后台更新`,
+      toastRegenFailed: '刷新配对码失败',
+      emptyNodesHint: '当前仅本机 Hub，点击上方「配对新 Mac」接入更多 Mac。',
+      beszelGroupTitle: 'Linux / NAS (Beszel)',
+      beszelFooterPrompt: '需要监控 Linux / 群晖 NAS？',
+      beszelFooterAction: 'Beszel 兼容接入',
+      beszelFooterHint:
+        '可选兼容：在目标 Linux / NAS 运行 beszel-agent，再打开本机 Beszel (127.0.0.1:8090) 点击 Add System 填入 IP 与端口 45876。',
+      copyKey: '复制公钥',
       copied: '已复制 ✓',
       copy: '复制',
       toastCopied: '已复制到剪贴板',
       toastCopyFailed: '复制失败，请手动选中复制',
-      linuxTip:
-        '1. 在目标 Linux / 群晖 NAS 上部署下方 beszel-agent 容器；2. 在本机 Beszel（127.0.0.1:8090）点击 Add System 填入目标机 IP 与端口 45876，左侧「已纳管主机」会自动出现新节点。',
-      linuxAgentTitle: 'docker-compose.yml（硬件与容器采集 Agent）',
-      linuxVectorTitle: '可选：跨机日志推送到本机 VictoriaLogs（vector.yaml）',
-      macTip:
-        '若只需把另一台 Mac 纳管进当前监控台，仅安装轻量 Agent 即可；若要在另一台 Mac 独立部署整套面板，执行一键安装脚本或 ./scripts/manage.sh install。',
-      macAgentTitle: '在目标 Mac 上启动 beszel-agent',
-      macVectorTitle: '可选：将目标 Mac 日志汇总到当前监控中心',
-      labelsTip:
-        '本监控台每 30 秒自动扫描 Docker 容器标签与 Kubernetes Pod 注解：凡声明 monitor.enable=true 的容器/Pod 会自动出现在「服务状态」并开始探活，销毁自动下线。',
-      labelsCodeTitle: 'Docker Compose Labels / Kubernetes Pod Annotations',
-      dropinTip: (dir) =>
-        `每个宿主机应用可独立放置一份探活文件到 ${dir}，并把日志写进（或软链至）~/logs/<服务名>/*.log，彻底与主配置解耦。`,
-      dropinCodeTitle: 'services.d Drop-in 声明 + 日志目录约定',
     },
     update: {
       menuLabel: '版本与更新',
@@ -1074,6 +1131,9 @@ const MESSAGES: Record<Locale, AppMessages> = {
       errSaveFailed: 'Save failed',
       toastUpdated: (name) => `Updated service: ${name}`,
       toastAdded: (name) => `Added service: ${name}`,
+      zeroCfgTitle: 'Advanced: Zero-Config Container Labels & Drop-In',
+      zeroCfgDesc:
+        'Declare workloads directly on any Hub or Sub-Node Mac using labels or YAML drop-ins — discovered automatically every 30s:',
     },
     discoverModal: {
       title: 'Scan Local Services',
@@ -1094,30 +1154,55 @@ const MESSAGES: Record<Locale, AppMessages> = {
       quickAdd: '+ Monitor',
     },
     wizard: {
-      title: 'Onboard Hosts & Zero-Config Apps',
-      sub: (host, ip) => `Hub Node: ${host} · Recommended Return IP: ${ip}`,
-      tabLinux: 'Linux / NAS',
-      tabMac: 'Other Mac',
-      tabLabels: 'Container Labels',
-      tabDropin: 'Host Drop-In & Logs',
+      title: 'Add & Manage Nodes',
+      tabPair: 'Pair New Mac',
+      tabNodes: (n) => `Nodes (${n})`,
+      codeLabel: 'One-Time Pairing Code',
+      clickCopyCode: 'Click to copy pairing code',
+      regenCode: 'Regenerate',
+      waitingPair: 'Waiting for target Mac to pair…',
+      expiresIn: (mmss) => `Expires in ${mmss}`,
+      expired: 'Code expired',
+      pairedSuccess: (name) => `Paired: ${name}`,
+      viewNodes: 'View Nodes',
+      cmdFresh: 'New Mac',
+      cmdJoin: 'Existing',
+      expand: 'Expand',
+      collapse: 'Collapse',
+      copyCmd: 'Copy Pairing Command',
+      copiedCmd: 'Pairing Command Copied ✓',
+      outboundHint: 'Outbound-only from sub-node · Zero open ports',
+      epMeshTitle: 'Tailnet / LAN Gateway',
+      epMeshSub: 'Direct · Bypasses CF Access · Recommended',
+      epHttpsTitle: 'Public HTTPS Origin',
+      epHttpsSub: 'For temporary remote pairing',
+      hubBadge: 'Hub',
+      currentHub: 'This Hub',
+      offlineBadge: 'Offline',
+      updateBtn: 'Update',
+      updatingBtn: 'Updating…',
+      viewDashboard: 'Open Dashboard',
+      rotateToken: 'Rotate Node Credential',
+      toastRotated: (name, live) =>
+        live ? `Credential rotated & pushed live to ${name}` : `Credential rotated for ${name}`,
+      unpairNode: 'Unpair Node…',
+      confirmUnpairTitle: (name) => `Unpair "${name}"?`,
+      confirmUnpairBtn: 'Unpair',
+      cancel: 'Cancel',
+      toastUnpaired: (name) => `Unpaired node: ${name}`,
+      toastUpdateSent: (name) => `Triggered background update on ${name}`,
+      toastRegenFailed: 'Failed to issue pairing code',
+      emptyNodesHint: 'Only this Hub is connected. Switch to Pair New Mac to add sub-nodes.',
+      beszelGroupTitle: 'Linux / NAS (Beszel)',
+      beszelFooterPrompt: 'Need Linux / NAS support?',
+      beszelFooterAction: 'Beszel compatibility',
+      beszelFooterHint:
+        'Optional compatibility: deploy beszel-agent on Linux / NAS, then open local Beszel (127.0.0.1:8090) -> Add System (port 45876).',
+      copyKey: 'Copy Key',
       copied: 'Copied ✓',
       copy: 'Copy',
       toastCopied: 'Copied to clipboard',
       toastCopyFailed: 'Copy failed — please copy manually',
-      linuxTip:
-        '1. Deploy the beszel-agent container on your Linux / NAS host; 2. In local Beszel (127.0.0.1:8090), click Add System with the host IP and port 45876 — it will appear under Managed Hosts automatically.',
-      linuxAgentTitle: 'docker-compose.yml (Hardware & Container Agent)',
-      linuxVectorTitle: 'Optional: Push Remote Logs to Local VictoriaLogs (vector.yaml)',
-      macTip:
-        'To monitor another Mac from this hub, install only the lightweight agent below. To run a standalone dashboard on another Mac, run the one-command installer or ./scripts/manage.sh install.',
-      macAgentTitle: 'Start beszel-agent on Target Mac',
-      macVectorTitle: 'Optional: Forward Target Mac Logs to This Hub',
-      labelsTip:
-        'Every 30s, Mac Host Monitor scans Docker labels & Kubernetes Pod annotations. Any workload with monitor.enable=true is auto-monitored on start and removed on stop.',
-      labelsCodeTitle: 'Docker Compose Labels / Kubernetes Pod Annotations',
-      dropinTip: (dir) =>
-        `Drop one YAML probe per app into ${dir}, and write or symlink logs into ~/logs/<service-name>/*.log for zero-config log tagging.`,
-      dropinCodeTitle: 'services.d Drop-In + Log Directory Convention',
     },
     update: {
       menuLabel: 'Software Update',
@@ -1472,6 +1557,9 @@ const MESSAGES: Record<Locale, AppMessages> = {
       errSaveFailed: '保存に失敗しました',
       toastUpdated: (name) => `サービスを更新しました：${name}`,
       toastAdded: (name) => `サービスを追加しました：${name}`,
+      zeroCfgTitle: '詳細：コンテナラベル & Drop-in ゼロ設定規約',
+      zeroCfgDesc:
+        'Hub や子 Mac 上で以下の規約に従って定義すると、手動登録なしで 30 秒ごとに自動検出・ログ連携されます：',
     },
     discoverModal: {
       title: 'ローカル監視対象をスキャン',
@@ -1492,30 +1580,55 @@ const MESSAGES: Record<Locale, AppMessages> = {
       quickAdd: '+ 監視追加',
     },
     wizard: {
-      title: '新規ホスト接続 & ゼロ設定アプリ導入',
-      sub: (host, ip) => `現在のハブノード：${host} · 推奨接続先 IP：${ip}`,
-      tabLinux: 'Linux / NAS',
-      tabMac: '他の Mac',
-      tabLabels: 'コンテナ自動検出ラベル',
-      tabDropin: 'ホスト Drop-in & ログ',
+      title: 'ノード接続と管理',
+      tabPair: '新規 Mac ペアリング',
+      tabNodes: (n) => `ノード (${n})`,
+      codeLabel: 'ワンタイムペアリングコード',
+      clickCopyCode: 'クリックしてコードをコピー',
+      regenCode: '再生成',
+      waitingPair: '対象 Mac からのペアリング待機中…',
+      expiresIn: (mmss) => `あと ${mmss} で失効`,
+      expired: 'コード失効',
+      pairedSuccess: (name) => `ペアリング完了：${name}`,
+      viewNodes: 'ノードを見る',
+      cmdFresh: '新規 Mac',
+      cmdJoin: '導入済み',
+      expand: '展開',
+      collapse: '閉じる',
+      copyCmd: 'ペアリングコマンドをコピー',
+      copiedCmd: 'コピーしました ✓',
+      outboundHint: '子ノードから外向き接続のみ・ポート開放不要',
+      epMeshTitle: 'Tailnet / LAN ゲートウェイ',
+      epMeshSub: 'CF Access 不要の直接通信・推奨',
+      epHttpsTitle: '公開 HTTPS エントリ',
+      epHttpsSub: '別ネットワークからの一時接続向け',
+      hubBadge: 'Hub',
+      currentHub: 'ローカル Hub',
+      offlineBadge: 'オフライン',
+      updateBtn: '更新',
+      updatingBtn: '更新中…',
+      viewDashboard: 'ダッシュボードを開く',
+      rotateToken: '認証トークンをローテート',
+      toastRotated: (name, live) =>
+        live ? `${name} のトークンを更新・配信しました` : `${name} のトークンを更新しました`,
+      unpairNode: 'ペアリング解除…',
+      confirmUnpairTitle: (name) => `「${name}」を解除しますか？`,
+      confirmUnpairBtn: '解除する',
+      cancel: 'キャンセル',
+      toastUnpaired: (name) => `ノードを解除しました：${name}`,
+      toastUpdateSent: (name) => `${name} へバックグラウンド更新を指示しました`,
+      toastRegenFailed: 'コードの発行に失敗しました',
+      emptyNodesHint: 'ローカル Hub のみ接続中です。「新規 Mac ペアリング」から追加できます。',
+      beszelGroupTitle: 'Linux / NAS (Beszel)',
+      beszelFooterPrompt: 'Linux / NAS を監視しますか？',
+      beszelFooterAction: 'Beszel 互換モード',
+      beszelFooterHint:
+        '任意互換：Linux / NAS 側で beszel-agent を起動し、ローカル Beszel (127.0.0.1:8090) の Add System（ポート 45876）から追加してください。',
+      copyKey: '公開鍵をコピー',
       copied: 'コピー済み ✓',
       copy: 'コピー',
       toastCopied: 'クリップボードへコピーしました',
       toastCopyFailed: 'コピーに失敗しました。手動で選択してください',
-      linuxTip:
-        '1. 対象の Linux / NAS に下の beszel-agent コンテナを配置します；2. ローカル Beszel（127.0.0.1:8090）で Add System を開き IP とポート 45876 を登録すると左側の「管理ホスト」に自動表示されます。',
-      linuxAgentTitle: 'docker-compose.yml（ハードウェア・コンテナ収集 Agent）',
-      linuxVectorTitle: '任意：リモートログを本機 VictoriaLogs へ集約（vector.yaml）',
-      macTip:
-        '別の Mac をこのハブへ統合監視する場合は下の軽量 Agent のみ導入してください。別の Mac へ独立パネルを構築する場合は一発インストールまたは ./scripts/manage.sh install を実行します。',
-      macAgentTitle: '対象 Mac で beszel-agent を起動',
-      macVectorTitle: '任意：対象 Mac のログを本ハブへ転送',
-      labelsTip:
-        '30 秒ごとに Docker ラベルと Kubernetes Pod アノテーションを自動巡回します。monitor.enable=true を付与するだけで自動監視され、停止時に自動解除されます。',
-      labelsCodeTitle: 'Docker Compose Labels / Kubernetes Pod Annotations',
-      dropinTip: (dir) =>
-        `各ホストアプリごとに ${dir} へ YAML ファイルを配置し、ログを ~/logs/<サービス名>/*.log へ出力（またはシンボリックリンク）するだけで自動連携されます。`,
-      dropinCodeTitle: 'services.d Drop-in 宣言 + ログディレクトリ規約',
     },
     update: {
       menuLabel: 'バージョンと更新',
@@ -1604,6 +1717,7 @@ export function translateDynamic(text: string, locale: Locale): string {
     'Pod 未就绪': { en: 'Pod Not Ready', ja: 'Pod 未準備' },
     '存在未就绪 Pod': { en: 'Unready Pod Detected', ja: '未準備の Pod あり' },
     '正常': { en: 'Healthy', ja: '正常' },
+    '子节点离线告警': { en: 'Sub-Node Offline Alert', ja: '子ノードオフライン警告' },
   };
   if (exactMap[text]) return exactMap[text][locale];
 
@@ -1613,6 +1727,8 @@ export function translateDynamic(text: string, locale: Locale): string {
       .replace(/^核心服务存活\s*\((\d+)\s*项\)$/, 'Core Services Alive ($1)')
       .replace(/^核心服务存活$/, 'Core Services Alive')
       .replace(/^已恢复[：:]\s*/, 'Recovered: ')
+      .replace(/^节点已恢复上线[：:]\s*/, 'Node Back Online: ')
+      .replace(/^子节点离线[：:]\s*/, 'Sub-Node Offline: ')
       .replace(/^服务异常[：:]\s*/, 'Service Down: ')
       .replace(/^服务降级[：:]\s*/, 'Service Degraded: ')
       .replace(/(\d+)\s*模型就绪/g, '$1 models ready')
@@ -1626,6 +1742,8 @@ export function translateDynamic(text: string, locale: Locale): string {
       .replace(/^核心服务存活\s*\((\d+)\s*项\)$/, '主要サービス生存 ($1 件)')
       .replace(/^核心服务存活$/, '主要サービス生存')
       .replace(/^已恢复[：:]\s*/, '復旧：')
+      .replace(/^节点已恢复上线[：:]\s*/, 'ノード復旧：')
+      .replace(/^子节点离线[：:]\s*/, '子ノードオフライン：')
       .replace(/^服务异常[：:]\s*/, 'サービス障害：')
       .replace(/^服务降级[：:]\s*/, 'サービス劣化：')
       .replace(/(\d+)\s*模型就绪/g, '$1 モデル待機中')

@@ -4,14 +4,20 @@
 # Repository:    https://github.com/Xeonice/mac-host-monitor (GPLv3)
 #
 # Usage:
-#   curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash
+#   Hub Mac (default):
+#     curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash
+#   Paired Sub-Node Mac (lightweight outbound agent, zero listening ports):
+#     curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash -s -- --node --hub <HUB_URL> --token <CODE>
+#   Hub Mac with optional Beszel legacy Linux/NAS bridge:
+#     curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash -s -- --with-beszel
 #
 # Optional environment variables:
 #   MHM_INSTALL_DIR   Target clone directory (default: ~/mac-host-monitor)
 #   MHM_HOST_NAME     Override display hostname (default: current Mac hostname)
 #   MHM_REPO_URL      Custom git clone URL (default: https://github.com/Xeonice/mac-host-monitor.git)
-#   MHM_VERSION       Pin a specific GitHub Release tag (e.g. v1.2.3)
+#   MHM_VERSION       Pin a specific GitHub Release tag (e.g. v1.3.0)
 #   MHM_BRANCH        Override git branch (disables latest Release lookup, e.g. main)
+#   MHM_WITH_BESZEL   Set to 1 to also install beszel/beszel-agent on Hub
 #   MHM_SKIP_BREW     Set to 1 to skip brew install checks
 
 set -euo pipefail
@@ -19,6 +25,19 @@ set -euo pipefail
 log()  { printf '[mac-host-monitor] %s\n' "$*"; }
 warn() { printf '[mac-host-monitor][WARN] %s\n' "$*" >&2; }
 die()  { printf '[mac-host-monitor][ERROR] %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Mac Host Monitor Installer
+
+Hub (default):
+  curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash
+  curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash -s -- --with-beszel
+
+Paired Sub-Node Mac:
+  curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash -s -- --node --hub <HUB_URL> --token <CODE> [--name <HOST_NAME>]
+EOF
+}
 
 node_meets_min() {
   local bin="$1"
@@ -82,6 +101,60 @@ main() {
   local EXPLICIT_VERSION="${MHM_VERSION:-}"
   local INSTALL_DIR="${MHM_INSTALL_DIR:-$HOME/mac-host-monitor}"
   local SKIP_BREW="${MHM_SKIP_BREW:-0}"
+  local NODE_MODE="${MHM_NODE_MODE:-0}"
+  local HUB_URL="${MHM_HUB_URL:-}"
+  local PAIR_TOKEN="${MHM_PAIR_TOKEN:-}"
+  local NODE_NAME="${MHM_HOST_NAME:-}"
+  local WITH_BESZEL="${MHM_WITH_BESZEL:-0}"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --node)
+        NODE_MODE="1"
+        shift
+        ;;
+      --hub)
+        HUB_URL="${2:-}"
+        shift 2
+        ;;
+      --hub=*)
+        HUB_URL="${1#*=}"
+        shift
+        ;;
+      --token)
+        PAIR_TOKEN="${2:-}"
+        shift 2
+        ;;
+      --token=*)
+        PAIR_TOKEN="${1#*=}"
+        shift
+        ;;
+      --name)
+        NODE_NAME="${2:-}"
+        shift 2
+        ;;
+      --name=*)
+        NODE_NAME="${1#*=}"
+        shift
+        ;;
+      --with-beszel)
+        WITH_BESZEL="1"
+        shift
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        die "Unknown argument: $1"
+        ;;
+    esac
+  done
+
+  if [[ "$NODE_MODE" == "1" ]]; then
+    [[ -n "$HUB_URL" ]] || die "--node mode requires --hub <HUB_URL>"
+    [[ -n "$PAIR_TOKEN" ]] || die "--node mode requires --token <PAIRING_CODE>"
+  fi
 
   if [[ "$(uname -s)" != "Darwin" ]]; then
     die "Mac Host Monitor Hub is designed for macOS (Apple Silicon & Intel). For Linux/NAS worker nodes, see https://hostmonitor.douglasdong.com/#multi-node"
@@ -103,11 +176,16 @@ main() {
       die "Homebrew is required. Install it from https://brew.sh and re-run this script."
     fi
 
-    install_formula_if_missing beszel beszel
-    install_formula_if_missing beszel-agent beszel-agent
-    install_formula_if_missing victoria-logs victorialogs
-    install_formula_if_missing vector vectordotdev/brew/vector
     install_formula_if_missing node node
+    install_formula_if_missing vector vectordotdev/brew/vector
+
+    if [[ "$NODE_MODE" != "1" ]]; then
+      install_formula_if_missing victoria-logs victorialogs
+      if [[ "$WITH_BESZEL" == "1" ]] || command -v beszel >/dev/null 2>&1; then
+        install_formula_if_missing beszel beszel
+        install_formula_if_missing beszel-agent beszel-agent
+      fi
+    fi
 
     if [[ "$ARCH" == "arm64" ]]; then
       if ! command -v macmon >/dev/null 2>&1; then
@@ -205,11 +283,41 @@ main() {
     fi
   fi
 
-  if [[ -n "${MHM_HOST_NAME:-}" ]]; then
-    export LOCAL_HOST_NAME="$MHM_HOST_NAME"
+  if [[ -n "$NODE_NAME" ]]; then
+    export LOCAL_HOST_NAME="$NODE_NAME"
   fi
 
-  log "Installing LaunchAgents, deploying app + mhm CLI, and starting services..."
+  if [[ "$NODE_MODE" == "1" ]]; then
+    log "Staging Mac Host Monitor Sub-Node runtime + mhm CLI..."
+    (
+      cd "$INSTALL_DIR"
+      ./scripts/manage.sh install-node </dev/null
+    )
+
+    local MHM_BIN="${HOME}/.local/bin/mhm"
+    if [[ ! -x "$MHM_BIN" ]]; then
+      MHM_BIN="$(command -v mhm || true)"
+    fi
+    [[ -x "$MHM_BIN" ]] || die "mhm CLI not found after install-node"
+
+    log "Joining Hub at ${HUB_URL}..."
+    if [[ -n "$NODE_NAME" ]]; then
+      "$MHM_BIN" join --hub "$HUB_URL" --token "$PAIR_TOKEN" --name "$NODE_NAME" </dev/null
+    else
+      "$MHM_BIN" join --hub "$HUB_URL" --token "$PAIR_TOKEN" </dev/null
+    fi
+
+    log "Sub-Node installation & pairing complete!"
+    printf '\n'
+    printf '  Role:       Paired Sub-Node (outbound-only, zero open ports)\n'
+    printf '  Hub URL:    %s\n' "$HUB_URL"
+    printf '  CLI tool:   %s\n' "$MHM_BIN"
+    printf '  Next step:  mhm doctor --json     (verify sub-node & Hub reachability)\n'
+    printf '              mhm leave             (unpair & stop local.monitor.node)\n\n'
+    return 0
+  fi
+
+  log "Installing LaunchAgents, deploying app + mhm CLI, and starting Hub services..."
   (
     cd "$INSTALL_DIR"
     ./scripts/manage.sh install </dev/null
@@ -217,11 +325,13 @@ main() {
 
   log "Installation complete!"
   printf '\n'
-  printf '  Dashboard:  http://127.0.0.1:8095\n'
-  printf '  CLI tool:   %s\n' "$(command -v mhm || echo "$HOME/.local/bin/mhm")"
-  printf '  Next step:  mhm discover --json   (scan local services to monitor)\n'
-  printf '              mhm doctor --json     (verify installation health)\n'
-  printf '              mhm update --check    (check future official Releases)\n\n'
+  printf '  Dashboard:    http://127.0.0.1:8095\n'
+  printf '  Node Gateway: http://0.0.0.0:8096 (Tailnet/LAN sub-node pairing & telemetry)\n'
+  printf '  CLI tool:     %s\n' "$(command -v mhm || echo "$HOME/.local/bin/mhm")"
+  printf '  Next step:    mhm discover --json   (scan local services to monitor)\n'
+  printf '                mhm doctor --json     (verify installation health)\n'
+  printf '                mhm nodes --json      (list Hub & paired Mac sub-nodes)\n'
+  printf '                mhm update --check    (check future official Releases)\n\n'
 }
 
 main "$@"

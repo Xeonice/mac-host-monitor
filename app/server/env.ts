@@ -57,6 +57,38 @@ export function getMonitorEnv(): Record<string, string> {
   return readEnvFile(path.join(CONFIG_DIR, 'monitor.env'));
 }
 
+export const NODE_ENV_FILE = process.env.MONITOR_NODE_ENV_FILE || path.join(CONFIG_DIR, 'node.env');
+
+export interface NodeRoleConfig {
+  hubUrl: string;
+  nodeId: string;
+  nodeName: string;
+  nodeToken: string;
+  cfClientId?: string;
+  cfClientSecret?: string;
+}
+
+export function loadNodeConfig(): NodeRoleConfig | null {
+  const env = readEnvFile(NODE_ENV_FILE);
+  const hubUrl = (process.env.MONITOR_HUB_URL || env.MONITOR_HUB_URL || '').trim().replace(/\/+$/, '');
+  const nodeToken = (process.env.MONITOR_NODE_TOKEN || env.MONITOR_NODE_TOKEN || '').trim();
+  const nodeId = (process.env.MONITOR_NODE_ID || env.MONITOR_NODE_ID || '').trim();
+  const nodeName = (process.env.MONITOR_NODE_NAME || env.MONITOR_NODE_NAME || '').trim();
+  if (!hubUrl || !nodeToken || !nodeId) return null;
+  return {
+    hubUrl,
+    nodeId,
+    nodeName: nodeName || getDefaultHostname(),
+    nodeToken,
+    cfClientId: (process.env.MONITOR_CF_CLIENT_ID || env.MONITOR_CF_CLIENT_ID || '').trim() || undefined,
+    cfClientSecret: (process.env.MONITOR_CF_CLIENT_SECRET || env.MONITOR_CF_CLIENT_SECRET || '').trim() || undefined,
+  };
+}
+
+export function isNodeMode(): boolean {
+  return Boolean(loadNodeConfig());
+}
+
 export function getDefaultHostname(): string {
   const envName = (process.env.LOCAL_HOST_NAME || getMonitorEnv().LOCAL_HOST_NAME || '').trim();
   if (envName) return envName;

@@ -162,6 +162,19 @@ export function cfAccessMiddleware(): MiddlewareHandler {
       return next();
     }
 
+    // Loopback-only internal IPC for local CLI / stdio MCP (verified via 0600 .hub-local-token)
+    if (reqPath.startsWith('/api/internal/')) {
+      if (viaCloudflare) {
+        return c.json({ error: 'Forbidden: internal loopback endpoint' }, 403);
+      }
+      return next();
+    }
+
+    // Sub-node pairing & telemetry/RPC protocol routes authenticate via pairing code or Bearer SHA-256 node token
+    if (reqPath === '/api/nodes/pair/complete' || reqPath.startsWith('/api/node/')) {
+      return next();
+    }
+
     // Optional Streamable HTTP MCP endpoint (/mcp) uses its own timing-safe Bearer Token auth
     // unless MCP_REQUIRE_CF_ACCESS=true is explicitly set for dual-layer enforcement.
     if (reqPath === '/mcp') {

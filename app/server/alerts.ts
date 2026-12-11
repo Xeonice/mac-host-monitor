@@ -326,3 +326,50 @@ export async function evaluateHardwareAlerts(metrics: {
     }
   }
 }
+
+const nodeOfflineSince = new Map<string, number>();
+const nodeOfflineAlerting = new Set<string>();
+
+export async function evaluateNodeOfflineAlerts(opts: {
+  nodeName: string;
+  online: boolean;
+  lastSeenAt: number;
+}) {
+  const rules = getAlertRules();
+  const rule = rules.find((r) => r.id === 'node_offline');
+  if (!rule || !rule.enabled) return;
+
+  const key = opts.nodeName;
+  if (opts.online) {
+    nodeOfflineSince.delete(key);
+    if (nodeOfflineAlerting.has(key)) {
+      nodeOfflineAlerting.delete(key);
+      await dispatchNotification({
+        hostId: opts.nodeName,
+        ruleId: rule.id,
+        target: opts.nodeName,
+        severity: 'resolved',
+        title: `节点已恢复上线：${opts.nodeName}`,
+        message: `子 Mac 节点 ${opts.nodeName} 已重新连接并恢复心跳上报。`,
+      });
+    }
+    return;
+  }
+
+  const now = Date.now();
+  const started = nodeOfflineSince.get(key) ?? (opts.lastSeenAt || now);
+  if (!nodeOfflineSince.has(key)) nodeOfflineSince.set(key, started);
+  const holdMs = Math.max(1, rule.duration_mins || 2) * 60_000;
+  if (now - started >= holdMs && !nodeOfflineAlerting.has(key)) {
+    nodeOfflineAlerting.add(key);
+    const offlineMins = Math.max(1, Math.round((now - started) / 60_000));
+    await dispatchNotification({
+      hostId: opts.nodeName,
+      ruleId: rule.id,
+      target: opts.nodeName,
+      severity: 'alert',
+      title: `子节点离线：${opts.nodeName}`,
+      message: `子 Mac 节点 ${opts.nodeName} 已连续 ${offlineMins} 分钟未向 Hub 上报心跳，请检查电源、网络或 local.monitor.node 服务状态。`,
+    });
+  }
+}

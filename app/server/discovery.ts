@@ -288,12 +288,18 @@ export async function getNodeOnboardingInfo() {
 
   const meta = localCollector.meta;
   const hubIp = meta.tailscaleIp || meta.lanIp || '<HUB_IP>';
+  const nodeGatewayPort = Number(process.env.NODE_GATEWAY_PORT || 8096);
+  const recommendedGatewayUrl = `http://${hubIp === '<HUB_IP>' ? '127.0.0.1' : hubIp}:${nodeGatewayPort}`;
 
   return {
     localHostName: getLocalHostName(),
     hubIp,
     tailscaleIp: meta.tailscaleIp || '',
     lanIp: meta.lanIp || '',
+    nodeGatewayPort,
+    recommendedGatewayUrl,
+    pairingEndpoint: '/api/nodes/pair',
+    beszelOptional: true,
     beszelPublicKey,
     beszelAgentPort: 45876,
     victorialogsEndpoint: `http://${hubIp}:9428/insert/jsonline?_stream_fields=host,source_type,service&_msg_field=message&_time_field=timestamp`,

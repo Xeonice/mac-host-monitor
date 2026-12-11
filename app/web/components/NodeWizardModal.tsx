@@ -1,209 +1,677 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
-import type { NodeOnboardingInfo } from '../types';
+import type {
+  HostSummary,
+  NodeOnboardingInfo,
+  NodesOverviewPayload,
+  PairingTokenPayload,
+} from '../types';
 
 interface NodeWizardModalProps {
+  hosts: HostSummary[];
+  latestVersion?: string | null;
+  pairedNotice?: { nodeId?: string; nodeName?: string; ts: number } | null;
+  onHostsChanged: () => void;
+  onSelectHost?: (name: string) => void;
   onClose: () => void;
   onToast: (msg: string) => void;
 }
 
-type GuideTab = 'linux' | 'macos' | 'labels' | 'dropin';
+const INSTALL_SCRIPT_URL = 'https://hostmonitor.douglasdong.com/install.sh';
 
-export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({ onClose, onToast }) => {
+function parseSemverTuple(raw?: string | null): [number, number, number] | null {
+  if (!raw) return null;
+  const cleaned = String(raw).trim().replace(/^v/i, '');
+  const m = cleaned.match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function isVersionOlder(current?: string | null, latest?: string | null): boolean {
+  const c = parseSemverTuple(current);
+  const l = parseSemverTuple(latest);
+  if (!c || !l) return false;
+  for (let i = 0; i < 3; i++) {
+    if (l[i] > c[i]) return true;
+    if (l[i] < c[i]) return false;
+  }
+  return false;
+}
+
+function formatCountdown(msRemaining: number): string {
+  const totalSec = Math.max(0, Math.floor(msRemaining / 1000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return `${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+}
+
+function compactEndpointLabel(urlStr: string): string {
+  try {
+    const u = new URL(urlStr);
+    return u.port ? `${u.hostname}:${u.port}` : u.hostname;
+  } catch {
+    return urlStr.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  }
+}
+
+export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
+  hosts: propHosts,
+  latestVersion,
+  pairedNotice,
+  onHostsChanged,
+  onSelectHost,
+  onClose,
+  onToast,
+}) => {
   const { t } = useI18n();
   const wz = t.wizard;
 
-  const [tab, setTab] = useState<GuideTab>('linux');
-  const [info, setInfo] = useState<NodeOnboardingInfo | null>(null);
-  const [copiedKey, setCopiedKey] = useState('');
+  const [tab, setTab] = useState<'pair' | 'nodes'>('pair');
+  const [nodesPayload, setNodesPayload] = useState<NodesOverviewPayload | null>(null);
+  const [token, setToken] = useState<PairingTokenPayload | null>(null);
+  const [issuing, setIssuing] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const openedAtRef = useRef<number>(Date.now());
+
+  const [cmdMode, setCmdMode] = useState<'fresh' | 'join'>('fresh');
+  const [cmdExpanded, setCmdExpanded] = useState(false);
+  const [copiedTarget, setCopiedTarget] = useState<'code' | 'cmd' | 'key' | null>(null);
+
+  const [selectedHubUrl, setSelectedHubUrl] = useState<string>('');
+  const [epOpen, setEpOpen] = useState(false);
+
+  const [menuNodeId, setMenuNodeId] = useState<string | null>(null);
+  const [confirmUnpairId, setConfirmUnpairId] = useState<string | null>(null);
+  const [updatingIds, setUpdatingIds] = useState<Record<string, boolean>>({});
+  const [showBeszelNote, setShowBeszelNote] = useState(false);
+  const [onboarding, setOnboarding] = useState<NodeOnboardingInfo | null>(null);
+
+  const loadNodes = async (): Promise<NodesOverviewPayload | null> => {
+    try {
+      const payload = await api.getNodes();
+      setNodesPayload(payload);
+      return payload;
+    } catch {
+      return null;
+    }
+  };
+
+  const issueToken = async (hubUrlOverride?: string, prevTokenId?: string | null) => {
+    setIssuing(true);
+    try {
+      if (prevTokenId) {
+        void api.revokePairingToken(prevTokenId).catch(() => {});
+      }
+      const issued = await api.createPairingToken(hubUrlOverride || selectedHubUrl || undefined);
+      setToken(issued);
+      setNowMs(Date.now());
+    } catch {
+      onToast(wz.toastRegenFailed);
+    } finally {
+      setIssuing(false);
+    }
+  };
 
   useEffect(() => {
-    void api.getNodeOnboarding().then(setInfo).catch(() => {});
+    let active = true;
+    void (async () => {
+      const data = await loadNodes();
+      if (!active) return;
+      const defaultUrl = data?.gateway.recommendedUrl || '';
+      setSelectedHubUrl((cur) => cur || defaultUrl);
+      await issueToken(defaultUrl || undefined, null);
+    })();
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        if (epOpen || menuNodeId) {
+          setEpOpen(false);
+          setMenuNodeId(null);
+          setConfirmUnpairId(null);
+        } else {
+          onClose();
+        }
+      }
+    };
+    const onDocDown = () => {
+      setEpOpen(false);
+      setMenuNodeId(null);
+      setConfirmUnpairId(null);
     };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
+    document.addEventListener('mousedown', onDocDown);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('mousedown', onDocDown);
+    };
+  }, [epOpen, menuNodeId, onClose]);
 
-  const copy = async (key: string, text: string) => {
+  useEffect(() => {
+    if (pairedNotice && pairedNotice.ts >= openedAtRef.current) {
+      void loadNodes();
+    }
+  }, [pairedNotice]);
+
+  useEffect(() => {
+    if (showBeszelNote && !onboarding) {
+      void api.getNodeOnboarding().then(setOnboarding).catch(() => {});
+    }
+  }, [showBeszelNote, onboarding]);
+
+  const effectiveHosts = nodesPayload?.hosts?.length ? nodesPayload.hosts : propHosts;
+
+  const endpointOptions = useMemo(() => {
+    const gw = nodesPayload?.gateway;
+    const opts: Array<{ id: string; url: string; title: string; sub: string }> = [];
+    const rec = gw?.recommendedUrl || selectedHubUrl || 'http://127.0.0.1:8096';
+    opts.push({
+      id: 'mesh',
+      url: rec,
+      title: wz.epMeshTitle,
+      sub: wz.epMeshSub,
+    });
+    if (
+      gw &&
+      gw.tailscaleIp &&
+      gw.lanIp &&
+      gw.lanIp !== '127.0.0.1' &&
+      gw.tailscaleIp !== gw.lanIp
+    ) {
+      const lanUrl = `http://${gw.lanIp}:${gw.port}`;
+      if (lanUrl !== rec) {
+        opts.push({
+          id: 'lan',
+          url: lanUrl,
+          title: `LAN (${gw.lanIp}:${gw.port})`,
+          sub: wz.epMeshSub,
+        });
+      }
+    }
+    const origin = window.location.origin;
+    const isLocalOrigin =
+      window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost';
+    if (!isLocalOrigin && origin !== rec) {
+      opts.push({
+        id: 'https',
+        url: origin,
+        title: wz.epHttpsTitle,
+        sub: wz.epHttpsSub,
+      });
+    }
+    return opts;
+  }, [nodesPayload?.gateway, selectedHubUrl, wz.epHttpsSub, wz.epHttpsTitle, wz.epMeshSub, wz.epMeshTitle]);
+
+  const activeHubUrl = selectedHubUrl || token?.hubUrl || endpointOptions[0]?.url || 'http://127.0.0.1:8096';
+  const pairingCode = token?.code || 'MHM-····-····';
+  const remainingMs = token ? Math.max(0, token.expiresAt - nowMs) : 0;
+  const isExpired = Boolean(token && remainingMs === 0);
+
+  const pairCommand =
+    cmdMode === 'fresh'
+      ? `curl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- --node --hub ${activeHubUrl} --token ${pairingCode}`
+      : `mhm join --hub ${activeHubUrl} --token ${pairingCode}`;
+
+  const copyText = async (text: string, target: 'code' | 'cmd' | 'key') => {
     try {
       await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
+      setCopiedTarget(target);
       onToast(wz.toastCopied);
-      setTimeout(() => setCopiedKey((c) => (c === key ? '' : c)), 1800);
+      setTimeout(() => setCopiedTarget((cur) => (cur === target ? null : cur)), 1800);
     } catch {
       onToast(wz.toastCopyFailed);
     }
   };
 
-  const pubKey = info?.beszelPublicKey || '<YOUR_BESZEL_PUBLIC_KEY>';
-  const hubIp = info?.hubIp || '<HUB_TAILSCALE_OR_LAN_IP>';
-  const vlUri =
-    info?.victorialogsEndpoint ||
-    `http://${hubIp}:9428/insert/jsonline?_stream_fields=host,source_type,service&_msg_field=message&_time_field=timestamp`;
+  const sessionPaired = Boolean(pairedNotice && pairedNotice.ts >= openedAtRef.current);
 
-  const linuxCompose = `services:
-  beszel-agent:
-    image: henrygd/beszel-agent:latest
-    container_name: beszel-agent
-    restart: unless-stopped
-    network_mode: host
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    environment:
-      LISTEN: 45876
-      KEY: "${pubKey}"`;
-
-  const remoteVector = `# Remote node lightweight log forwarder (vector.yaml)
-sources:
-  docker_logs:
-    type: docker_logs
-    auto_partial_merge: true
-
-transforms:
-  tag:
-    type: remap
-    inputs: [docker_logs]
-    source: |
-      .host = get_hostname!()
-      .source_type = "docker"
-      .service = replace(string!(.container_name), r'^/', "")
-      .level = "info"
-
-sinks:
-  victorialogs:
-    type: http
-    inputs: [tag]
-    uri: "${vlUri}"
-    compression: gzip
-    encoding: { codec: json }
-    framing: { method: newline_delimited }`;
-
-  const macInstall = `# Install lightweight agent on another Mac (hardware telemetry + log forwarding)
-brew install beszel-agent macmon vectordotdev/brew/vector
-
-# Start beszel-agent, then add <MAC_IP>:45876 in Beszel Hub (127.0.0.1:8090)
-KEY="${pubKey}" LISTEN="0.0.0.0:45876" GPU_COLLECTOR=macmon beszel-agent`;
-
-  const dockerLabels = `# 1) Docker Compose — add monitor.enable=true for zero-config auto-discovery
-services:
-  my-api:
-    image: my-org/my-api:latest
-    labels:
-      monitor.enable: "true"
-      monitor.name: "My API"
-      monitor.group: "host"                 # host | k8s | monitor
-      monitor.http: "http://127.0.0.1:8080/health"
-      monitor.tcp: "127.0.0.1:8080"         # optional extra TCP probe
-      monitor.log_service: "my-api"
-
-# 2) Kubernetes Pod Annotation — same zero-config auto-discovery
-metadata:
-  annotations:
-    monitor.enable: "true"
-    monitor.name: "Order Service"
-    monitor.http: "http://127.0.0.1:3100/healthz"
-    monitor.log_service: "default/order-service"`;
-
-  const dropinSample = `# 1) Service Drop-in: ~/.config/macmini-monitor/services.d/my-app.yaml (30s hot-reload)
-id: my-app
-name: My App
-host: local
-group: host
-log_service: my-app
-checks:
-  - type: http
-    url: http://127.0.0.1:8080/health
-    severity: critical
-    assert_json:
-      - { path: status, equals: ok }
-  - type: tcp
-    host: 127.0.0.1
-    port: 5432
-    label: "Postgres :5432"
-    severity: warn
-
-# 2) Host log convention: write or symlink into ~/logs/<service-name>/*.log
-mkdir -p ~/logs/my-app
-ln -sf /path/to/my-app.log ~/logs/my-app/app.log`;
-
-  const renderCode = (key: string, title: string, code: string) => (
-    <div className="code-box" key={key}>
-      <div className="code-box-head">
-        <span>{title}</span>
-        <button type="button" className="btn link" onClick={() => void copy(key, code)}>
-          {copiedKey === key ? wz.copied : wz.copy}
-        </button>
-      </div>
-      <pre className="mono">{code}</pre>
-    </div>
+  const macNodes = useMemo(
+    () => effectiveHosts.filter((h) => h.source !== 'beszel'),
+    [effectiveHosts],
+  );
+  const beszelNodes = useMemo(
+    () => effectiveHosts.filter((h) => h.source === 'beszel'),
+    [effectiveHosts],
   );
 
+  const handleTriggerNodeUpdate = async (node: HostSummary) => {
+    setUpdatingIds((p) => ({ ...p, [node.id]: true }));
+    try {
+      await api.triggerNodeUpdate(node.id, latestVersion || undefined);
+      onToast(wz.toastUpdateSent(node.name));
+    } catch (e: any) {
+      onToast(e?.message || 'Update failed');
+      setUpdatingIds((p) => ({ ...p, [node.id]: false }));
+    }
+  };
+
+  const handleRotateToken = async (node: HostSummary) => {
+    setMenuNodeId(null);
+    setConfirmUnpairId(null);
+    try {
+      const res = await api.rotateNodeToken(node.id);
+      onToast(wz.toastRotated(res.nodeName, res.pushedLive));
+      await loadNodes();
+    } catch (e: any) {
+      onToast(e?.message || 'Rotate failed');
+    }
+  };
+
+  const handleUnpairNode = async (node: HostSummary) => {
+    setMenuNodeId(null);
+    setConfirmUnpairId(null);
+    try {
+      await api.unpairNode(node.id);
+      onToast(wz.toastUnpaired(node.name));
+      await loadNodes();
+      onHostsChanged();
+    } catch (e: any) {
+      onToast(e?.message || 'Unpair failed');
+    }
+  };
+
+  const targetTag = latestVersion || nodesPayload?.hubVersion || '';
+
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal-sheet wide" role="dialog" aria-modal="true" aria-label={wz.title}>
-        <div className="modal-head">
-          <div>
-            <div className="modal-title">{wz.title}</div>
-            <div className="modal-sub tnum">{wz.sub(info?.localHostName || '…', hubIp)}</div>
-          </div>
-          <button type="button" className="modal-close" onClick={onClose} aria-label={t.serviceModal.close}>
-            ×
+    <div className="modal-backdrop upd-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="nm-sheet" role="dialog" aria-modal="true" aria-label={wz.title}>
+        <div className="upd-sheet-handle" aria-hidden="true" />
+
+        <div className="nm-head">
+          <button
+            type="button"
+            className="upd-close nm-close"
+            onClick={onClose}
+            aria-label={t.serviceModal.close}
+          >
+            <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
+              <path d="M2 2l8 8M10 2l-8 8" />
+            </svg>
           </button>
-        </div>
 
-        <div className="modal-toolbar">
-          <div className="seg sm">
-            {(
-              [
-                ['linux', wz.tabLinux],
-                ['macos', wz.tabMac],
-                ['labels', wz.tabLabels],
-                ['dropin', wz.tabDropin],
-              ] as const
-            ).map(([k, lbl]) => (
-              <button key={k} className={tab === k ? 'active' : ''} onClick={() => setTab(k)}>
-                {lbl}
-              </button>
-            ))}
+          <div className="nm-seg" role="tablist" aria-label={wz.title}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'pair'}
+              className={`nm-seg-btn ${tab === 'pair' ? 'active' : ''}`}
+              onClick={() => setTab('pair')}
+            >
+              {wz.tabPair}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'nodes'}
+              className={`nm-seg-btn ${tab === 'nodes' ? 'active' : ''}`}
+              onClick={() => {
+                setTab('nodes');
+                void loadNodes();
+              }}
+            >
+              {wz.tabNodes(effectiveHosts.length)}
+            </button>
           </div>
         </div>
 
-        <div className="modal-body" style={{ paddingTop: 10 }}>
-          {tab === 'linux' && (
-            <>
-              <div className="guide-tip">{wz.linuxTip}</div>
-              {renderCode('linux-agent', wz.linuxAgentTitle, linuxCompose)}
-              {renderCode('linux-vector', wz.linuxVectorTitle, remoteVector)}
-            </>
-          )}
-
-          {tab === 'macos' && (
-            <>
-              <div className="guide-tip">{wz.macTip}</div>
-              {renderCode('mac-agent', wz.macAgentTitle, macInstall)}
-              {renderCode('mac-vector', wz.macVectorTitle, remoteVector)}
-            </>
-          )}
-
-          {tab === 'labels' && (
-            <>
-              <div className="guide-tip">{wz.labelsTip}</div>
-              {renderCode('auto-labels', wz.labelsCodeTitle, dockerLabels)}
-            </>
-          )}
-
-          {tab === 'dropin' && (
-            <>
-              <div className="guide-tip">
-                {wz.dropinTip(info?.servicesDDir || '~/.config/macmini-monitor/services.d')}
+        {tab === 'pair' ? (
+          <div className="nm-body">
+            {/* Hero Well: Pairing Code */}
+            <div className="nm-well">
+              <div className="nm-well-top">
+                <span className="nm-label">{wz.codeLabel}</span>
+                <div className="nm-well-meta">
+                  <span className={`nm-ttl tnum ${isExpired ? 'expired' : ''}`}>
+                    {token ? (isExpired ? wz.expired : wz.expiresIn(formatCountdown(remainingMs))) : '—'}
+                  </span>
+                  <button
+                    type="button"
+                    className="nm-link-btn"
+                    disabled={issuing}
+                    onClick={() => void issueToken(activeHubUrl, token?.id || null)}
+                  >
+                    {wz.regenCode}
+                  </button>
+                </div>
               </div>
-              {renderCode('dropin-yaml', wz.dropinCodeTitle, dropinSample)}
-            </>
-          )}
-        </div>
+
+              <button
+                type="button"
+                className="nm-code-hero"
+                disabled={!token || isExpired}
+                onClick={() => token && void copyText(token.code, 'code')}
+                title={wz.clickCopyCode}
+              >
+                <span className="nm-code-val mono tnum">{pairingCode}</span>
+                <span className="nm-code-hint">
+                  {copiedTarget === 'code' ? wz.copied : wz.clickCopyCode}
+                </span>
+              </button>
+
+              <div className="nm-pair-state">
+                {sessionPaired ? (
+                  <div className="nm-paired-pill">
+                    <span className="sdot up" />
+                    <span>{wz.pairedSuccess(pairedNotice?.nodeName || 'Mac')}</span>
+                    <button
+                      type="button"
+                      className="nm-link-btn"
+                      onClick={() => {
+                        setTab('nodes');
+                        void loadNodes();
+                      }}
+                    >
+                      {wz.viewNodes} →
+                    </button>
+                  </div>
+                ) : (
+                  <div className="nm-waiting">
+                    <span className="nm-pulse-dot" />
+                    <span>{wz.waitingPair}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Compact Command Strip */}
+            <div className="nm-cmd-card">
+              <div className="nm-cmd-bar">
+                <div className="nm-mini-seg">
+                  <button
+                    type="button"
+                    className={cmdMode === 'fresh' ? 'active' : ''}
+                    onClick={() => setCmdMode('fresh')}
+                  >
+                    {wz.cmdFresh}
+                  </button>
+                  <button
+                    type="button"
+                    className={cmdMode === 'join' ? 'active' : ''}
+                    onClick={() => setCmdMode('join')}
+                  >
+                    {wz.cmdJoin}
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="nm-link-btn"
+                  onClick={() => setCmdExpanded((v) => !v)}
+                >
+                  {cmdExpanded ? wz.collapse : wz.expand}
+                </button>
+              </div>
+              {cmdExpanded ? (
+                <pre className="nm-cmd-pre mono">{pairCommand}</pre>
+              ) : (
+                <div className="nm-cmd-line mono" title={pairCommand}>
+                  {pairCommand}
+                </div>
+              )}
+            </div>
+
+            {/* Primary Apple Blue CTA */}
+            <button
+              type="button"
+              className="nm-cta"
+              disabled={!token || isExpired}
+              onClick={() => void copyText(pairCommand, 'cmd')}
+            >
+              {copiedTarget === 'cmd' ? wz.copiedCmd : wz.copyCmd}
+            </button>
+
+            {/* Quiet Footer with Upward Frosted Endpoint Popover */}
+            <div className="nm-foot-row">
+              <span className="nm-foot-hint">{wz.outboundHint}</span>
+              <div className="nm-ep-wrap" onMouseDown={(e) => e.stopPropagation()}>
+                <button
+                  type="button"
+                  className="nm-ep-btn mono"
+                  onClick={() => setEpOpen((v) => !v)}
+                >
+                  <span>{compactEndpointLabel(activeHubUrl)}</span>
+                  <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                    <path d="M3 4.5l3 3 3-3" />
+                  </svg>
+                </button>
+
+                {epOpen && (
+                  <div className="nm-pop nm-ep-pop" role="menu">
+                    {endpointOptions.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`nm-pop-item ${activeHubUrl === opt.url ? 'active' : ''}`}
+                        onClick={() => {
+                          setSelectedHubUrl(opt.url);
+                          setEpOpen(false);
+                        }}
+                      >
+                        <div className="nm-pop-main">
+                          <span className="nm-pop-title">{opt.title}</span>
+                          <span className="nm-pop-sub mono">{opt.url}</span>
+                          <span className="nm-pop-cap">{opt.sub}</span>
+                        </div>
+                        {activeHubUrl === opt.url && (
+                          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="var(--upd-blue)" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                            <path d="M3.5 8.5l3 3 6-6.5" />
+                          </svg>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="nm-body">
+            <div className="nm-group">
+              {macNodes.map((h, rowIdx) => {
+                const isHub = h.isLocal || h.role === 'hub';
+                const isUp = h.status === 'up';
+                const rawVer = (h.agentVersion || (isHub ? nodesPayload?.hubVersion : '') || '').replace(/^v/i, '');
+                const canUpdate = !isHub && isUp && Boolean(targetTag) && isVersionOlder(h.agentVersion, targetTag);
+                const isUpdating = Boolean(updatingIds[h.id]);
+                const ipHint = h.tailscaleIp || (h.lanIp && h.lanIp !== '127.0.0.1' ? h.lanIp : '');
+                const chipTxt = h.chip || 'Apple Silicon';
+                const ramTxt = h.memoryGb ? `${h.memoryGb} GB` : 'macOS';
+                const metaLine = [chipTxt, ramTxt, rawVer ? `v${rawVer}` : '', ipHint]
+                  .filter(Boolean)
+                  .join(' · ');
+                const menuOpen = menuNodeId === h.id;
+                const confirmingUnpair = confirmUnpairId === h.id;
+
+                return (
+                  <div
+                    className={`nm-node-row ${menuOpen ? 'menu-open' : ''}`}
+                    key={h.id}
+                  >
+                    <button
+                      type="button"
+                      className="nm-node-info"
+                      onClick={() => {
+                        onSelectHost?.(h.name);
+                        onClose();
+                      }}
+                    >
+                      <span className={`nm-dot ${isUp ? 'up' : 'off'}`} />
+                      <div className="nm-node-txt">
+                        <div className="nm-node-title-row">
+                          <span className="nm-node-name">{h.name}</span>
+                          {isHub && <span className="nm-role-pill hub">{wz.hubBadge}</span>}
+                          {!isUp && <span className="nm-role-pill off">{wz.offlineBadge}</span>}
+                        </div>
+                        <div className="nm-node-sub">{metaLine}</div>
+                      </div>
+                    </button>
+
+                    <div className="nm-node-actions">
+                      {isHub ? (
+                        <span className="nm-hub-tag">{wz.currentHub}</span>
+                      ) : (
+                        <>
+                          {canUpdate && (
+                            <button
+                              type="button"
+                              className="nm-upd-pill"
+                              disabled={isUpdating}
+                              onClick={() => void handleTriggerNodeUpdate(h)}
+                            >
+                              {isUpdating ? wz.updatingBtn : wz.updateBtn}
+                            </button>
+                          )}
+                          <div className="nm-more-wrap" onMouseDown={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              className={`nm-more-btn ${menuOpen ? 'active' : ''}`}
+                              aria-label={h.name}
+                              onClick={() => {
+                                setConfirmUnpairId(null);
+                                setMenuNodeId((cur) => (cur === h.id ? null : h.id));
+                              }}
+                            >
+                              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                                <circle cx="5" cy="12" r="2" />
+                                <circle cx="12" cy="12" r="2" />
+                                <circle cx="19" cy="12" r="2" />
+                              </svg>
+                            </button>
+
+                            {menuOpen && (
+                              <div
+                                className={`nm-pop nm-row-pop${
+                                  rowIdx >= 2 && rowIdx === macNodes.length - 1 ? ' upward' : ''
+                                }`}
+                                role="menu"
+                              >
+                                {confirmingUnpair ? (
+                                  <div className="nm-unpair-confirm">
+                                    <div className="nm-unpair-title">{wz.confirmUnpairTitle(h.name)}</div>
+                                    <div className="nm-unpair-btns">
+                                      <button
+                                        type="button"
+                                        className="nm-unpair-btn cancel"
+                                        onClick={() => setConfirmUnpairId(null)}
+                                      >
+                                        {wz.cancel}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="nm-unpair-btn danger"
+                                        onClick={() => void handleUnpairNode(h)}
+                                      >
+                                        {wz.confirmUnpairBtn}
+                                      </button>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="nm-pop-item"
+                                      onClick={() => {
+                                        setMenuNodeId(null);
+                                        onSelectHost?.(h.name);
+                                        onClose();
+                                      }}
+                                    >
+                                      <span>{wz.viewDashboard}</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="nm-pop-item"
+                                      onClick={() => void handleRotateToken(h)}
+                                    >
+                                      <span>{wz.rotateToken}</span>
+                                    </button>
+                                    <div className="nm-pop-sep" />
+                                    <button
+                                      type="button"
+                                      className="nm-pop-item danger"
+                                      onClick={() => setConfirmUnpairId(h.id)}
+                                    >
+                                      <span>{wz.unpairNode}</span>
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {macNodes.length <= 1 && (
+              <div className="nm-empty-hint">{wz.emptyNodesHint}</div>
+            )}
+
+            {beszelNodes.length > 0 && (
+              <>
+                <div className="nm-group-cap">{wz.beszelGroupTitle}</div>
+                <div className="nm-group">
+                  {beszelNodes.map((h) => (
+                    <div className="nm-node-row" key={h.id}>
+                      <button
+                        type="button"
+                        className="nm-node-info"
+                        onClick={() => {
+                          onSelectHost?.(h.name);
+                          onClose();
+                        }}
+                      >
+                        <span className={`nm-dot ${h.status === 'up' ? 'up' : 'off'}`} />
+                        <div className="nm-node-txt">
+                          <div className="nm-node-title-row">
+                            <span className="nm-node-name">{h.name}</span>
+                          </div>
+                          <div className="nm-node-sub mono">{`${h.host}:${h.port}`}</div>
+                        </div>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+
+            <div className="nm-beszel-foot">
+              <span>{wz.beszelFooterPrompt}</span>
+              <button
+                type="button"
+                className="nm-link-btn"
+                onClick={() => setShowBeszelNote((v) => !v)}
+              >
+                {wz.beszelFooterAction}
+              </button>
+            </div>
+
+            {showBeszelNote && (
+              <div className="nm-beszel-note">
+                <span>{wz.beszelFooterHint}</span>
+                {onboarding?.beszelPublicKey && (
+                  <button
+                    type="button"
+                    className="nm-link-btn"
+                    onClick={() => void copyText(onboarding.beszelPublicKey, 'key')}
+                  >
+                    {copiedTarget === 'key' ? wz.copied : wz.copyKey}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

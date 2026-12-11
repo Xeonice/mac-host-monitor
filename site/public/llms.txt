@@ -1,26 +1,28 @@
 # Mac Host Monitor
 
-> Open-source (GNU GPLv3) single-entry macOS monitoring suite for Apple Silicon & Intel Macs, uniting hardware telemetry (`macmon` + Beszel), 7-type composable service probes (`services.d`) with `1h/24h/7d/30d` SLA history, unified log search (VictoriaLogs + Vector `vector.d`), dual-channel Telegram/Webhook alerts, atomic GitHub Releases updates (CLI + one-click Web UI), and a complete AI Agent operations surface (`mhm` CLI + `SKILL.md` + 19-tool MCP server over local `stdio` or optional Streamable HTTP `/mcp`).
+> Open-source (GNU GPLv3) single-entry macOS monitoring suite for Apple Silicon & Intel Macs with native Central Hub ↔ Paired Sub-Node Mac fleet architecture, uniting hardware telemetry (`macmon` + native 30-day rollups + optional Beszel for Linux/NAS), 7-type composable service probes (`services.d`) with `1h/24h/7d/30d` SLA history, unified log search (VictoriaLogs + Vector `vector.d`), dual-channel Telegram/Webhook alerts, atomic GitHub Releases updates (CLI + one-click Web UI), and a complete AI Agent operations surface (`mhm` CLI + `SKILL.md` + 20-tool MCP server over local `stdio` or optional Streamable HTTP `/mcp`).
 
 ## Quick Links for AI Agents
 
-- [Agent Installation & Onboarding SOP](https://hostmonitor.douglasdong.com/install.md): Step-by-step instructions for installing Mac Host Monitor, running `mhm doctor --json`, scanning local services, adding probes, and operating alerts/triage.
-- [One-Command macOS Installer](https://hostmonitor.douglasdong.com/install.sh): Idempotent shell installer (`curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash`).
+- [Agent Installation & Onboarding SOP](https://hostmonitor.douglasdong.com/install.md): Step-by-step instructions for installing a Hub or pairing a Sub-Node Mac (`--node --hub <URL> --token <CODE>`), running `mhm doctor --json`, and operating alerts/triage.
+- [One-Command macOS Installer](https://hostmonitor.douglasdong.com/install.sh): Idempotent shell installer for Hub (`install.sh`) or lightweight Sub-Node (`install.sh | bash -s -- --node --hub <URL> --token <CODE>`).
 - [Agent Skill Definition](https://hostmonitor.douglasdong.com/SKILL.md): Full skill specification (`npx skills add Xeonice/mac-host-monitor`).
-- [Full Technical Reference](https://hostmonitor.douglasdong.com/llms-full.txt): Complete CLI commands, probe schemas, container auto-discovery labels, 19 MCP tools, Prompts, Resources, and Streamable HTTP `/mcp` setup.
+- [Full Technical Reference](https://hostmonitor.douglasdong.com/llms-full.txt): Complete CLI commands, Sub-Node pairing protocol, probe schemas, container auto-discovery labels, 20 MCP tools, 3 Prompts, 4 Resources, and Streamable HTTP `/mcp` setup.
 - [GitHub Repository](https://github.com/Xeonice/mac-host-monitor): Source code, templates, and GPLv3 license.
 
 ## Core Commands (Local Deterministic CLI — All Support `--json`)
 
-- `mhm doctor --json` — Verify Homebrew binaries, LaunchAgents, Beszel registered systems, Docker socket, and local health endpoints.
-- `mhm triage [--service <id>] [--since 1h] --json` — One-shot incident diagnosis combining hardware metrics, top workloads, service incidents, ERROR logs, and recent alerts.
-- `mhm metrics [--range 1h|24h|7d|30d] --json` — Inspect CPU, unified memory pressure, GPU, power, thermal sensors, disk, and network trends.
-- `mhm top [--kind containers|processes|all] [--sort cpu|memory] --json` — List highest CPU/memory containers and host processes.
-- `mhm status [--range 1h|24h|7d|30d] [--incidents-only] --json` — Live service probes plus multi-range SLA uptime and failure root causes.
+- `mhm nodes --json` — List Hub, paired Mac sub-nodes (chip/RAM/status/version/RPC), and optional Beszel hosts.
+- `mhm join --hub <URL> --token <CODE>` / `mhm leave` — Pair this Mac cleanly as a zero-open-port Sub-Node or unpair cleanly.
+- `mhm doctor --json` — Verify Homebrew binaries, LaunchAgents, Node Gateway (:8096), paired nodes, optional Beszel, Docker socket, and endpoints.
+- `mhm triage [--host <h>] [--service <id>] [--since 1h] --json` — One-shot incident diagnosis combining hardware metrics, top workloads, service incidents, ERROR logs, and recent alerts.
+- `mhm metrics [--host <h>] [--range 1h|24h|7d|30d] --json` — Inspect CPU, unified memory pressure, GPU, power, thermal sensors, disk, and network trends.
+- `mhm top [--host <h>] [--kind containers|processes|all] [--sort cpu|memory] --json` — List highest CPU/memory containers and host processes.
+- `mhm status [--host <h|all>] [--range 1h|24h|7d|30d] [--incidents-only] --json` — Live service probes plus multi-range SLA uptime and failure root causes.
 - `mhm discover --unmonitored-only --json` — Scan listening TCP ports, Docker/K8s containers, and user LaunchAgents.
 - `mhm service add --name "<Name>" --http "<URL>" --assert "status=ok" --test --json` — Verify probe live before writing `~/.config/macmini-monitor/services.d/`.
-- `mhm log-source add --service "<svc>" --path "~/logs/<svc>/*.log" --json` — Register Vector drop-in log source with `vector validate` & hot reload.
-- `mhm logs --service "<svc>" --level error --since 1h --json` — Query local VictoriaLogs for fault diagnosis.
+- `mhm log-source add --service "<svc>" --path "~/logs/<svc>/*.log" --json` — Register Vector drop-in log source with `vector validate` & hot reload (forwards to Hub on paired sub-nodes).
+- `mhm logs [--host <h>] --service "<svc>" --level error --since 1h --json` — Query local VictoriaLogs for fault diagnosis.
 - `mhm alerts list | rule-set <id> | test [--direct]` — Inspect alert channels/rules/events, tune thresholds, and test delivery.
 - `mhm version --json` / `mhm update [--check] [--version vX.Y.Z] --json` — Check or atomically upgrade to official GitHub Releases (prebuilt SHA256-verified dist + automatic recovery on health failure).
-- `mhm mcp` — Local `stdio` MCP server (19 tools + 3 Prompts + 3 Resources); optional remote Streamable HTTP `POST /mcp` with `readonly`/`admin` Bearer tokens via `~/.config/macmini-monitor/mcp.env`.
+- `mhm mcp` — Local `stdio` MCP server (20 tools + 3 Prompts + 4 Resources; read-only fleet inspection across Hub & paired nodes); optional remote Streamable HTTP `POST /mcp` via `~/.config/macmini-monitor/mcp.env`.

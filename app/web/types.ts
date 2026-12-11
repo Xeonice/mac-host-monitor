@@ -6,6 +6,54 @@ export interface HostSummary {
   status: string;
   isLocal: boolean;
   info: Record<string, any>;
+  role?: 'hub' | 'node' | 'beszel' | string;
+  source?: 'local' | 'paired' | 'beszel' | string;
+  chip?: string | null;
+  memoryGb?: number | null;
+  osVersion?: string | null;
+  arch?: string | null;
+  coreCount?: number | null;
+  lanIp?: string | null;
+  tailscaleIp?: string | null;
+  agentVersion?: string | null;
+  lastSeenAt?: number | null;
+  rpcConnected?: boolean;
+  cpuPct?: number | null;
+}
+
+export interface PairingTokenPayload {
+  id: string;
+  code: string;
+  codeHint: string;
+  hubUrl: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface ActivePairingTokenSummary {
+  id: string;
+  codeHint: string;
+  hubUrl: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface NodesGatewayInfo {
+  enabled: boolean;
+  port: number;
+  tailscaleIp: string | null;
+  lanIp: string | null;
+  recommendedUrl: string;
+  publicUrl?: string | null;
+  cfAccessEnabled?: boolean;
+}
+
+export interface NodesOverviewPayload {
+  hubName: string;
+  hubVersion: string;
+  hosts: HostSummary[];
+  gateway: NodesGatewayInfo;
+  activeTokens: ActivePairingTokenSummary[];
 }
 
 export interface ProbeLayer {

@@ -17,7 +17,19 @@ VICTORIALOGS_RETENTION="${VICTORIALOGS_RETENTION:-14d}"
 VICTORIALOGS_MAX_DISK="${VICTORIALOGS_MAX_DISK:-10GiB}"
 WEB_HOST="${WEB_HOST:-127.0.0.1}"
 WEB_PORT="${WEB_PORT:-8095}"
+NODE_GATEWAY_HOST="${NODE_GATEWAY_HOST:-0.0.0.0}"
+NODE_GATEWAY_PORT="${NODE_GATEWAY_PORT:-8096}"
 
+CORE_LABELS=(
+  "local.monitor.victorialogs"
+  "local.monitor.vector"
+  "local.monitor.web"
+  "local.monitor.watchdog"
+)
+BESZEL_LABELS=(
+  "local.monitor.beszel-hub"
+  "local.monitor.beszel-agent"
+)
 LABELS=(
   "local.monitor.beszel-hub"
   "local.monitor.victorialogs"
@@ -26,6 +38,7 @@ LABELS=(
   "local.monitor.web"
   "local.monitor.watchdog"
 )
+NODE_AGENT_LABEL="local.monitor.node"
 CLOUDFLARED_LABEL="local.monitor.cloudflared"
 
 # ==================== 跨架构 Mac 动态二进制与环境探测 ====================
@@ -129,10 +142,12 @@ MACMON_BIN="$(resolve_bin macmon || true)"
 CLOUDFLARED_BIN="$(resolve_bin cloudflared || true)"
 NODE_BIN_RESOLVED="$(resolve_stable_node || true)"
 
+has_beszel() {
+  [[ -n "$BESZEL_BIN" && -n "$BESZEL_AGENT_BIN" ]]
+}
+
 require_bins() {
   local missing=()
-  [[ -z "$BESZEL_BIN" ]] && missing+=("beszel (brew install beszel)")
-  [[ -z "$BESZEL_AGENT_BIN" ]] && missing+=("beszel-agent (brew install beszel-agent)")
   [[ -z "$VICTORIALOGS_BIN" ]] && missing+=("victoria-logs (brew install victorialogs)")
   [[ -z "$VECTOR_BIN" ]] && missing+=("vector (brew install vectordotdev/brew/vector)")
   [[ -z "$NODE_BIN_RESOLVED" ]] && missing+=("node >= 22.18 (brew install node)")
@@ -150,6 +165,23 @@ require_bins() {
 
   if [[ "$(uname -m)" == "arm64" && -z "$MACMON_BIN" ]]; then
     echo "[WARN] 未检测到 macmon（Apple Silicon 建议执行 brew install macmon 以采集 GPU/功耗/风扇/温度；当前将降级运行）"
+  fi
+}
+
+require_node_bins() {
+  if [[ -z "$NODE_BIN_RESOLVED" ]]; then
+    echo "缺少必要依赖：node >= 22.18 (brew install node)" >&2
+    exit 1
+  fi
+  if ! node_meets_min "$NODE_BIN_RESOLVED"; then
+    echo "当前 Node 版本过低（$("$NODE_BIN_RESOLVED" -v 2>/dev/null || echo unknown)），需要 Node >= 22.18（内置 node:sqlite）。" >&2
+    exit 1
+  fi
+  if [[ -z "$VECTOR_BIN" ]]; then
+    echo "[WARN] 未检测到 vector（建议 brew install vectordotdev/brew/vector 以启用向 Hub 转发日志）"
+  fi
+  if [[ "$(uname -m)" == "arm64" && -z "$MACMON_BIN" ]]; then
+    echo "[WARN] 未检测到 macmon（Apple Silicon 建议执行 brew install macmon；当前将降级运行）"
   fi
 }
 
@@ -175,7 +207,8 @@ write_plists() {
   fi
   explicit_host="${LOCAL_HOST_NAME:-$explicit_host}"
 
-  cat > "$LAUNCH_AGENTS_DIR/local.monitor.beszel-hub.plist" <<EOF
+  if has_beszel; then
+    cat > "$LAUNCH_AGENTS_DIR/local.monitor.beszel-hub.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -202,6 +235,7 @@ write_plists() {
 </dict>
 </plist>
 EOF
+  fi
 
   cat > "$LAUNCH_AGENTS_DIR/local.monitor.victorialogs.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -232,7 +266,8 @@ EOF
 </plist>
 EOF
 
-  cat > "$LAUNCH_AGENTS_DIR/local.monitor.beszel-agent.plist" <<EOF
+  if has_beszel; then
+    cat > "$LAUNCH_AGENTS_DIR/local.monitor.beszel-agent.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -256,6 +291,7 @@ EOF
 </dict>
 </plist>
 EOF
+  fi
 
   cat > "$LAUNCH_AGENTS_DIR/local.monitor.vector.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -314,6 +350,10 @@ EOF
     <string>${WEB_HOST}</string>
     <key>PORT</key>
     <string>${WEB_PORT}</string>
+    <key>NODE_GATEWAY_HOST</key>
+    <string>${NODE_GATEWAY_HOST}</string>
+    <key>NODE_GATEWAY_PORT</key>
+    <string>${NODE_GATEWAY_PORT}</string>
     <key>MONITOR_CONFIG_DIR</key>
     <string>${CONFIG_DIR}</string>
     <key>MONITOR_DATA_DIR</key>
@@ -450,6 +490,7 @@ bootout_label() {
 bootstrap_label() {
   local label="$1"
   local plist="$LAUNCH_AGENTS_DIR/${label}.plist"
+  [[ -f "$plist" ]] || return 0
   bootout_label "$label"
   launchctl bootstrap "gui/${UID_NUM}" "$plist"
   launchctl kickstart -k "gui/${UID_NUM}/${label}" >/dev/null 2>&1 || true
@@ -788,6 +829,20 @@ cmd_tunnel_off() {
   echo "已停止 Cloudflare Tunnel ($CLOUDFLARED_LABEL)。"
 }
 
+cmd_install_node() {
+  require_node_bins
+  ensure_dirs
+  local docker_sock=""
+  docker_sock="$(detect_docker_socket || true)"
+
+  if [[ ! -f "$CONFIG_DIR/services.yaml" ]]; then
+    cp "$REPO_DIR/config/services.yaml" "$CONFIG_DIR/services.yaml"
+    echo "[OK] 已初始化 $CONFIG_DIR/services.yaml"
+  fi
+  build_and_stage_app
+  echo "[OK] Sub-Node 运行产物就绪（可执行 mhm join --hub <HUB_URL> --token <CODE> 完成配对）。${docker_sock:+（Docker Socket: $docker_sock）}"
+}
+
 cmd_install() {
   local reset_cfg="false"
   [[ "${1:-}" == "--reset-config" ]] && reset_cfg="true"
@@ -812,7 +867,7 @@ cmd_install() {
     echo "[KEEP] 保留已有 $CONFIG_DIR/services.yaml（如需恢复模板可传 --reset-config）"
   fi
 
-  if [[ "$reset_cfg" == "true" || ! -f "$CONFIG_DIR/beszel-agent.env" ]]; then
+  if has_beszel && [[ "$reset_cfg" == "true" || ! -f "$CONFIG_DIR/beszel-agent.env" ]]; then
     render_initial_agent_env "$CONFIG_DIR/beszel-agent.env" "$docker_sock"
     echo "[OK] 已初始化 $CONFIG_DIR/beszel-agent.env"
   fi
@@ -822,30 +877,37 @@ cmd_install() {
 
   build_and_stage_app
 
-  cp "$REPO_DIR/scripts/run-beszel-agent.sh" "$CONFIG_DIR/run-beszel-agent.sh"
+  if has_beszel; then
+    cp "$REPO_DIR/scripts/run-beszel-agent.sh" "$CONFIG_DIR/run-beszel-agent.sh"
+    chmod 700 "$CONFIG_DIR/run-beszel-agent.sh"
+  fi
   cp "$REPO_DIR/scripts/watchdog-self.sh" "$CONFIG_DIR/watchdog-self.sh"
   cp "$REPO_DIR/scripts/run-cloudflared.sh" "$CONFIG_DIR/run-cloudflared.sh"
-  chmod 700 "$CONFIG_DIR/run-beszel-agent.sh" "$CONFIG_DIR/watchdog-self.sh" "$CONFIG_DIR/run-cloudflared.sh"
+  chmod 700 "$CONFIG_DIR/watchdog-self.sh" "$CONFIG_DIR/run-cloudflared.sh"
 
   echo ">>> 生成 LaunchAgents（本机默认主机名：$(detect_local_host_name)）..."
   write_plists
 
-  echo ">>> 启动底层底座 (Beszel Hub + VictoriaLogs)..."
-  bootstrap_label "local.monitor.beszel-hub"
+  echo ">>> 启动日志与存储底座 (VictoriaLogs)..."
   bootstrap_label "local.monitor.victorialogs"
 
-  for _ in $(seq 1 20); do
-    if [[ -f "$DATA_ROOT/beszel/id_ed25519" || -f "$DATA_ROOT/beszel/id_ed25519.pub" ]]; then
-      sync_beszel_key "false" || true
-      break
-    fi
-    sleep 0.5
-  done
+  if has_beszel; then
+    echo ">>> 启动可选兼容底座 (Beszel Hub + Agent)..."
+    bootstrap_label "local.monitor.beszel-hub"
+    for _ in $(seq 1 20); do
+      if [[ -f "$DATA_ROOT/beszel/id_ed25519" || -f "$DATA_ROOT/beszel/id_ed25519.pub" ]]; then
+        sync_beszel_key "false" || true
+        break
+      fi
+      sleep 0.5
+    done
+    bootstrap_beszel_local_host
+    bootstrap_label "local.monitor.beszel-agent"
+  else
+    echo "[INFO] 未安装 Beszel（本机与配对子 Mac 已使用原生监控采集，Linux/NAS 可后续选装）。"
+  fi
 
-  bootstrap_beszel_local_host
-
-  echo ">>> 启动采集器、一体化监控台与自监控看门狗..."
-  bootstrap_label "local.monitor.beszel-agent"
+  echo ">>> 启动采集器、一体化监控台 (:${WEB_PORT})、节点网关 (:${NODE_GATEWAY_PORT}) 与看门狗..."
   bootstrap_label "local.monitor.vector"
   bootstrap_label "local.monitor.web"
   bootstrap_label "local.monitor.watchdog"
@@ -860,9 +922,17 @@ cmd_install() {
 }
 
 cmd_start() {
-  for label in "${LABELS[@]}"; do
+  for label in "${CORE_LABELS[@]}"; do
     bootstrap_label "$label"
   done
+  if has_beszel; then
+    for label in "${BESZEL_LABELS[@]}"; do
+      bootstrap_label "$label"
+    done
+  fi
+  if [[ -f "$LAUNCH_AGENTS_DIR/${NODE_AGENT_LABEL}.plist" ]]; then
+    bootstrap_label "$NODE_AGENT_LABEL"
+  fi
   if has_cloudflared_token && [[ -n "$CLOUDFLARED_BIN" ]]; then
     bootstrap_label "$CLOUDFLARED_LABEL"
   fi
@@ -871,7 +941,7 @@ cmd_start() {
 }
 
 cmd_stop() {
-  for label in "${LABELS[@]}" "$CLOUDFLARED_LABEL"; do
+  for label in "${LABELS[@]}" "$NODE_AGENT_LABEL" "$CLOUDFLARED_LABEL"; do
     bootout_label "$label"
   done
   echo "已停止全部监控与日志服务。"
@@ -879,14 +949,23 @@ cmd_stop() {
 
 cmd_status() {
   echo "================ 服务运行状态 ================"
-  for label in "${LABELS[@]}"; do
+  for label in "${CORE_LABELS[@]}"; do
     local pid
     pid="$(launchctl list | awk -v l="$label" '$3 == l {print $1}')"
     if [[ -n "$pid" && "$pid" != "-" ]]; then
       printf "  [RUNNING] %-30s (PID: %s)\n" "$label" "$pid"
     elif [[ "$label" == "local.monitor.watchdog" ]] && launchctl print "gui/${UID_NUM}/${label}" >/dev/null 2>&1; then
       printf "  [ACTIVE]  %-30s (每 120s 定时巡检)\n" "$label"
-    else
+    elif [[ -f "$LAUNCH_AGENTS_DIR/${label}.plist" ]]; then
+      printf "  [STOPPED] %-30s\n" "$label"
+    fi
+  done
+  for label in "${BESZEL_LABELS[@]}" "$NODE_AGENT_LABEL"; do
+    local pid
+    pid="$(launchctl list | awk -v l="$label" '$3 == l {print $1}')"
+    if [[ -n "$pid" && "$pid" != "-" ]]; then
+      printf "  [RUNNING] %-30s (PID: %s)\n" "$label" "$pid"
+    elif [[ -f "$LAUNCH_AGENTS_DIR/${label}.plist" ]]; then
       printf "  [STOPPED] %-30s\n" "$label"
     fi
   done
@@ -905,14 +984,24 @@ cmd_status() {
     echo "  [ERR] 一体化监控台未响应 (http://127.0.0.1:${WEB_PORT})"
   fi
 
-  if curl -fsS "http://${BESZEL_HTTP}/api/health" >/dev/null 2>&1; then
-    echo "  [OK] Beszel 底座    -> ${BESZEL_HTTP} (多机硬件历史存储)"
+  if curl -fsS "http://127.0.0.1:${NODE_GATEWAY_PORT}/api/node/ping" >/dev/null 2>&1; then
+    echo "  [OK] 节点接入网关   -> http://${NODE_GATEWAY_HOST}:${NODE_GATEWAY_PORT} (配对与子机回传)"
+  elif [[ -f "$LAUNCH_AGENTS_DIR/${NODE_AGENT_LABEL}.plist" ]]; then
+    echo "  [NODE] 子节点模式   -> outbound 主动连接 Hub"
   else
-    echo "  [ERR] Beszel 底座未响应"
+    echo "  [WARN] 节点接入网关未响应 (127.0.0.1:${NODE_GATEWAY_PORT})"
+  fi
+
+  if curl -fsS "http://${BESZEL_HTTP}/api/health" >/dev/null 2>&1; then
+    echo "  [OK] Beszel 兼容层  -> ${BESZEL_HTTP} (可选 Linux/NAS 扩展)"
+  else
+    echo "  [OPTIONAL] Beszel 未启用（原生 Mac Hub/Sub-Node 无需此组件）"
   fi
 
   if curl -fsS "http://${VICTORIALOGS_HTTP}/health" >/dev/null 2>&1; then
     echo "  [OK] VictoriaLogs   -> ${VICTORIALOGS_HTTP} (同域 /select/vmui/)"
+  elif [[ -f "$LAUNCH_AGENTS_DIR/${NODE_AGENT_LABEL}.plist" ]]; then
+    echo "  [NODE] 日志转发至 Hub /api/node/logs/ingest"
   else
     echo "  [ERR] VictoriaLogs 未响应"
   fi
@@ -932,6 +1021,7 @@ cmd_logs() {
   local svc="${1:-all}"
   case "$svc" in
     web)                  tail -n 60 -f "$LOG_DIR/web.log" ;;
+    node|node-agent)      tail -n 60 -f "$LOG_DIR/node-agent.log" "$LOG_DIR/node-agent.err.log" ;;
     beszel-hub|hub)       tail -n 60 -f "$LOG_DIR/beszel-hub.log" ;;
     beszel-agent|agent)   tail -n 60 -f "$LOG_DIR/beszel-agent.log" ;;
     victorialogs|vl|logs) tail -n 60 -f "$LOG_DIR/victorialogs.log" "$LOG_DIR/victorialogs.err.log" ;;
@@ -940,7 +1030,7 @@ cmd_logs() {
     cloudflared|tunnel)   tail -n 60 -f "$LOG_DIR/cloudflared.log" ;;
     all)                  tail -n 25 "$LOG_DIR"/*.log ;;
     *)
-      echo "可选服务名：web | beszel-hub | beszel-agent | victorialogs | vector | watchdog | cloudflared | all" >&2
+      echo "可选服务名：web | node | beszel-hub | beszel-agent | victorialogs | vector | watchdog | cloudflared | all" >&2
       exit 1
       ;;
   esac
@@ -948,7 +1038,7 @@ cmd_logs() {
 
 cmd_uninstall() {
   cmd_stop
-  for label in "${LABELS[@]}" "$CLOUDFLARED_LABEL"; do
+  for label in "${LABELS[@]}" "$NODE_AGENT_LABEL" "$CLOUDFLARED_LABEL"; do
     rm -f "$LAUNCH_AGENTS_DIR/${label}.plist"
   done
   echo "已卸载全部 LaunchAgents（历史数据 $DATA_ROOT 与配置 $CONFIG_DIR 已保留）。"
@@ -960,8 +1050,9 @@ usage() {
 
 命令:
   install | apply [--reset-config]
-                    构建前后端、自动检测本机环境（支持 Apple Silicon 与 Intel Mac）、
-                    首次自动注册 Beszel 本机节点并启动全部 LaunchAgents（默认保留已有自定义配置）
+                    构建前后端、自动检测本机环境（支持 Apple Silicon 与 Intel Mac），
+                    启动 Hub 主控服务 (:${WEB_PORT}) 与节点网关 (:${NODE_GATEWAY_PORT})（Beszel 为可选扩展）
+  install-node      仅分发 Sub-Node 运行时与 mhm CLI（供 --node 配对脚本调用，不启动 Hub 服务）
   build             本地开发快速构建前后端与 CLI，并仅平滑重启 Web 进程（不断日志与 Tunnel）
   update [args]     通过 mhm CLI 检查或升级至最新官方 GitHub Release（如 update --check）
   start             启动全部服务
@@ -974,13 +1065,14 @@ usage() {
   tunnel-off        停止 Cloudflare Tunnel LaunchAgent
   tailscale-on      开启 Tailscale Serve HTTPS 入口 (443 -> 127.0.0.1:${WEB_PORT})
   tailscale-off     关闭 Tailscale Serve 代理
-  logs [service]    查看运行日志（web | beszel-hub | beszel-agent | victorialogs | vector | watchdog | cloudflared | all）
+  logs [service]    查看运行日志（web | node | beszel-hub | beszel-agent | victorialogs | vector | watchdog | cloudflared | all）
   uninstall         卸载 LaunchAgents（保留历史数据）
 EOF
 }
 
 case "${1:-}" in
   install|apply) cmd_install "${2:-}" ;;
+  install-node)  cmd_install_node ;;
   build)         cmd_build ;;
   update)        shift; cmd_update "$@" ;;
   start)         cmd_start ;;

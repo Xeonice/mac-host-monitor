@@ -7,18 +7,19 @@ License: GNU GPLv3
 ## 1. Architecture Overview
 
 Mac Host Monitor runs natively on macOS (Apple Silicon & Intel) via user LaunchAgents (`~/Library/LaunchAgents/local.monitor.*.plist`):
-- `local.monitor.web` (port 8095): Unified Apple-style web dashboard + Hono API + SQLite (`node:sqlite`, including 30-day hourly service rollups) + probe scheduler + Telegram/Webhook alert engine + optional Cloudflare Access RS256 JWT verifier + optional Streamable HTTP `/mcp` server.
-- `local.monitor.beszel-hub` (port 8090): Multi-host hardware metrics storage & SSH agent collector.
-- `local.monitor.beszel-agent` (port 45876): Local host & container metrics exporter.
-- `local.monitor.victorialogs` (port 9428): Single-binary log database with LogsQL & vmui.
+- `local.monitor.web` (port 8095 + Node Gateway port 8096): Unified Apple-style web dashboard + Hono API + SQLite (`node:sqlite`, including 30-day hourly hardware & service rollups) + Sub-Node pairing/telemetry/SSE reverse-RPC gateway (`0.0.0.0:8096`) + probe scheduler + Telegram/Webhook alert engine (`node_offline` included) + optional Cloudflare Access RS256 JWT verifier + optional Streamable HTTP `/mcp` server.
+- `local.monitor.node` (on paired Sub-Node Macs, zero open listening ports): Lightweight outbound daemon pushing telemetry every 3s, running local `services.d` probes every 30s, answering reverse-RPC queries, and configuring Vector to push logs to Hub `/api/node/logs/ingest` via per-node Bearer auth.
+- `local.monitor.victorialogs` (port 9428, Hub): Single-binary log database with LogsQL & vmui.
 - `local.monitor.vector`: Log collector watching Docker/K8s containers, `~/logs/<svc>/*.log`, and `~/.config/macmini-monitor/vector.d/*.yaml`.
-- `local.monitor.watchdog`: 120s self-monitoring watchdog with direct Telegram fallback.
+- `local.monitor.watchdog` (Hub): 120s self-monitoring watchdog with direct Telegram fallback.
 - `local.monitor.cloudflared` (optional): Remotely managed Cloudflare Tunnel for Zero Trust public access.
+- `local.monitor.beszel-hub` (port 8090) & `local.monitor.beszel-agent` (port 45876, optional compatibility via `--with-beszel`): Legacy Linux/NAS multi-host hardware compatibility layer (no longer required for Mac Hubs or paired Sub-Node Macs).
 
 All user configuration lives outside git in `~/.config/macmini-monitor/`:
 - `services.yaml` — Base service definitions
-- `services.d/*.yaml` — Hot-reloaded drop-in service definitions (managed by UI, `mhm`, MCP, or GitOps)
+- `services.d/*.yaml` — Hot-reloaded drop-in service definitions (managed by UI, `mhm`, MCP, or Hub reverse-RPC)
 - `vector.yaml` + `vector.d/*.yaml` — Log collection pipelines
+- `node.env` — Paired Sub-Node credentials (`MONITOR_HUB_URL`, `MONITOR_NODE_ID`, `MONITOR_NODE_TOKEN`, `chmod 600`)
 - `alerts.env` — Optional Telegram direct / webhook credentials (`chmod 600`)
 - `access.env` & `cloudflared.env` — Optional Cloudflare Access & Tunnel secrets (`chmod 600`)
 - `mcp.env` — Optional remote Streamable HTTP `/mcp` toggle and `readonly`/`admin` Bearer tokens (`chmod 600`)
@@ -28,7 +29,10 @@ All user configuration lives outside git in `~/.config/macmini-monitor/`:
 
 Every command supports `--json` for pure structured machine output (zero Node ExperimentalWarning noise).
 
-- `mhm doctor [--json]` — Inspect binaries, LaunchAgents, Beszel registered systems count, HTTP MCP toggle, Docker socket, and HTTP health endpoints.
+- `mhm nodes [--json]` — List central Hub, paired Mac sub-nodes, and any optional Beszel hosts.
+- `mhm join --hub <url> --token <code> [--name <name>] [--keep-local-web]` — Pair this Mac with a Hub using a one-time `MHM-XXXX-YYYY` token and install `local.monitor.node` + Vector log forwarding.
+- `mhm leave [--json]` — Unload `local.monitor.node` cleanly, restore previous Hub Vector config if any, and remove `node.env`.
+- `mhm doctor [--json]` — Inspect binaries, LaunchAgents, Node Gateway (:8096), paired nodes, optional Beszel state, HTTP MCP toggle, Docker socket, and HTTP health endpoints (hub & sub-node aware).
 - `mhm metrics [--host <name>] [--range 1h|24h|7d|30d] [--series] [--json]` — Real-time CPU, unified memory pressure, GPU, power, thermal sensors, fan, disk, network, plus range trend summary.
 - `mhm top [--host <name>] [--kind all|containers|processes] [--sort cpu|memory] [--query <q>] [--limit 15] [--json]` — Top containers and host processes.
 - `mhm status [--host <name>] [--range 1h|24h|7d|30d] [--incidents-only] [--json]` — Live read-only probe pass across all services + multi-range SLA uptime & incident root causes.
@@ -102,36 +106,38 @@ Docker Compose labels or Kubernetes Pod annotations scanned every 30s:
 
 Supports JSON-RPC 2.0 over **local `stdio`** (`mhm mcp`) and **optional remote Streamable HTTP** (`POST /mcp` on port `8095`, enabled via `~/.config/macmini-monitor/mcp.env` with timing-safe `MCP_API_TOKEN` [admin] and/or `MCP_READONLY_TOKEN` [readonly]).
 
-### Tools (19 total, annotated with `readOnlyHint` / `destructiveHint` / `idempotentHint`)
-Read-only tools (14 — allowed for both `readonly` and `admin` scopes):
-1. `get_host_overview` — Hardware telemetry & `1h/24h/7d/30d` trend summary (`host`, `range`, `include_series`).
-2. `list_workloads` — Top containers & host processes (`host`, `kind`, `sort_by`, `query`, `limit`).
-3. `get_monitor_doctor` — Installation & LaunchAgent health check (including `beszelSystems` and `mcpHttpEnabled`).
-4. `get_services_status` — Live layered service status + `1h/24h/7d/30d` uptime & incident root causes (`host`, `range`, `incidents_only`).
-5. `discover_services` — Scans listening ports, containers, and LaunchAgents (`kind`, `unmonitored_only`).
-6. `list_services` — Lists all active service definitions.
-7. `test_service` — Dry-runs a composable probe definition.
-8. `list_log_services` — Lists VictoriaLogs indexed hosts and service names (`since`).
-9. `query_logs` — Queries local VictoriaLogs (`service`, `host`, `level`, `q`, `since`, `limit`).
-10. `list_log_sources` — Lists custom `vector.d/` drop-in files.
-11. `get_alerts` — Redacted alert channels, alert rules, and recent events (`limit`).
-12. `triage_incident` — One-shot root-cause triage bundle (`host`, `service`, `since`).
-13. `get_onboarding_info` — Hub Beszel SSH public key, return IP, and VictoriaLogs push URI.
-14. `check_for_updates` — Check official GitHub Releases (`force?: boolean`), returning current build metadata, latest tag, and release notes.
+### Tools (20 total, annotated with `readOnlyHint` / `destructiveHint` / `idempotentHint`)
+Read-only tools (15 — allowed for both `readonly` and `admin` scopes; cross-node fleet inspection supported, no pairing/unpair/rotate/remote-upgrade exposure):
+1. `list_nodes` — List the central Hub Mac, all paired Mac sub-nodes (status, hardware specs, agent version, RPC state), and any optional Beszel hosts.
+2. `get_host_overview` — Hardware telemetry & `1h/24h/7d/30d` trend summary (`host`, `range`, `include_series`).
+3. `list_workloads` — Top containers & host processes (`host`, `kind`, `sort_by`, `query`, `limit`).
+4. `get_monitor_doctor` — Installation & LaunchAgent health check (`host` optional for paired Mac sub-node diagnostics).
+5. `get_services_status` — Live layered service status + `1h/24h/7d/30d` uptime & incident root causes (`host` supports `"all"` for cluster-wide view, `range`, `incidents_only`).
+6. `discover_services` — Scans listening ports, containers, and LaunchAgents (`host`, `kind`, `unmonitored_only`).
+7. `list_services` — Lists all active service definitions (`host` optional).
+8. `test_service` — Dry-runs a composable probe definition on the local Hub.
+9. `list_log_services` — Lists VictoriaLogs indexed hosts and service names (`since`).
+10. `query_logs` — Queries local VictoriaLogs (`service`, `host`, `level`, `q`, `since`, `limit`).
+11. `list_log_sources` — Lists custom `vector.d/` drop-in files (`host` optional).
+12. `get_alerts` — Redacted alert channels, alert rules (including `node_offline`), and recent events (`limit`).
+13. `triage_incident` — One-shot root-cause triage bundle (`host`, `service`, `since`).
+14. `get_onboarding_info` — Hub pairing gateway (`:8096`) metadata, optional Beszel SSH public key, and VictoriaLogs push URI.
+15. `check_for_updates` — Check official GitHub Releases (`host`, `include_nodes`, `force`), returning build metadata, latest tag, release notes, and paired sub-node versions.
 
-Write / management tools (5 — require `admin` scope; blocked for `readonly` tokens):
-15. `upsert_service` (legacy alias `add_service`) — Verifies live by default and writes `~/.config/macmini-monitor/services.d/`.
-16. `remove_service` — Removes a drop-in service by `id`.
-17. `manage_log_source` (legacy alias `add_log_source`) — Adds or removes a `vector.d/` log source with `vector validate` & rollback.
-18. `update_alert_rule` — Modifies rule `enabled`, `threshold`, or `duration_mins`.
-19. `send_test_alert` — Sends a test alert (`mode: "webhook" | "direct"`).
+Write / management tools (5 — require `admin` scope; blocked for `readonly` tokens; remote paired node mutations return `-32003 Forbidden`):
+16. `upsert_service` (legacy alias `add_service`) — Verifies live by default and writes local Hub `~/.config/macmini-monitor/services.d/`.
+17. `remove_service` — Removes a local Hub drop-in service by `id`.
+18. `manage_log_source` (legacy alias `add_log_source`) — Adds or removes a local Hub `vector.d/` log source with `vector validate` & rollback.
+19. `update_alert_rule` — Modifies rule `enabled`, `threshold`, or `duration_mins`.
+20. `send_test_alert` — Sends a test alert (`mode: "webhook" | "direct"`).
 
 ### Prompts (3)
 - `daily-health-report` (`host?`, `range?`)
 - `triage-service` (`service`, `since?`)
 - `onboard-services` (`kind?`)
 
-### Resources (3)
+### Resources (4)
+- `monitor://nodes/list`
 - `monitor://host/overview`
 - `monitor://services/status`
 - `monitor://alerts/recent`

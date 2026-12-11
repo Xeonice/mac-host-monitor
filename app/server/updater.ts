@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { CONFIG_DIR, DATA_DIR, findExecutable, getDefaultSearchPath } from './env.js';
+import { CONFIG_DIR, DATA_DIR, findExecutable, getDefaultSearchPath, isNodeMode } from './env.js';
 import {
   APP_VERSION,
   RELEASES_PAGE_URL,
@@ -30,6 +30,7 @@ const RELEASE_CACHE_TTL_MS = (() => {
 })();
 const UPDATER_LABEL = 'local.monitor.updater';
 const WEB_LABEL = 'local.monitor.web';
+const NODE_LABEL = 'local.monitor.node';
 const WEB_PORT = Number(process.env.PORT || 8095);
 
 export type UpdatePhase =
@@ -650,11 +651,38 @@ function findPnpmBin(): string | null {
   ]);
 }
 
-async function kickstartWebService(): Promise<void> {
+async function kickstartRuntimeService(nodeMode: boolean): Promise<void> {
   const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
-  await execFileAsync('launchctl', ['kickstart', '-k', `gui/${uid}/${WEB_LABEL}`], {
+  const label = nodeMode ? NODE_LABEL : WEB_LABEL;
+  await execFileAsync('launchctl', ['kickstart', '-k', `gui/${uid}/${label}`], {
     timeout: 15_000,
   });
+}
+
+async function waitForNodeAgentHealthy(timeoutMs = 12_000): Promise<{ ok: boolean; pid?: number; error?: string }> {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = 'Node agent PID not ready';
+  while (Date.now() < deadline) {
+    try {
+      const { stdout } = await execFileAsync('launchctl', ['print', `gui/${uid}/${NODE_LABEL}`], {
+        timeout: 3000,
+      });
+      const pidMatch = stdout.match(/\bpid\s*=\s*(\d+)/);
+      if (pidMatch) {
+        const pid = Number(pidMatch[1]);
+        await new Promise((r) => setTimeout(r, 1200));
+        if (isPidAlive(pid)) {
+          return { ok: true, pid };
+        }
+        lastErr = `Process ${pid} exited immediately`;
+      }
+    } catch (err: any) {
+      lastErr = err?.message || 'launchctl print failed';
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return { ok: false, error: lastErr };
 }
 
 async function waitForHealth(opts: {
@@ -1038,30 +1066,44 @@ export async function runAtomicUpdate(opts: RunAtomicUpdateOptions = {}): Promis
     }
 
     // ===== STEP 4: Smooth Restart & Health Verification =====
+    const nodeMode = isNodeMode();
     if (!opts.skipRestart) {
+      const targetLabel = nodeMode ? NODE_LABEL : WEB_LABEL;
       pushProgress(
         {
           phase: 'restarting',
           progress: 88,
-          message: 'Restarting local.monitor.web and verifying /api/health…',
+          message: nodeMode
+            ? `Restarting ${targetLabel} and verifying node-agent PID…`
+            : `Restarting ${targetLabel} and verifying /api/health…`,
         },
-        'launchctl kickstart -k local.monitor.web · waiting /api/health…',
+        nodeMode
+          ? `launchctl kickstart -k ${targetLabel} · verifying PID…`
+          : `launchctl kickstart -k ${targetLabel} · waiting /api/health…`,
       );
-      await kickstartWebService();
+      await kickstartRuntimeService(nodeMode);
 
-      const health = await waitForHealth({
-        expectedVersion: targetVersion,
-        expectedBuiltAt: stagedBuiltAt,
-        timeoutMs: 15_000,
-      });
+      if (nodeMode) {
+        const na = await waitForNodeAgentHealthy(12_000);
+        if (!na.ok) {
+          throw new Error(`Post-update node-agent health check failed: ${na.error || 'timeout'}`);
+        }
+        pushProgress({ progress: 96 }, `${NODE_LABEL} active (PID ${na.pid}, v${targetVersion})`);
+      } else {
+        const health = await waitForHealth({
+          expectedVersion: targetVersion,
+          expectedBuiltAt: stagedBuiltAt,
+          timeoutMs: 15_000,
+        });
 
-      if (!health.ok) {
-        throw new Error(`Post-update health check failed: ${health.error || 'timeout'}`);
+        if (!health.ok) {
+          throw new Error(`Post-update health check failed: ${health.error || 'timeout'}`);
+        }
+        pushProgress(
+          { progress: 96 },
+          `GET /api/health -> 200 OK (v${health.body?.version || targetVersion})`,
+        );
       }
-      pushProgress(
-        { progress: 96 },
-        `GET /api/health -> 200 OK (v${health.body?.version || targetVersion})`,
-      );
     }
 
     // Update release cache so checkForUpdates reflects current state immediately
@@ -1104,8 +1146,13 @@ export async function runAtomicUpdate(opts: RunAtomicUpdateOptions = {}): Promis
         fs.rmSync(failedDir, { recursive: true, force: true });
         refreshMhmWrapper(runtimeAppDir);
         if (!opts.skipRestart) {
-          await kickstartWebService();
-          await waitForHealth({ timeoutMs: 12_000 });
+          const nodeMode = isNodeMode();
+          await kickstartRuntimeService(nodeMode);
+          if (nodeMode) {
+            await waitForNodeAgentHealthy(10_000);
+          } else {
+            await waitForHealth({ timeoutMs: 12_000 });
+          }
         }
         recovered = true;
       } catch (rbErr: any) {

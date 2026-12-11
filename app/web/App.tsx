@@ -99,7 +99,13 @@ export const App: React.FC = () => {
     setTimeout(() => setToast((cur) => (cur === msg ? '' : cur)), 2600);
   };
 
-  useEffect(() => {
+  const [latestPairedNotice, setLatestPairedNotice] = useState<{
+    nodeId?: string;
+    nodeName?: string;
+    ts: number;
+  } | null>(null);
+
+  const refreshHosts = () => {
     void api.getHosts().then((r) => {
       setHosts(r.hosts);
       const preferred = r.hosts.find((h) => h.isLocal) || r.hosts[0];
@@ -107,6 +113,10 @@ export const App: React.FC = () => {
         setSelectedHost((cur) => (cur && r.hosts.some((h) => h.name === cur) ? cur : preferred.name));
       }
     });
+  };
+
+  useEffect(() => {
+    refreshHosts();
   }, []);
 
   // Show one-shot toast after an automated post-update page reload
@@ -397,6 +407,33 @@ export const App: React.FC = () => {
         // ignore parse error
       }
     });
+    es.addEventListener('nodes', (ev) => {
+      try {
+        const parsed = JSON.parse((ev as MessageEvent).data) as {
+          hosts?: HostSummary[];
+          event?: string;
+          nodeId?: string;
+          nodeName?: string;
+        };
+        if (Array.isArray(parsed.hosts) && parsed.hosts.length > 0) {
+          setHosts(parsed.hosts);
+          setSelectedHost((cur) => {
+            if (cur && parsed.hosts!.some((h) => h.name === cur)) return cur;
+            const preferred = parsed.hosts!.find((h) => h.isLocal) || parsed.hosts![0];
+            return preferred ? preferred.name : cur;
+          });
+        }
+        if (parsed.event === 'paired') {
+          setLatestPairedNotice({
+            nodeId: parsed.nodeId,
+            nodeName: parsed.nodeName,
+            ts: Date.now(),
+          });
+        }
+      } catch {
+        // ignore parse error
+      }
+    });
     return () => es.close();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedHost, range]);
@@ -475,7 +512,7 @@ export const App: React.FC = () => {
           onClick={() => setMobileSheet('host')}
           aria-label={t.sidebar.switchHost}
         >
-          <span className={`sdot ${activeHostObj?.status === 'up' ? 'up' : 'down'}`} />
+          <span className={`sdot ${activeHostObj?.status === 'up' ? 'up' : 'off'}`} />
           <span className="m-host-name">{activeHostObj?.name || 'Host Monitor'}</span>
           {overview && <span className="m-host-cpu tnum">{Math.round(overview.cpu.pct)}%</span>}
           <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
@@ -541,31 +578,38 @@ export const App: React.FC = () => {
               {t.sidebar.addNode}
             </button>
           </div>
-          {hostItems.map((h) => (
-            <button
-              key={h.id}
-              className={`host-item ${(selectedHost || h.name) === h.name ? 'active' : ''}`}
-              title={h.name}
-              onClick={() => setSelectedHost(h.name)}
-            >
-              <div className="host-main">
-                <span className="host-name-line">
-                  <span className={`sdot ${h.status === 'up' ? 'up' : 'down'}`} />
-                  <span className="host-name-txt">{h.name}</span>
-                </span>
-                <span className="host-sub">
-                  {h.isLocal
-                    ? `${overview?.host.meta.chip || 'macOS'} · ${overview?.memory.totalGb || '—'} GB`
-                    : `${h.host}:${h.port}`}
-                </span>
-              </div>
-              {selectedHost === h.name && overview && (
-                <span className="tnum host-cpu-pct">
-                  {Math.round(overview.cpu.pct)}%
-                </span>
-              )}
-            </button>
-          ))}
+          {hostItems.map((h) => {
+            const subLabel = h.isLocal
+              ? `${h.chip || overview?.host.meta.chip || 'macOS'} · ${h.memoryGb || overview?.memory.totalGb || '—'} GB`
+              : h.source === 'paired'
+                ? `${h.chip || 'Mac'} · ${h.memoryGb ? `${h.memoryGb} GB` : 'macOS'}${h.status === 'up' ? '' : ` · ${t.wizard.offlineBadge}`}`
+                : `${h.host}:${h.port}`;
+            const cpuVal =
+              selectedHost === h.name && overview
+                ? Math.round(overview.cpu.pct)
+                : h.status === 'up' && typeof h.cpuPct === 'number'
+                  ? Math.round(h.cpuPct)
+                  : null;
+            return (
+              <button
+                key={h.id}
+                className={`host-item ${(selectedHost || h.name) === h.name ? 'active' : ''}`}
+                title={h.name}
+                onClick={() => setSelectedHost(h.name)}
+              >
+                <div className="host-main">
+                  <span className="host-name-line">
+                    <span className={`sdot ${h.status === 'up' ? 'up' : 'off'}`} />
+                    <span className="host-name-txt">{h.name}</span>
+                  </span>
+                  <span className="host-sub">{subLabel}</span>
+                </div>
+                {cpuVal !== null && (
+                  <span className="tnum host-cpu-pct">{cpuVal}%</span>
+                )}
+              </button>
+            );
+          })}
 
           <div className="sb-section">{t.sidebar.views}</div>
           <button className={`nav-item ${tab === 'perf' ? 'active' : ''}`} onClick={() => setTab('perf')}>
@@ -858,32 +902,41 @@ export const App: React.FC = () => {
                     {t.sidebar.addNode}
                   </button>
                 </div>
-                {hostItems.map((h) => (
-                  <button
-                    key={h.id}
-                    type="button"
-                    className={`m-sheet-row ${(selectedHost || h.name) === h.name ? 'active' : ''}`}
-                    onClick={() => {
-                      setSelectedHost(h.name);
-                      setMobileSheet(null);
-                    }}
-                  >
-                    <div>
-                      <div className="m-sheet-host-name">
-                        <span className={`sdot ${h.status === 'up' ? 'up' : 'down'}`} />
-                        {h.name}
+                {hostItems.map((h) => {
+                  const subLabel = h.isLocal
+                    ? `${h.chip || overview?.host.meta.chip || 'macOS'} · ${h.memoryGb || overview?.memory.totalGb || '—'} GB · ${h.osVersion || overview?.host.meta.osVersion || ''}`
+                    : h.source === 'paired'
+                      ? `${h.chip || 'Mac'} · ${h.memoryGb ? `${h.memoryGb} GB` : 'macOS'}${h.osVersion ? ` · ${h.osVersion}` : ''}${h.status === 'up' ? '' : ` · ${t.wizard.offlineBadge}`}`
+                      : `${h.host}:${h.port}`;
+                  const cpuVal =
+                    (selectedHost || h.name) === h.name && overview
+                      ? Math.round(overview.cpu.pct)
+                      : h.status === 'up' && typeof h.cpuPct === 'number'
+                        ? Math.round(h.cpuPct)
+                        : null;
+                  return (
+                    <button
+                      key={h.id}
+                      type="button"
+                      className={`m-sheet-row ${(selectedHost || h.name) === h.name ? 'active' : ''}`}
+                      onClick={() => {
+                        setSelectedHost(h.name);
+                        setMobileSheet(null);
+                      }}
+                    >
+                      <div>
+                        <div className="m-sheet-host-name">
+                          <span className={`sdot ${h.status === 'up' ? 'up' : 'off'}`} />
+                          {h.name}
+                        </div>
+                        <div className="m-sheet-sub">{subLabel}</div>
                       </div>
-                      <div className="m-sheet-sub">
-                        {h.isLocal
-                          ? `${overview?.host.meta.chip || 'macOS'} · ${overview?.memory.totalGb || '—'} GB · ${overview?.host.meta.osVersion || ''}`
-                          : `${h.host}:${h.port}`}
-                      </div>
-                    </div>
-                    {(selectedHost || h.name) === h.name && overview && (
-                      <span className="tnum m-sheet-pct">{Math.round(overview.cpu.pct)}%</span>
-                    )}
-                  </button>
-                ))}
+                      {cpuVal !== null && (
+                        <span className="tnum m-sheet-pct">{cpuVal}%</span>
+                      )}
+                    </button>
+                  );
+                })}
               </>
             ) : (
               <>
@@ -966,7 +1019,18 @@ export const App: React.FC = () => {
       )}
 
       {showNodeWizard && (
-        <NodeWizardModal onClose={() => setShowNodeWizard(false)} onToast={showToast} />
+        <NodeWizardModal
+          hosts={hosts}
+          latestVersion={versionInfo?.latest?.tag || versionInfo?.current?.tag || null}
+          pairedNotice={latestPairedNotice}
+          onHostsChanged={refreshHosts}
+          onSelectHost={(name) => {
+            setSelectedHost(name);
+            setShowNodeWizard(false);
+          }}
+          onClose={() => setShowNodeWizard(false)}
+          onToast={showToast}
+        />
       )}
       {showUpdateModal && (
         <UpdateModal

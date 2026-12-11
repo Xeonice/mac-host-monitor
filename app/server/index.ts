@@ -1,6 +1,8 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
@@ -38,6 +40,18 @@ import {
 import { cfAccessMiddleware, loadAccessConfig } from './cf-access.js';
 import { handleHttpMcpPost, loadMcpHttpConfig } from './mcp.js';
 import {
+  authenticateNodeBearer,
+  completePairing,
+  createPairingToken,
+  ensureHubLocalToken,
+  listActivePairingTokens,
+  nodeRegistry,
+  revokePairingToken,
+  verifyHubLocalToken,
+  type NodeTelemetryPayload,
+  type RpcResponse,
+} from './nodes.js';
+import {
   checkForUpdates,
   readUpdateJobState,
   releaseWatcher,
@@ -48,6 +62,9 @@ import { getBuildMeta } from './version.js';
 
 const PORT = Number(process.env.PORT || 8095);
 const HOST = process.env.HOST || '127.0.0.1';
+const NODE_GATEWAY_ENABLED = (process.env.NODE_GATEWAY_ENABLED || 'true').trim().toLowerCase() !== 'false';
+const NODE_GATEWAY_HOST = process.env.NODE_GATEWAY_HOST || '0.0.0.0';
+const NODE_GATEWAY_PORT = Number(process.env.NODE_GATEWAY_PORT || 8096);
 const VL_BASE = process.env.VICTORIALOGS_URL || 'http://127.0.0.1:9428';
 const BESZEL_BASE = process.env.BESZEL_URL || 'http://127.0.0.1:8090';
 // Snapshot the running process's build metadata at boot so /api/health only reports the new build after restart
@@ -63,8 +80,13 @@ const app = new Hono();
 // Defense-in-depth: verify Cloudflare Access JWT whenever ~/.config/macmini-monitor/access.env is configured
 app.use('*', cfAccessMiddleware());
 
-// Build merged overview payload for a given host
+// Build merged overview payload for a given host (local Hub, paired Sub-Node, or optional Beszel host)
 function buildOverview(hostParam?: string, rangeParam?: string) {
+  const pairedNode = nodeRegistry.resolvePairedNode(hostParam);
+  if (pairedNode) {
+    return nodeRegistry.buildPairedNodeOverview(pairedNode, rangeParam);
+  }
+
   const hosts = listBeszelHosts();
   const range = (['1h', '24h', '7d', '30d'].includes(rangeParam || '') ? rangeParam : '1h') as
     | '1h'
@@ -91,9 +113,9 @@ function buildOverview(hostParam?: string, rangeParam?: string) {
   const macmon = selected.isLocal ? localCollector.latest : null;
   const macmonHist = selected.isLocal ? localCollector.getMacmonHistory(range) : [];
 
-  // Merge history: prefer Beszel for long ranges (24h/7d/30d) or when macmon_samples is still warming up
+  // Native macmon / hourly rollups support 1h/24h/7d/30d without requiring Beszel; fall back to Beszel if empty
   const history =
-    selected.isLocal && range === '1h' && macmonHist.length >= 6
+    selected.isLocal && macmonHist.length >= 4
       ? macmonHist.map((r) => ({
           ts: r.ts,
           cpu: r.cpu_pct,
@@ -116,13 +138,14 @@ function buildOverview(hostParam?: string, rangeParam?: string) {
         }));
 
   // Compute unified metrics
+  const cpuFallback = selected.isLocal ? localCollector.cpuBreakdownFallback : null;
   const cpuPct = Number(
-    (beszelLatest?.cpu ?? (macmon ? (macmon.cpu_active_ratio ?? macmon.cpu_usage_pct) * 100 : 0)).toFixed(1),
+    (beszelLatest?.cpu ?? (macmon ? (macmon.cpu_active_ratio ?? macmon.cpu_usage_pct) * 100 : cpuFallback?.pct ?? 0)).toFixed(1),
   );
   const cpuBreakdown = {
-    user: Number((beszelLatest?.cpub?.[0] ?? cpuPct * 0.72).toFixed(1)),
-    system: Number((beszelLatest?.cpub?.[1] ?? cpuPct * 0.28).toFixed(1)),
-    idle: Number(Math.max(0, 100 - cpuPct).toFixed(1)),
+    user: Number((beszelLatest?.cpub?.[0] ?? cpuFallback?.user ?? cpuPct * 0.72).toFixed(1)),
+    system: Number((beszelLatest?.cpub?.[1] ?? cpuFallback?.system ?? cpuPct * 0.28).toFixed(1)),
+    idle: Number((cpuFallback?.idle ?? Math.max(0, 100 - cpuPct)).toFixed(1)),
   };
 
   // Per-core array: prefer Beszel 18-core list, fallback to macmon tiers
@@ -145,10 +168,14 @@ function buildOverview(hostParam?: string, rangeParam?: string) {
   }
 
   const ramTotalGb = Number(
-    (beszelLatest?.m ?? (macmon?.memory?.ram_total ? macmon.memory.ram_total / 1024 ** 3 : 64)).toFixed(1),
+    (beszelLatest?.m ?? (macmon?.memory?.ram_total ? macmon.memory.ram_total / 1024 ** 3 : localCollector.meta.memoryGb || os.totalmem() / 1024 ** 3)).toFixed(1),
   );
+  const localMemUsedFallback =
+    selected.isLocal && !macmon?.memory?.ram_usage
+      ? localCollector.memBreakdown.appGb + localCollector.memBreakdown.wiredGb + localCollector.memBreakdown.compressedGb
+      : 0;
   const ramUsedGb = Number(
-    (beszelLatest?.mu ?? (macmon?.memory?.ram_usage ? macmon.memory.ram_usage / 1024 ** 3 : 0)).toFixed(1),
+    (beszelLatest?.mu ?? (macmon?.memory?.ram_usage ? macmon.memory.ram_usage / 1024 ** 3 : localMemUsedFallback)).toFixed(1),
   );
   const ramPct = Number((beszelLatest?.mp ?? (ramTotalGb ? (ramUsedGb / ramTotalGb) * 100 : 0)).toFixed(1));
   const swapTotalGb = Number(
@@ -190,7 +217,7 @@ function buildOverview(hostParam?: string, rangeParam?: string) {
     ).toFixed(1),
   );
 
-  const interfaces = beszelLatest?.ni
+  const beszelInterfaces = beszelLatest?.ni
     ? Object.entries(beszelLatest.ni)
         .map(([name, vals]) => ({
           name,
@@ -203,6 +230,14 @@ function buildOverview(hostParam?: string, rangeParam?: string) {
         .sort((a, b) => b.txTotalGb + b.rxTotalGb - (a.txTotalGb + a.rxTotalGb))
         .slice(0, 6)
     : [];
+  const interfaces =
+    selected.isLocal && localCollector.netInterfaces.length > 0
+      ? localCollector.netInterfaces
+      : beszelInterfaces;
+
+  const nativeDisk = selected.isLocal && localCollector.diskStats.totalGb > 0 ? localCollector.diskStats : null;
+  const nativeNetIn = selected.isLocal ? localCollector.netInterfaces.reduce((s, i) => s + i.rxRateMb, 0) : 0;
+  const nativeNetOut = selected.isLocal ? localCollector.netInterfaces.reduce((s, i) => s + i.txRateMb, 0) : 0;
 
   const diskReadMb = Number(
     (macmon ? macmon.disk_read / (1024 * 1024) : beszelLatest?.dios?.[0] ?? 0).toFixed(2),
@@ -212,10 +247,10 @@ function buildOverview(hostParam?: string, rangeParam?: string) {
   );
 
   const netInMb = Number(
-    (macmon ? macmon.net_in / (1024 * 1024) : beszelLatest?.nr ?? 0).toFixed(2),
+    (macmon ? macmon.net_in / (1024 * 1024) : beszelLatest?.nr ?? nativeNetIn).toFixed(2),
   );
   const netOutMb = Number(
-    (macmon ? macmon.net_out / (1024 * 1024) : beszelLatest?.ns ?? 0).toFixed(2),
+    (macmon ? macmon.net_out / (1024 * 1024) : beszelLatest?.ns ?? nativeNetOut).toFixed(2),
   );
 
   const services = probeScheduler.snapshots.filter((s) => s.host === selected.name);
@@ -244,7 +279,7 @@ function buildOverview(hostParam?: string, rangeParam?: string) {
     cpu: {
       pct: cpuPct,
       breakdown: cpuBreakdown,
-      loadAvg: beszelLatest?.la || [0, 0, 0],
+      loadAvg: beszelLatest?.la || (selected.isLocal ? os.loadavg().map((n) => Number(n.toFixed(2))) : [0, 0, 0]),
       pFreqMhz: Math.round(macmon?.ecpu_freq_mhz ?? 0),
       sFreqMhz: Math.round(macmon?.pcpu_freq_mhz ?? 0),
       powerW: Number((macmon?.cpu_power ?? 0).toFixed(2)),
@@ -288,9 +323,9 @@ function buildOverview(hostParam?: string, rangeParam?: string) {
       sensors,
     },
     disk: {
-      totalGb: Number((beszelLatest?.d ?? 0).toFixed(1)),
-      usedGb: Number((beszelLatest?.du ?? 0).toFixed(1)),
-      pct: Number((beszelLatest?.dp ?? 0).toFixed(1)),
+      totalGb: Number((nativeDisk?.totalGb ?? beszelLatest?.d ?? 0).toFixed(1)),
+      usedGb: Number((nativeDisk?.usedGb ?? beszelLatest?.du ?? 0).toFixed(1)),
+      pct: Number((nativeDisk?.pct ?? beszelLatest?.dp ?? 0).toFixed(1)),
       readMb: diskReadMb,
       writeMb: diskWriteMb,
       totalReadTb: Number(((beszelLatest?.diot?.[0] ?? 0) / 1024 ** 4).toFixed(2)),
@@ -372,13 +407,320 @@ app.delete('/mcp', (c) => {
   return c.body(null, 204);
 });
 
-app.get('/api/hosts', (c) => {
-  const hosts = listBeszelHosts();
-  return c.json({
-    hosts: hosts.length
-      ? hosts
-      : [{ id: 'local', name: getLocalHostName(), host: '127.0.0.1', port: '45876', status: 'up', isLocal: true, info: {} }],
+// ==================== SHARED SUB-NODE PROTOCOL ROUTES ====================
+
+function registerNodeProtocolRoutes(router: Hono) {
+  router.get('/api/node/ping', (c) => {
+    return c.json({ ok: true, role: 'node-gateway', version: BOOT_META.version });
   });
+
+  router.post('/api/nodes/pair/complete', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as any;
+    if (!body || typeof body !== 'object') {
+      return c.json({ error: 'Invalid pairing payload' }, 400);
+    }
+    try {
+      const issued = completePairing({
+        token: String(body.token || ''),
+        name: typeof body.name === 'string' ? body.name : undefined,
+        chip: typeof body.chip === 'string' ? body.chip : undefined,
+        osVersion: typeof body.osVersion === 'string' ? body.osVersion : undefined,
+        arch: typeof body.arch === 'string' ? body.arch : undefined,
+        coreCount: Number(body.coreCount || 0),
+        memoryGb: Number(body.memoryGb || 0),
+        lanIp: typeof body.lanIp === 'string' ? body.lanIp : undefined,
+        tailscaleIp: typeof body.tailscaleIp === 'string' ? body.tailscaleIp : undefined,
+        agentVersion: typeof body.agentVersion === 'string' ? body.agentVersion : undefined,
+        agentCommit: typeof body.agentCommit === 'string' ? body.agentCommit : undefined,
+        agentBuiltAt: typeof body.agentBuiltAt === 'string' ? body.agentBuiltAt : undefined,
+      });
+      return c.json(issued, 200);
+    } catch (err: any) {
+      const status = typeof err?.statusCode === 'number' ? err.statusCode : 400;
+      return c.json({ error: err?.message || 'Pairing failed' }, status);
+    }
+  });
+
+  router.post('/api/node/telemetry', async (c) => {
+    const node = authenticateNodeBearer(c.req.header('authorization'));
+    if (!node) return c.json({ error: 'Unauthorized node token' }, 401);
+    const body = (await c.req.json().catch(() => null)) as NodeTelemetryPayload | null;
+    if (!body || typeof body !== 'object') {
+      return c.json({ error: 'Invalid telemetry payload' }, 400);
+    }
+    nodeRegistry.ingestTelemetry(node, body);
+    return c.json({ ok: true, ts: Date.now() });
+  });
+
+  router.post('/api/node/logs/ingest', async (c) => {
+    const node = authenticateNodeBearer(c.req.header('authorization'));
+    if (!node) return c.json({ error: 'Unauthorized node token' }, 401);
+
+    let rawBuf = Buffer.from(await c.req.arrayBuffer());
+    const ce = (c.req.header('content-encoding') || '').toLowerCase();
+    if (ce.includes('gzip') || (rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b)) {
+      try {
+        rawBuf = zlib.gunzipSync(rawBuf);
+      } catch {
+        return c.json({ error: 'Invalid gzip log payload' }, 400);
+      }
+    }
+
+    const text = rawBuf.toString('utf-8').trim();
+    if (!text) return c.json({ ok: true, ingested: 0 });
+
+    const outLines: string[] = [];
+    const pushObj = (obj: any) => {
+      if (!obj || typeof obj !== 'object') return;
+      outLines.push(
+        JSON.stringify({
+          ...obj,
+          host: node.name, // server-enforced node identity
+        }),
+      );
+    };
+
+    if (text.startsWith('[')) {
+      try {
+        const arr = JSON.parse(text);
+        if (Array.isArray(arr)) {
+          for (const item of arr) pushObj(item);
+        }
+      } catch {
+        return c.json({ error: 'Invalid JSON array log payload' }, 400);
+      }
+    } else {
+      for (const line of text.split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t) continue;
+        try {
+          pushObj(JSON.parse(t));
+        } catch {
+          // ignore malformed line
+        }
+      }
+    }
+
+    if (!outLines.length) return c.json({ ok: true, ingested: 0 });
+
+    const targetUrl = `${VL_BASE}/insert/jsonline?_stream_fields=host,source_type,service&_msg_field=message&_time_field=timestamp`;
+    try {
+      const upstream = await fetch(targetUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-ndjson' },
+        body: `${outLines.join('\n')}\n`,
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!upstream.ok) {
+        const msg = await upstream.text().catch(() => '');
+        return c.json({ error: `VictoriaLogs ingest HTTP ${upstream.status}: ${msg.slice(0, 160)}` }, 502);
+      }
+      return c.json({ ok: true, ingested: outLines.length });
+    } catch (err: any) {
+      return c.json({ error: `VictoriaLogs unreachable: ${err?.message || 'error'}` }, 502);
+    }
+  });
+
+  router.get('/api/node/rpc/stream', (c) => {
+    const node = authenticateNodeBearer(c.req.header('authorization'));
+    if (!node) return c.json({ error: 'Unauthorized node token' }, 401);
+
+    return streamSSE(c, async (stream) => {
+      const streamId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const unsub = nodeRegistry.registerRpcStream(node.id, {
+        streamId,
+        send: async (rpcReq) => {
+          if (stream.aborted) throw new Error('RPC stream aborted');
+          await stream.writeSSE({
+            event: 'rpc',
+            data: JSON.stringify(rpcReq),
+          });
+        },
+        close: () => {
+          try {
+            stream.abort();
+          } catch {
+            // ignore
+          }
+        },
+      });
+      await stream.writeSSE({
+        event: 'connected',
+        data: JSON.stringify({ nodeId: node.id, nodeName: node.name, ts: Date.now() }),
+      });
+      const keepalive = setInterval(() => {
+        if (!stream.aborted) {
+          void stream.writeSSE({ event: 'ping', data: String(Date.now()) });
+        }
+      }, 20_000);
+      const cleanup = () => {
+        clearInterval(keepalive);
+        unsub();
+      };
+      stream.onAbort(cleanup);
+      while (!stream.aborted) {
+        await stream.sleep(15_000);
+      }
+      cleanup();
+    });
+  });
+
+  router.post('/api/node/rpc/result', async (c) => {
+    const node = authenticateNodeBearer(c.req.header('authorization'));
+    if (!node) return c.json({ error: 'Unauthorized node token' }, 401);
+    const body = (await c.req.json().catch(() => null)) as RpcResponse | null;
+    if (!body || typeof body.id !== 'string') {
+      return c.json({ error: 'Invalid RPC result' }, 400);
+    }
+    const matched = nodeRegistry.resolveRpcResult(node.id, body);
+    return c.json({ ok: true, matched });
+  });
+}
+
+registerNodeProtocolRoutes(app);
+
+// ==================== LOOPBACK INTERNAL IPC (STDIO MCP & CLI READ-ONLY) ====================
+
+const READONLY_RPC_METHODS = new Set([
+  'discover_services',
+  'list_services',
+  'get_doctor',
+  'list_log_sources',
+  'check_updates',
+  'list_workloads',
+]);
+
+app.use('/api/internal/*', async (c, next) => {
+  const viaCloudflare = Boolean(c.req.header('cf-ray') || c.req.header('cf-connecting-ip'));
+  if (viaCloudflare) {
+    return c.json({ error: 'Forbidden: internal loopback endpoint' }, 403);
+  }
+  if (!verifyHubLocalToken(c.req.header('x-hub-local-token'))) {
+    return c.json({ error: 'Unauthorized internal IPC call' }, 401);
+  }
+  return next();
+});
+
+app.get('/api/internal/nodes', (c) => {
+  return c.json({ hosts: nodeRegistry.listManagedHosts() });
+});
+
+app.get('/api/internal/nodes/overview', (c) => {
+  const host = c.req.query('host') || '';
+  const range = c.req.query('range') || '1h';
+  const node = nodeRegistry.resolvePairedNode(host);
+  if (!node) return c.json({ error: 'Paired node not found' }, 404);
+  return c.json(nodeRegistry.buildPairedNodeOverview(node, range));
+});
+
+app.get('/api/internal/nodes/workloads', (c) => {
+  const host = c.req.query('host') || '';
+  const node = nodeRegistry.resolvePairedNode(host);
+  if (!node) return c.json({ error: 'Paired node not found' }, 404);
+  return c.json({
+    host: node.name,
+    containers: nodeRegistry.getNodeContainers(node.id),
+    processes: nodeRegistry.getNodeProcesses(node.id),
+  });
+});
+
+app.get('/api/internal/nodes/services', (c) => {
+  const host = c.req.query('host') || '';
+  const range = normalizeServiceRange(c.req.query('range'));
+  const node = nodeRegistry.resolvePairedNode(host);
+  if (!node) return c.json({ error: 'Paired node not found' }, 404);
+  return c.json({
+    host: node.name,
+    range,
+    services: nodeRegistry.getNodeServicesForRange(node, range),
+  });
+});
+
+app.post('/api/internal/nodes/:id/rpc', async (c) => {
+  const id = c.req.param('id');
+  const body = (await c.req.json().catch(() => null)) as { method?: string; params?: Record<string, any> } | null;
+  const method = String(body?.method || '');
+  if (!READONLY_RPC_METHODS.has(method)) {
+    return c.json({ error: `Forbidden: RPC method "${method}" is not allowed on read-only internal IPC` }, 403);
+  }
+  try {
+    const result = await nodeRegistry.callNodeRpc(id, method as any, body?.params || {}, 15_000);
+    return c.json({ ok: true, result });
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'Remote RPC failed' }, 502);
+  }
+});
+
+// ==================== ADMIN MULTI-NODE MANAGEMENT (CF ACCESS PROTECTED) ====================
+
+app.get('/api/nodes', (c) => {
+  const hosts = nodeRegistry.listManagedHosts();
+  const meta = localCollector.meta;
+  const preferredHost = meta.tailscaleIp || (meta.lanIp && meta.lanIp !== '127.0.0.1' ? meta.lanIp : '127.0.0.1');
+  return c.json({
+    hubName: getLocalHostName(),
+    hubVersion: BOOT_META.tag,
+    hosts,
+    gateway: {
+      enabled: NODE_GATEWAY_ENABLED,
+      port: NODE_GATEWAY_PORT,
+      tailscaleIp: meta.tailscaleIp || '',
+      lanIp: meta.lanIp || '',
+      recommendedUrl: NODE_GATEWAY_ENABLED
+        ? `http://${preferredHost}:${NODE_GATEWAY_PORT}`
+        : `http://${preferredHost}:${PORT}`,
+      cfAccessEnabled: loadAccessConfig().enabled,
+    },
+    activeTokens: listActivePairingTokens(),
+  });
+});
+
+app.post('/api/nodes/pair', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { hubUrl?: string; ttlMinutes?: number };
+  const issued = createPairingToken({
+    hubUrl: typeof body.hubUrl === 'string' ? body.hubUrl : undefined,
+    ttlMinutes: typeof body.ttlMinutes === 'number' ? body.ttlMinutes : 15,
+  });
+  return c.json(issued, 201);
+});
+
+app.delete('/api/nodes/pair/:id', (c) => {
+  const revoked = revokePairingToken(c.req.param('id'));
+  return c.json({ revoked });
+});
+
+app.post('/api/nodes/:id/rotate-token', async (c) => {
+  try {
+    const res = await nodeRegistry.rotateNodeToken(c.req.param('id'));
+    return c.json(res);
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'Rotate token failed' }, 400);
+  }
+});
+
+app.post('/api/nodes/:id/update', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { version?: string };
+  try {
+    const res = await nodeRegistry.callNodeRpc(
+      c.req.param('id'),
+      'trigger_update',
+      body.version ? { version: body.version } : {},
+      15_000,
+    );
+    return c.json(res, 202);
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'Remote update failed' }, 400);
+  }
+});
+
+app.delete('/api/nodes/:id', async (c) => {
+  const res = await nodeRegistry.unpairNode(c.req.param('id'));
+  if (!res.deleted) return c.json({ error: 'Paired node not found' }, 404);
+  return c.json(res);
+});
+
+app.get('/api/hosts', (c) => {
+  return c.json({ hosts: nodeRegistry.listManagedHosts() });
 });
 
 app.get('/api/overview', (c) => {
@@ -411,10 +753,21 @@ app.get('/api/stream', (c) => {
         data: JSON.stringify(snap),
       });
     };
+    const pushNodes = async (meta?: Record<string, any>) => {
+      if (stream.aborted) return;
+      await stream.writeSSE({
+        event: 'nodes',
+        data: JSON.stringify({ hosts: nodeRegistry.listManagedHosts(), ...(meta || {}) }),
+      });
+    };
     await push();
     await pushVersion();
+    await pushNodes();
     const unsubVersion = releaseWatcher.subscribe(() => {
       void pushVersion();
+    });
+    const unsubNodes = nodeRegistry.subscribe((meta) => {
+      void pushNodes(meta);
     });
     const timer = setInterval(() => {
       void push();
@@ -426,6 +779,7 @@ app.get('/api/stream', (c) => {
     const cleanup = () => {
       clearInterval(timer);
       unsubVersion();
+      unsubNodes();
     };
     stream.onAbort(cleanup);
     while (!stream.aborted) {
@@ -438,6 +792,15 @@ app.get('/api/stream', (c) => {
 app.get('/api/services', (c) => {
   const host = c.req.query('host');
   const range = normalizeServiceRange(c.req.query('range'));
+  const paired = nodeRegistry.resolvePairedNode(host);
+  if (paired) {
+    const live = nodeRegistry.getNodeLiveState(paired.id);
+    return c.json({
+      checkedAt: live?.lastServicePersistTs || paired.last_seen_at || Date.now(),
+      range,
+      services: nodeRegistry.getNodeServicesForRange(paired, range),
+    });
+  }
   const items = probeScheduler.getSnapshotsForRange(range, host);
   return c.json({
     checkedAt: probeScheduler.lastCycleAt,
@@ -449,12 +812,53 @@ app.get('/api/services', (c) => {
 app.post('/api/services/refresh', async (c) => {
   const host = c.req.query('host');
   const range = normalizeServiceRange(c.req.query('range'));
+  const paired = nodeRegistry.resolvePairedNode(host);
+  if (paired) {
+    try {
+      const rpcRes = await nodeRegistry.callNodeRpc<{ checkedAt?: number; services?: any[] }>(
+        paired.id,
+        'refresh_services',
+        {},
+        15_000,
+      );
+      if (Array.isArray(rpcRes?.services)) {
+        nodeRegistry.ingestTelemetry(paired, {
+          services: rpcRes.services,
+          servicesCheckedAt: rpcRes.checkedAt || Date.now(),
+        });
+      }
+      return c.json({
+        checkedAt: rpcRes?.checkedAt || Date.now(),
+        range,
+        services: nodeRegistry.getNodeServicesForRange(paired, range),
+      });
+    } catch (err: any) {
+      return c.json({ error: err?.message || 'Remote service refresh failed' }, 502);
+    }
+  }
   await probeScheduler.runCycle();
   const items = probeScheduler.getSnapshotsForRange(range, host);
   return c.json({ checkedAt: probeScheduler.lastCycleAt, range, services: items });
 });
 
-app.get('/api/services/definitions', (c) => {
+app.get('/api/services/definitions', async (c) => {
+  const host = c.req.query('host');
+  const paired = nodeRegistry.resolvePairedNode(host);
+  if (paired) {
+    try {
+      const res = (await nodeRegistry.callNodeRpc(paired.id, 'list_services', {}, 12_000)) as {
+        definitions?: any[];
+        services?: any[];
+        interval_seconds?: number;
+      };
+      return c.json({
+        definitions: res?.definitions || res?.services || [],
+        interval_seconds: res?.interval_seconds,
+      });
+    } catch (err: any) {
+      return c.json({ error: err?.message || 'Remote definitions fetch failed', definitions: [], services: [] }, 502);
+    }
+  }
   const defs = probeScheduler.definitions.length
     ? probeScheduler.definitions
     : loadServicesConfig().services;
@@ -464,6 +868,16 @@ app.get('/api/services/definitions', (c) => {
 });
 
 app.get('/api/services/discover', async (c) => {
+  const host = c.req.query('host');
+  const paired = nodeRegistry.resolvePairedNode(host);
+  if (paired) {
+    try {
+      const res = await nodeRegistry.callNodeRpc(paired.id, 'discover_services', {}, 15_000);
+      return c.json(res);
+    } catch (err: any) {
+      return c.json({ error: err?.message || 'Remote service scan failed', scannedAt: Date.now(), candidates: [] }, 502);
+    }
+  }
   const res = await discoverLocalServices();
   return c.json(res);
 });
@@ -473,6 +887,21 @@ app.post('/api/services/test', async (c) => {
   if (!body || (!body.checks?.length && !body.type)) {
     return c.json({ error: '请提供有效的探测配置' }, 400);
   }
+  const host = c.req.query('host') || body.host;
+  const paired = nodeRegistry.resolvePairedNode(host);
+  if (paired) {
+    try {
+      const result = await nodeRegistry.callNodeRpc(
+        paired.id,
+        'test_service',
+        { ...body, host: 'local' },
+        15_000,
+      );
+      return c.json(result);
+    } catch (err: any) {
+      return c.json({ error: err?.message || 'Remote probe test failed' }, 502);
+    }
+  }
   const result = await testServiceDefinition(body);
   return c.json(result);
 });
@@ -480,8 +909,32 @@ app.post('/api/services/test', async (c) => {
 app.post('/api/services', async (c) => {
   const body = (await c.req.json().catch(() => null)) as Partial<ServiceDef> | null;
   if (!body) return c.json({ error: '无效请求体' }, 400);
-  const host = c.req.query('host');
+  const host = c.req.query('host') || body.host;
   const range = normalizeServiceRange(c.req.query('range'));
+  const paired = nodeRegistry.resolvePairedNode(host);
+  if (paired) {
+    try {
+      const res = await nodeRegistry.callNodeRpc<{ saved: ServiceDef; services?: any[] }>(
+        paired.id,
+        'upsert_service',
+        { ...body, host: 'local' },
+        15_000,
+      );
+      if (Array.isArray(res?.services)) {
+        nodeRegistry.ingestTelemetry(paired, {
+          services: res.services,
+          servicesCheckedAt: Date.now(),
+        });
+      }
+      return c.json({
+        saved: res.saved,
+        range,
+        services: nodeRegistry.getNodeServicesForRange(paired, range),
+      });
+    } catch (err: any) {
+      return c.json({ error: err?.message || 'Remote save service failed' }, 400);
+    }
+  }
   try {
     const saved = saveDropinService(body);
     await probeScheduler.runCycle();
@@ -496,6 +949,33 @@ app.delete('/api/services/:id', async (c) => {
   const id = c.req.param('id');
   const host = c.req.query('host');
   const range = normalizeServiceRange(c.req.query('range'));
+  const paired = nodeRegistry.resolvePairedNode(host);
+  if (paired) {
+    try {
+      const res = await nodeRegistry.callNodeRpc<{ deleted?: boolean; services?: any[] }>(
+        paired.id,
+        'remove_service',
+        { id },
+        15_000,
+      );
+      if (!res?.deleted) {
+        return c.json({ error: '仅支持删除子节点 services.d/ 中添加的服务' }, 404);
+      }
+      if (Array.isArray(res?.services)) {
+        nodeRegistry.ingestTelemetry(paired, {
+          services: res.services,
+          servicesCheckedAt: Date.now(),
+        });
+      }
+      return c.json({
+        deleted: true,
+        range,
+        services: nodeRegistry.getNodeServicesForRange(paired, range),
+      });
+    } catch (err: any) {
+      return c.json({ error: err?.message || 'Remote remove service failed' }, 400);
+    }
+  }
   const res = deleteDropinService(id);
   if (!res.deleted) {
     return c.json({ error: '仅支持删除通过页面或 services.d/ 添加的服务（主配置请在 services.yaml 中修改）' }, 404);
@@ -512,13 +992,23 @@ app.get('/api/nodes/onboarding', async (c) => {
 
 app.get('/api/containers', (c) => {
   const hostParam = c.req.query('host');
+  const paired = nodeRegistry.resolvePairedNode(hostParam);
+  if (paired) {
+    return c.json({
+      host: paired.name,
+      containers: nodeRegistry.getNodeContainers(paired.id),
+      processes: nodeRegistry.getNodeProcesses(paired.id),
+    });
+  }
   const hosts = listBeszelHosts();
   const target =
     hosts.find((h) => h.name === hostParam || h.id === hostParam) ||
     hosts.find((h) => h.isLocal) ||
     hosts[0];
-  const containers = target ? getBeszelContainers(target.id) : [];
-  const processes = !target || target.isLocal ? localCollector.topProcesses : [];
+  const beszelCtrs = target ? getBeszelContainers(target.id) : [];
+  const isLocalTarget = !target || target.isLocal;
+  const containers = isLocalTarget && localCollector.containers.length > 0 ? localCollector.containers : beszelCtrs;
+  const processes = isLocalTarget ? localCollector.topProcesses : [];
   return c.json({
     host: target?.name || getLocalHostName(),
     containers,
@@ -689,14 +1179,18 @@ app.get('*', (c) => {
 });
 
 // ==================== LIFECYCLE ====================
+ensureHubLocalToken();
 localCollector.start();
 probeScheduler.start();
 releaseWatcher.start(BOOT_META);
+nodeRegistry.setServerActive(true);
+nodeRegistry.startWatchdog();
 
-// Hardware alert evaluation every 30s across all connected hosts
+// Hardware alert evaluation every 30s across all connected hosts (Hub + paired online nodes + Beszel)
 const hwTimer = setInterval(() => {
-  const hosts = listBeszelHosts();
-  const names = hosts.length ? hosts.map((h) => h.name) : [getLocalHostName()];
+  const hosts = nodeRegistry.listManagedHosts();
+  const onlineNames = hosts.filter((h) => h.status === 'up').map((h) => h.name);
+  const names = onlineNames.length ? onlineNames : [getLocalHostName()];
   for (const name of names) {
     const ov = buildOverview(name, '1h');
     void evaluateHardwareAlerts({
@@ -716,12 +1210,36 @@ const server = serve({ fetch: app.fetch, port: PORT, hostname: HOST }, () => {
   console.log(`[mac-host-monitor] listening on http://${HOST}:${PORT} (host=${getLocalHostName()}, web=${WEB_DIR}, vl=${VL_BASE}, beszel=${BESZEL_BASE})`);
 });
 
+let nodeGatewayServer: ReturnType<typeof serve> | null = null;
+if (NODE_GATEWAY_ENABLED && NODE_GATEWAY_PORT !== PORT) {
+  const nodeGatewayApp = new Hono();
+  registerNodeProtocolRoutes(nodeGatewayApp);
+  nodeGatewayApp.all('*', (c) =>
+    c.json({ error: 'Mac Host Monitor Node Gateway: only /api/nodes/pair/complete and /api/node/* are exposed here' }, 404),
+  );
+  try {
+    nodeGatewayServer = serve(
+      { fetch: nodeGatewayApp.fetch, port: NODE_GATEWAY_PORT, hostname: NODE_GATEWAY_HOST },
+      () => {
+        console.log(`[mac-host-monitor][node-gateway] listening on http://${NODE_GATEWAY_HOST}:${NODE_GATEWAY_PORT} (paired-node protocol only)`);
+      },
+    );
+    nodeGatewayServer.on('error', (err: any) => {
+      console.warn(`[mac-host-monitor][node-gateway] warning on ${NODE_GATEWAY_HOST}:${NODE_GATEWAY_PORT}: ${err?.message || err}`);
+    });
+  } catch (err: any) {
+    console.warn(`[mac-host-monitor][node-gateway] failed to bind ${NODE_GATEWAY_HOST}:${NODE_GATEWAY_PORT}: ${err?.message || err}`);
+  }
+}
+
 function shutdown() {
   clearInterval(hwTimer);
   clearInterval(pruneTimer);
+  nodeRegistry.stopWatchdog();
   releaseWatcher.stop();
   localCollector.stop();
   probeScheduler.stop();
+  nodeGatewayServer?.close();
   server.close();
   process.exit(0);
 }

@@ -1,9 +1,11 @@
 import { spawn, execFile, ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
 import { promisify } from 'node:util';
 import os from 'node:os';
-import { db } from './db.js';
+import { db, getMacmonHourlyHistory, recordMacmonSample } from './db.js';
 import { getLocalHostName } from './beszel.js';
-import { findExecutable, getDefaultSearchPath } from './env.js';
+import { detectDockerSocket, findExecutable, getDefaultSearchPath, isNodeMode } from './env.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -73,23 +75,96 @@ export interface LocalMachineMeta {
   osVersion: string;
   arch: string;
   coreCount: number;
+  memoryGb: number;
   lanIp: string;
   tailscaleIp: string;
+}
+
+export interface NativeDiskStats {
+  totalGb: number;
+  usedGb: number;
+  pct: number;
+}
+
+export interface NativeNetInterface {
+  name: string;
+  txRateMb: number;
+  rxRateMb: number;
+  txTotalGb: number;
+  rxTotalGb: number;
+}
+
+export interface NativeContainerRow {
+  id: string;
+  name: string;
+  image: string;
+  status: string;
+  health: number;
+  cpu: number;
+  memory: number;
+  net: number;
+  updated: string;
+}
+
+function getDockerContainersViaSocket(sockPath: string, timeoutMs = 2500): Promise<any[] | null> {
+  return new Promise((resolve) => {
+    const req = http.request(
+      { socketPath: sockPath, path: '/containers/json', method: 'GET', timeout: timeoutMs },
+      (res) => {
+        let raw = '';
+        res.setEncoding('utf-8');
+        res.on('data', (c) => (raw += c));
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(raw);
+            resolve(Array.isArray(parsed) ? parsed : null);
+          } catch {
+            resolve(null);
+          }
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on('error', () => resolve(null));
+    req.end();
+  });
+}
+
+function parseMemUsageToMb(raw: string): number {
+  const first = String(raw || '').split('/')[0]?.trim() || '';
+  const m = first.match(/^([\d.]+)\s*([KMGTP]?i?B)$/i);
+  if (!m) return 0;
+  const val = Number(m[1]);
+  const unit = m[2].toUpperCase();
+  if (unit.startsWith('G')) return Number((val * 1024).toFixed(1));
+  if (unit.startsWith('K')) return Number((val / 1024).toFixed(1));
+  if (unit.startsWith('T')) return Number((val * 1024 * 1024).toFixed(1));
+  if (unit === 'B') return Number((val / (1024 * 1024)).toFixed(2));
+  return Number(val.toFixed(1));
 }
 
 class LocalCollector {
   private child: ChildProcess | null = null;
   private stopped = false;
   private lastPersistTs = 0;
+  private prevNetCounters = new Map<string, { rx: number; tx: number; ts: number }>();
   public latest: MacmonSample | null = null;
   public topProcesses: HostProcess[] = [];
   public memBreakdown: MemoryBreakdown = { appGb: 0, wiredGb: 0, compressedGb: 0, cachedGb: 0, freeGb: 0 };
+  public diskStats: NativeDiskStats = { totalGb: 0, usedGb: 0, pct: 0 };
+  public netInterfaces: NativeNetInterface[] = [];
+  public containers: NativeContainerRow[] = [];
+  public cpuBreakdownFallback: { pct: number; user: number; system: number; idle: number } | null = null;
   public meta: LocalMachineMeta = {
     hostname: os.hostname(),
     chip: 'Apple Silicon',
     osVersion: 'macOS',
     arch: os.arch(),
     coreCount: os.cpus().length,
+    memoryGb: Number((os.totalmem() / 1024 ** 3).toFixed(1)),
     lanIp: '127.0.0.1',
     tailscaleIp: '',
   };
@@ -166,6 +241,7 @@ class LocalCollector {
   }
 
   private maybePersist(s: MacmonSample) {
+    if (isNodeMode()) return; // Sub-node reports telemetry upstream to Hub; Hub handles long-term storage
     const now = Date.now();
     if (now - this.lastPersistTs < 10_000) return;
     this.lastPersistTs = now;
@@ -174,36 +250,62 @@ class LocalCollector {
       const cpuPct = (s.cpu_active_ratio ?? s.cpu_usage_pct ?? 0) * 100;
       const gpuPct = (s.gpu_scaled_ratio ?? 0) * 100;
       const fanRpm = s.fans?.[0]?.rpm ?? 0;
-      const hostId = getLocalHostName();
-      db.prepare(`
-        INSERT INTO macmon_samples (
-          ts, host_id, cpu_pct, mem_pct, mem_pressure, gpu_pct,
-          cpu_temp, gpu_temp, fan_rpm, sys_power, chip_power,
-          disk_read_mb, disk_write_mb, net_in_mb, net_out_mb
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        now,
-        hostId,
-        Number(cpuPct.toFixed(2)),
-        Number(memPct.toFixed(2)),
-        Number(s.memory?.pressure_percent ?? 0),
-        Number(gpuPct.toFixed(2)),
-        Number((s.temp?.cpu_temp_avg ?? 0).toFixed(2)),
-        Number((s.temp?.gpu_temp_avg ?? 0).toFixed(2)),
+      recordMacmonSample({
+        ts: now,
+        hostId: getLocalHostName(),
+        cpuPct,
+        memPct,
+        memPressure: s.memory?.pressure_percent ?? 0,
+        gpuPct,
+        cpuTemp: s.temp?.cpu_temp_avg ?? 0,
+        gpuTemp: s.temp?.gpu_temp_avg ?? 0,
         fanRpm,
-        Number((s.sys_power ?? 0).toFixed(2)),
-        Number((s.chip_power ?? 0).toFixed(2)),
-        Number(((s.disk_read ?? 0) / (1024 * 1024)).toFixed(3)),
-        Number(((s.disk_write ?? 0) / (1024 * 1024)).toFixed(3)),
-        Number(((s.net_in ?? 0) / (1024 * 1024)).toFixed(3)),
-        Number(((s.net_out ?? 0) / (1024 * 1024)).toFixed(3)),
-      );
+        sysPower: s.sys_power ?? 0,
+        chipPower: s.chip_power ?? 0,
+        diskReadMb: (s.disk_read ?? 0) / (1024 * 1024),
+        diskWriteMb: (s.disk_write ?? 0) / (1024 * 1024),
+        netInMb: (s.net_in ?? 0) / (1024 * 1024),
+        netOutMb: (s.net_out ?? 0) / (1024 * 1024),
+      });
     } catch {
       // ignore transient write error
     }
   }
 
-  getMacmonHistory(range: '1h' | '24h' | '7d' | '30d') {
+  private maybePersistFallback() {
+    if (isNodeMode() || this.latest) return;
+    const now = Date.now();
+    if (now - this.lastPersistTs < 15_000) return;
+    this.lastPersistTs = now;
+    try {
+      const totalGb = os.totalmem() / 1024 ** 3;
+      const usedGb = this.memBreakdown.appGb + this.memBreakdown.wiredGb + this.memBreakdown.compressedGb;
+      const memPct = totalGb > 0 ? Math.min(100, (usedGb / totalGb) * 100) : 0;
+      const netIn = this.netInterfaces.reduce((sum, i) => sum + i.rxRateMb, 0);
+      const netOut = this.netInterfaces.reduce((sum, i) => sum + i.txRateMb, 0);
+      recordMacmonSample({
+        ts: now,
+        hostId: getLocalHostName(),
+        cpuPct: this.cpuBreakdownFallback?.pct ?? 0,
+        memPct,
+        memPressure: Math.round(memPct * 0.55),
+        gpuPct: 0,
+        cpuTemp: 0,
+        gpuTemp: 0,
+        fanRpm: 0,
+        sysPower: 0,
+        chipPower: 0,
+        diskReadMb: 0,
+        diskWriteMb: 0,
+        netInMb: netIn,
+        netOutMb: netOut,
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  getMacmonHistory(range: '1h' | '24h' | '7d' | '30d', hostId?: string) {
     const msMap = {
       '1h': 3600 * 1000,
       '24h': 24 * 3600 * 1000,
@@ -211,10 +313,17 @@ class LocalCollector {
       '30d': 30 * 24 * 3600 * 1000,
     };
     const since = Date.now() - msMap[range];
-    const hostId = getLocalHostName();
-    const rows = db
-      .prepare('SELECT * FROM macmon_samples WHERE host_id = ? AND ts >= ? ORDER BY ts ASC')
-      .all(hostId, since) as Array<any>;
+    const targetHost = hostId || getLocalHostName();
+
+    let rows: Array<any> = [];
+    if (range !== '1h') {
+      rows = getMacmonHourlyHistory(targetHost, since);
+    }
+    if (rows.length < 4) {
+      rows = db
+        .prepare('SELECT * FROM macmon_samples WHERE host_id = ? AND ts >= ? ORDER BY ts ASC')
+        .all(targetHost, since) as Array<any>;
+    }
 
     if (rows.length <= 72) return rows;
     const step = Math.ceil(rows.length / 72);
@@ -272,6 +381,7 @@ class LocalCollector {
         osVersion: osVer,
         arch: os.arch(),
         coreCount: os.cpus().length,
+        memoryGb: Number((os.totalmem() / 1024 ** 3).toFixed(1)),
         lanIp,
         tailscaleIp: tsIp,
       };
@@ -281,7 +391,187 @@ class LocalCollector {
   }
 
   private async refreshAux() {
-    await Promise.all([this.refreshProcesses(), this.refreshVmStat()]);
+    await Promise.all([
+      this.refreshProcesses(),
+      this.refreshVmStat(),
+      this.refreshDisk(),
+      this.refreshNetInterfaces(),
+      this.refreshContainers(),
+      this.refreshCpuFallback(),
+    ]);
+    this.maybePersistFallback();
+  }
+
+  private async refreshDisk() {
+    try {
+      const stat = fs.statfsSync('/');
+      const bsize = Number(stat.bsize || 4096);
+      const blocks = Number(stat.blocks || 0);
+      const bavail = Number(stat.bavail || 0);
+      const totalBytes = blocks * bsize;
+      const usedBytes = Math.max(0, (blocks - bavail) * bsize);
+      if (totalBytes > 0) {
+        const totalGb = Number((totalBytes / 1024 ** 3).toFixed(1));
+        const usedGb = Number((usedBytes / 1024 ** 3).toFixed(1));
+        const pct = Number(((usedBytes / totalBytes) * 100).toFixed(1));
+        this.diskStats = { totalGb, usedGb, pct };
+        return;
+      }
+    } catch {
+      // fallback df below
+    }
+    try {
+      const { stdout } = await execFileAsync('df', ['-k', '/'], { timeout: 2500 });
+      const lines = stdout.trim().split('\n');
+      const cols = lines[lines.length - 1]?.trim().split(/\s+/) || [];
+      const totalKb = Number(cols[1] || 0);
+      const usedKb = Number(cols[2] || 0);
+      if (totalKb > 0) {
+        this.diskStats = {
+          totalGb: Number((totalKb / (1024 * 1024)).toFixed(1)),
+          usedGb: Number((usedKb / (1024 * 1024)).toFixed(1)),
+          pct: Number(((usedKb / totalKb) * 100).toFixed(1)),
+        };
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private async refreshNetInterfaces() {
+    try {
+      const { stdout } = await execFileAsync('netstat', ['-ibn'], { timeout: 3000 });
+      const now = Date.now();
+      const byIface = new Map<string, { rx: number; tx: number }>();
+      for (const line of stdout.split('\n').slice(1)) {
+        const cols = line.trim().split(/\s+/);
+        if (cols.length < 10) continue;
+        const name = cols[0];
+        if (!/^(en|utun|bridge|eth)\d+/.test(name)) continue;
+        if (!cols.some((c) => c.startsWith('<Link#'))) continue;
+        // Columns on macOS `netstat -ibn` `<Link#>` row: Name Mtu Network Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes
+        const linkIdx = cols.findIndex((c) => c.startsWith('<Link#'));
+        if (linkIdx === -1) continue;
+        // Offset may have MAC address or blank; count from end or find numeric columns after linkIdx
+        const nums = cols
+          .slice(linkIdx + 1)
+          .filter((v) => /^\d+$/.test(v))
+          .map(Number);
+        // With Ierrs/Oerrs/Coll: [Mtu? no, Name Mtu Network(link) Address Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll]
+        // Standard 6 numeric fields: Ipkts, Ierrs, Ibytes, Opkts, Oerrs, Obytes (+ optional Coll)
+        if (nums.length < 6) continue;
+        const ibytes = nums[2];
+        const obytes = nums[5];
+        if (!Number.isFinite(ibytes) || !Number.isFinite(obytes)) continue;
+        const prev = byIface.get(name);
+        if (!prev || ibytes + obytes > prev.rx + prev.tx) {
+          byIface.set(name, { rx: ibytes, tx: obytes });
+        }
+      }
+
+      const list: NativeNetInterface[] = [];
+      for (const [name, cur] of byIface.entries()) {
+        const prev = this.prevNetCounters.get(name);
+        let rxRateMb = 0;
+        let txRateMb = 0;
+        if (prev && now > prev.ts) {
+          const dtSec = (now - prev.ts) / 1000;
+          if (cur.rx >= prev.rx) rxRateMb = Number((((cur.rx - prev.rx) / (1024 * 1024)) / dtSec).toFixed(2));
+          if (cur.tx >= prev.tx) txRateMb = Number((((cur.tx - prev.tx) / (1024 * 1024)) / dtSec).toFixed(2));
+        }
+        this.prevNetCounters.set(name, { rx: cur.rx, tx: cur.tx, ts: now });
+        const rxTotalGb = Number((cur.rx / 1024 ** 3).toFixed(2));
+        const txTotalGb = Number((cur.tx / 1024 ** 3).toFixed(2));
+        if (rxTotalGb > 0.01 || txTotalGb > 0.01 || rxRateMb > 0 || txRateMb > 0) {
+          list.push({ name, txRateMb, rxRateMb, txTotalGb, rxTotalGb });
+        }
+      }
+      list.sort((a, b) => b.txTotalGb + b.rxTotalGb - (a.txTotalGb + a.rxTotalGb));
+      this.netInterfaces = list.slice(0, 6);
+    } catch {
+      // ignore
+    }
+  }
+
+  private async refreshContainers() {
+    const sock = detectDockerSocket();
+    if (!sock) {
+      this.containers = [];
+      return;
+    }
+    const list = await getDockerContainersViaSocket(sock, 2500);
+    if (!list) {
+      this.containers = [];
+      return;
+    }
+
+    const statsById = new Map<string, { cpu: number; memMb: number }>();
+    const dockerBin = findExecutable(['/opt/homebrew/bin/docker', '/usr/local/bin/docker', '/usr/bin/docker']);
+    if (dockerBin && list.length > 0) {
+      try {
+        const { stdout } = await execFileAsync(
+          dockerBin,
+          ['stats', '--no-stream', '--format', '{{.ID}}\t{{.CPUPerc}}\t{{.MemUsage}}'],
+          { timeout: 3500, env: { ...process.env, PATH: getDefaultSearchPath() } },
+        );
+        for (const line of stdout.split('\n')) {
+          const [cid, cpuRaw, memRaw] = line.split('\t');
+          if (!cid) continue;
+          const cpu = Number(String(cpuRaw || '0').replace('%', '')) || 0;
+          const memMb = parseMemUsageToMb(memRaw || '');
+          statsById.set(cid.trim().slice(0, 12), { cpu, memMb });
+        }
+      } catch {
+        // stats optional; container state still available via socket
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const rows: NativeContainerRow[] = [];
+    for (const c of list) {
+      const rawName = String(c.Names?.[0] || '').replace(/^\//, '');
+      if (!rawName || rawName.startsWith('k8s_POD_')) continue;
+      const shortId = String(c.Id || '').slice(0, 12);
+      const st = statsById.get(shortId);
+      const stateStr = String(c.State || '').toLowerCase();
+      rows.push({
+        id: shortId || rawName,
+        name: rawName,
+        image: String(c.Image || ''),
+        status: String(c.Status || c.State || 'running'),
+        health: stateStr === 'running' ? 1 : 0,
+        cpu: Number((st?.cpu ?? 0).toFixed(2)),
+        memory: Number((st?.memMb ?? 0).toFixed(1)),
+        net: 0,
+        updated: nowIso,
+      });
+    }
+    rows.sort((a, b) => b.cpu - a.cpu || b.memory - a.memory);
+    this.containers = rows;
+  }
+
+  private async refreshCpuFallback() {
+    if (this.latest) {
+      this.cpuBreakdownFallback = null;
+      return;
+    }
+    try {
+      const { stdout } = await execFileAsync('top', ['-l', '1', '-n', '0'], { timeout: 3500 });
+      const m = stdout.match(/CPU usage:\s+([\d.]+)%\s+user,\s+([\d.]+)%\s+sys,\s+([\d.]+)%\s+idle/i);
+      if (m) {
+        const user = Number(m[1]);
+        const system = Number(m[2]);
+        const idle = Number(m[3]);
+        this.cpuBreakdownFallback = {
+          pct: Number((user + system).toFixed(1)),
+          user: Number(user.toFixed(1)),
+          system: Number(system.toFixed(1)),
+          idle: Number(idle.toFixed(1)),
+        };
+      }
+    } catch {
+      // ignore
+    }
   }
 
   private async refreshProcesses() {

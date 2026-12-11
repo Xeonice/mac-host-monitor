@@ -7,15 +7,34 @@ Follow these steps strictly in order when installing Mac Host Monitor on a macOS
 
 ## Step 1: Run the One-Command Installer
 
+### Central Hub Mac (Default)
+
 ```bash
 curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash
 ```
 
-Optional environment variables:
+Optional flags / env vars:
+- `--with-beszel` or `MHM_WITH_BESZEL=1` — also install optional Beszel (`beszel`, `beszel-agent`) for legacy Linux/NAS compatibility.
 - `MHM_HOST_NAME="my-mac"` — override the default hostname shown in the dashboard.
 - `MHM_INSTALL_DIR="$HOME/mac-host-monitor"` — override clone directory.
 
-The installer verifies macOS + Homebrew + Node >= 22.18, installs missing dependencies (`beszel`, `beszel-agent`, `victorialogs`, `vector`, `node`, `pnpm`, and `macmon` on Apple Silicon), preserves any existing files under `~/.config/macmini-monitor/`, builds the web UI + server + global `mhm` CLI, auto-registers the local Beszel node, and starts all LaunchAgents.
+The Hub installer verifies macOS + Homebrew + Node >= 22.18, installs `node`, `vector`, `victoria-logs` (and `macmon` on Apple Silicon), preserves any existing files under `~/.config/macmini-monitor/`, deploys the runtime + global `mhm` CLI, and starts the Hub Web UI (`:8095`) + Node Gateway (`0.0.0.0:8096`).
+
+### Paired Sub-Node Mac (Lightweight Outbound Agent)
+
+Generate a one-time pairing code (`MHM-XXXX-YYYY`) from the Hub UI (`+ 接入` -> `配对新 Mac`), then run:
+
+```bash
+curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash -s -- --node --hub http://<HUB_IP>:8096 --token <MHM-XXXX-YYYY>
+```
+
+Or on a Mac where `mhm` is already installed:
+
+```bash
+mhm join --hub http://<HUB_IP>:8096 --token <MHM-XXXX-YYYY>
+```
+
+Sub-nodes install only `node`, `vector`, and `macmon` (zero listening ports), pushing hardware telemetry + Vector logs outbound and handling live service discovery/probes via persistent SSE reverse-RPC.
 
 ## Step 2: Verify Installation Health
 
@@ -23,8 +42,8 @@ The installer verifies macOS + Homebrew + Node >= 22.18, installs missing depend
 mhm doctor --json
 ```
 
-Verify that `ok` is `true`, `beszelSystems >= 1`, and `endpoints.web.ok`, `endpoints.beszel.ok`, and `endpoints.victorialogs.ok` are all `true`.
-Local dashboard URL: `http://127.0.0.1:8095`.
+Verify that `ok` is `true` (on Hub: `endpoints.web.ok`, `endpoints.nodeGateway.ok`, and `endpoints.victorialogs.ok` are `true`; on Sub-Node: `role: "node"`, `hubReachable: true`).
+Local Hub dashboard URL: `http://127.0.0.1:8095` (Node Gateway: `0.0.0.0:8096`).
 
 ## Step 3: Discover Local Services & Ask the User
 
@@ -105,7 +124,7 @@ npx skills add Xeonice/mac-host-monitor
 
 ## Embedded MCP Server (Local `stdio` + Optional Remote Streamable HTTP)
 
-Exposes **19 tools** (with `readOnlyHint`/`destructiveHint` annotations), **3 Prompts**, and **3 Resources**.
+Exposes **20 tools** (with `readOnlyHint`/`destructiveHint` annotations; read-only fleet inspection across Hub & paired Mac sub-nodes, local Hub write boundaries), **3 Prompts**, and **4 Resources** (`monitor://nodes/list`, `monitor://host/overview`, `monitor://services/status`, `monitor://alerts/recent`).
 
 ### Local `stdio` (Zero Open Ports — Claude Desktop, Hermes, Cursor, etc.)
 
