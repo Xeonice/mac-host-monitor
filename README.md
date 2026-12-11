@@ -9,6 +9,8 @@
 - **官网与文档**：[hostmonitor.douglasdong.com](https://hostmonitor.douglasdong.com)（中 / EN / 日）
 - **AI Agent 协议**：[`/install.md`](https://hostmonitor.douglasdong.com/install.md) · [`/install.sh`](https://hostmonitor.douglasdong.com/install.sh) · [`/SKILL.md`](https://hostmonitor.douglasdong.com/SKILL.md) · [`/llms.txt`](https://hostmonitor.douglasdong.com/llms.txt)
 
+![Mac Host Monitor 面板预览](docs/preview.png)
+
 ---
 
 ## 架构一眼看懂
