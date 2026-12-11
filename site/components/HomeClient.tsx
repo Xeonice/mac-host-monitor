@@ -469,12 +469,21 @@ export default function HomeClient() {
             </div>
 
             {mcpOpen && (
-              <pre className="mcp-drawer">{`{
+              <pre className="mcp-drawer">{`// 1. Local stdio MCP (18 tools + 3 prompts + 3 resources, zero open ports)
+{
   "mcpServers": {
     "mac-host-monitor": {
       "command": "mhm",
       "args": ["mcp"]
     }
+  }
+}
+
+// 2. Optional Remote Streamable HTTP MCP (enable in ~/.config/macmini-monitor/mcp.env)
+{
+  "url": "https://<your-monitor-host>/mcp",
+  "headers": {
+    "Authorization": "Bearer <MCP_API_TOKEN_OR_READONLY_TOKEN>"
   }
 }`}</pre>
             )}

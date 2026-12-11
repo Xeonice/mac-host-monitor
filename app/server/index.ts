@@ -36,6 +36,7 @@ import {
   getAlertChannelsStatus,
 } from './alerts.js';
 import { cfAccessMiddleware, loadAccessConfig } from './cf-access.js';
+import { handleHttpMcpPost, loadMcpHttpConfig } from './mcp.js';
 
 const PORT = Number(process.env.PORT || 8095);
 const HOST = process.env.HOST || '127.0.0.1';
@@ -300,6 +301,7 @@ function buildOverview(hostParam?: string, rangeParam?: string) {
 
 app.get('/api/health', (c) => {
   const access = loadAccessConfig();
+  const mcpHttp = loadMcpHttpConfig();
   return c.json({
     status: 'ok',
     uptimeSec: Math.round(process.uptime()),
@@ -307,7 +309,22 @@ app.get('/api/health', (c) => {
     servicesMonitored: probeScheduler.snapshots.length,
     lastProbeAt: probeScheduler.lastCycleAt,
     cfAccessEnabled: access.enabled,
+    mcpHttpEnabled: mcpHttp.enabled,
   });
+});
+
+// Optional Streamable HTTP MCP endpoint (disabled unless ~/.config/macmini-monitor/mcp.env enables it)
+app.post('/mcp', (c) => handleHttpMcpPost(c));
+app.get('/mcp', (c) => {
+  const mcpHttp = loadMcpHttpConfig();
+  if (!mcpHttp.enabled) return c.json({ error: 'Remote Streamable HTTP MCP is disabled.' }, 404);
+  c.header('Allow', 'POST, DELETE');
+  return c.text('Method Not Allowed: use POST /mcp with JSON-RPC 2.0', 405);
+});
+app.delete('/mcp', (c) => {
+  const mcpHttp = loadMcpHttpConfig();
+  if (!mcpHttp.enabled) return c.json({ error: 'Remote Streamable HTTP MCP is disabled.' }, 404);
+  return c.body(null, 204);
 });
 
 app.get('/api/hosts', (c) => {

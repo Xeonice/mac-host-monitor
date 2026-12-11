@@ -73,6 +73,23 @@ mhm log-source add --service my-api --path "/path/to/my-api/*.log" --json
 mhm logs --service my-api --level error --since 1h --limit 30 --json
 ```
 
+## Step 6: Day-2 Operations (Hardware, Workloads, Alerts & Triage)
+
+```bash
+# One-shot incident triage (hardware + top workloads + service incidents + ERROR logs + recent alerts)
+mhm triage --since 1h --json
+
+# Hardware telemetry & trends / top containers & processes / multi-range service SLA
+mhm metrics --range 24h --json
+mhm top --sort cpu --limit 10 --json
+mhm status --range 24h --incidents-only --json
+
+# Inspect & tune alerts or test notification delivery
+mhm alerts list --json
+mhm alerts rule-set cpu_high --threshold 85 --json
+mhm alerts test --direct --json
+```
+
 ## Install the Reusable Agent Skill
 
 For ongoing management across sessions (Claude Code, Codex, Cursor, Antigravity, Hermes):
@@ -81,9 +98,11 @@ For ongoing management across sessions (Claude Code, Codex, Cursor, Antigravity,
 npx skills add Xeonice/mac-host-monitor
 ```
 
-## Optional Local stdio MCP Server
+## Embedded MCP Server (Local `stdio` + Optional Remote Streamable HTTP)
 
-For clients without shell access (e.g. Claude Desktop or AgentGateway), add:
+Exposes **18 tools** (with `readOnlyHint`/`destructiveHint` annotations), **3 Prompts**, and **3 Resources**.
+
+### Local `stdio` (Zero Open Ports — Claude Desktop, Hermes, Cursor, etc.)
 
 ```json
 {
@@ -92,6 +111,19 @@ For clients without shell access (e.g. Claude Desktop or AgentGateway), add:
       "command": "mhm",
       "args": ["mcp"]
     }
+  }
+}
+```
+
+### Optional Remote Streamable HTTP (`POST /mcp` — AgentGateway / Cross-Host)
+
+Disabled by default. Copy `config/mcp.env.example` to `~/.config/macmini-monitor/mcp.env` (`chmod 600`), set `MCP_HTTP_ENABLED=true` and `MCP_API_TOKEN` (admin) or `MCP_READONLY_TOKEN` (read-only), then connect via:
+
+```json
+{
+  "url": "https://<your-monitor-host>/mcp",
+  "headers": {
+    "Authorization": "Bearer <MCP_API_TOKEN>"
   }
 }
 ```

@@ -1,144 +1,77 @@
 ---
 name: mac-host-monitor
-description: Install, verify, and manage Mac Host Monitor on macOS (Apple Silicon & Intel) using the deterministic local `mhm` CLI. Use whenever the user asks to install Mac Host Monitor, scan local Mac services/ports/containers/LaunchAgents, add or remove monitored services or probes, connect application logs to VictoriaLogs, inspect host or service health, diagnose service errors from logs, or onboard additional Mac/Linux/NAS nodes.
+description: Install, monitor, triage, and manage Mac Host Monitor on macOS (Apple Silicon & Intel) via the deterministic `mhm` CLI or embedded MCP server (18 tools over local stdio or optional Streamable HTTP `/mcp`). Use whenever the user asks to install Mac Host Monitor, inspect Mac CPU/memory/GPU/power/temperature/disk metrics, find high-CPU containers or processes, check core service uptime/incidents over 1h/24h/7d/30d, triage a slow host or failing service, scan/add/remove monitored services or log sources, query VictoriaLogs, view or tune alert rules and test Telegram/Webhook notifications, or onboard multi-node hosts.
 ---
 
 # Mac Host Monitor — Agent Skill
 
-Mac Host Monitor is a single-entry macOS monitoring suite combining Apple Silicon telemetry (`macmon` + Beszel), composable service probes (`services.d/*.yaml`), unified log search (VictoriaLogs + Vector `vector.d/*.yaml`), and Telegram alerting.
+Mac Host Monitor is a single-entry macOS observability suite combining Apple Silicon hardware telemetry (`macmon` + Beszel), 7-type composable service probes (`services.d/*.yaml`) with multi-range SLA history (`1h/24h/7d/30d`), unified log search (VictoriaLogs + Vector `vector.d/*.yaml`), and dual-channel Telegram/Webhook alerting.
 
-Always interact with a local installation through the **`mhm` CLI** (with `--json`), NOT by calling `http://127.0.0.1:8095/api/*` directly—production deployments protected by Cloudflare Access enforce `401` on unauthenticated HTTP requests, whereas `mhm` operates locally on `~/.config/macmini-monitor/` without weakening Zero Trust security.
+## Interface Routing (CLI vs. MCP)
+
+1. **Local Shell Agents (Claude Code, Codex, Cursor, Antigravity, local Hermes)**: prefer the local **`mhm` CLI with `--json`** (zero daemon overhead, pure JSON output, bypasses Cloudflare Access `401` on `:8095`).
+2. **MCP Hosts & Remote / AgentGateway Agents**: use the embedded MCP server (`18` tools with `readOnlyHint`/`destructiveHint` annotations, `3` Prompts, `3` Resources):
+   - **Local `stdio`**: `command: "mhm", args: ["mcp"]` (or `/opt/homebrew/bin/mhm`).
+   - **Optional Remote Streamable HTTP**: `POST /mcp` on `:8095` with `Authorization: Bearer <token>` (configured in `~/.config/macmini-monitor/mcp.env`, supporting `readonly` and `admin` scopes).
+3. **Never** call `http://127.0.0.1:8095/api/*` directly—Cloudflare Access deployments enforce `401` on unauthenticated HTTP.
 
 ---
 
-## 1. First-Time Installation (Cold Start on Any Mac)
+## Quick Command & Tool Map
 
-When the user asks to install Mac Host Monitor on a Mac:
+| Intent | Local CLI (`--json`) | MCP Tool | Scope |
+| :--- | :--- | :--- | :--- |
+| One-shot root-cause triage | `mhm triage [--service <id>] [--since 1h] --json` | `triage_incident` | Read |
+| Hardware CPU / Mem / Temp / Disk | `mhm metrics [--host <h>] [--range 1h\|24h\|7d\|30d] --json` | `get_host_overview` | Read |
+| High-CPU / Mem containers & processes | `mhm top [--kind containers\|processes\|all] [--sort cpu\|memory] --json` | `list_workloads` | Read |
+| Services status + SLA incidents | `mhm status [--range 1h\|24h\|7d\|30d] [--incidents-only] --json` | `get_services_status` | Read |
+| Installation & LaunchAgent doctor | `mhm doctor --json` | `get_monitor_doctor` | Read |
+| Scan unmonitored ports / containers | `mhm discover --unmonitored-only --json` | `discover_services` | Read |
+| List / dry-run service probes | `mhm service list` / `mhm service test ... --json` | `list_services` / `test_service` | Read |
+| Add / update / remove service probe | `mhm service add ... --test --json` / `mhm service remove <id>` | `upsert_service` / `remove_service` | Write |
+| List indexed log services & hosts | `mhm log-services [--since 24h] --json` | `list_log_services` | Read |
+| Query VictoriaLogs | `mhm logs --service <s> --level error --since 1h --json` | `query_logs` | Read |
+| List / add / remove Vector log sources | `mhm log-source list\|add\|remove --json` | `list_log_sources` / `manage_log_source` | Read/Write |
+| View / update alerts & test notify | `mhm alerts list` / `rule-set <id>` / `test [--direct]` | `get_alerts` / `update_alert_rule` / `send_test_alert` | Read/Write |
+| Multi-node Hub keys & push endpoints | `mhm onboarding --json` | `get_onboarding_info` | Read |
 
-1. Run the official idempotent installer:
+---
+
+## Core Workflows
+
+### 1. Cold-Start Installation on Any Mac
+1. Run the idempotent installer:
    ```bash
    curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash
    ```
-   Optional environment variables:
-   - `MHM_HOST_NAME="my-mac-studio"` — set custom display hostname
-   - `MHM_INSTALL_DIR="$HOME/mac-host-monitor"` — custom clone path
+   Optional env vars: `MHM_HOST_NAME="my-mac"`, `MHM_INSTALL_DIR="$HOME/mac-host-monitor"`.
 2. Verify installation health:
    ```bash
    mhm doctor --json
    ```
-   Confirm `ok: true`, `beszelSystems >= 1`, and `endpoints.web.ok`, `endpoints.beszel.ok`, `endpoints.victorialogs.ok` are all `true`.
-3. Immediately scan the host for services the user may want to monitor:
-   ```bash
-   mhm discover --unmonitored-only --json
-   ```
-4. **Stop and present a concise summary** of discovered listening ports, Docker/K8s containers, and user LaunchAgents. Ask the user which services are critical and should be added to monitoring—do NOT silently onboard every port on the machine.
+   Confirm `ok: true`, `beszelSystems >= 1`, and `endpoints.{web,beszel,victorialogs}.ok` are all `true`.
+3. Scan local services (`mhm discover --unmonitored-only --json`), present a concise grouped table, and **wait for user confirmation** before adding probes.
+
+### 2. Fast Incident Triage & Daily Health Check
+- When the user asks why the Mac is slow, hot, or why a service failed (or when triggered by a Hermes alert webhook), start with a **single** `triage_incident` / `mhm triage --service <id> --since 1h --json` call instead of 5 sequential calls.
+- Follow up with `query_logs` / `mhm logs` for exact stack traces if needed.
+- For detailed troubleshooting heuristics (high CPU, memory pressure, thermal throttling, Pod/HTTP failures), read `references/triage-playbook.md`.
+
+### 3. Adding Monitored Services & Log Pipelines
+- Always verify probes live before persisting (`--test` in CLI, `verify_before_save: true` in MCP). Only set `--allow-unhealthy` / `allow_unhealthy: true` if explicitly requested.
+- If a probe fails (CLI exit code `2`), report the exact failing layer and adjust target/assertion before retrying.
+- For logs, prefer the zero-config convention `~/logs/<service-name>/*.log`; for custom paths use `mhm log-source add` / `manage_log_source(action="add")` which runs `vector validate` with automatic rollback.
+- For full 7-type probe schemas, JSON path assertions, Docker/K8s auto-discovery labels, and LogsQL patterns, read `references/probes-and-logs.md`.
+
+### 4. Managing Alerts & Testing Channels
+- Inspect current rules and recent alert history with `mhm alerts list --json` / `get_alerts`.
+- Confirm with the user before changing thresholds, disabling rules (`update_alert_rule`), or sending test notifications (`send_test_alert`).
 
 ---
 
-## 2. Adding or Updating Monitored Services
+## Hard Safety Guardrails
 
-Always use `mhm service add` with `--test --json` so the probe is verified **before** writing `~/.config/macmini-monitor/services.d/ui-<id>.yaml` (hot-reloaded within 30s):
-
-### Composable Probe Examples
-
-- **HTTP / JSON Health Endpoint with Assertions**:
-  ```bash
-  mhm service add \
-    --id my-api \
-    --name "My API" \
-    --http "http://127.0.0.1:8080/health" \
-    --assert "status=ok" \
-    --assert "db.connected=true" \
-    --log-service my-api \
-    --test --json
-  ```
-- **Multi-layer Composite Check (HTTP + TCP + Process / Container)**:
-  ```bash
-  mhm service add \
-    --id llm-gateway \
-    --name "LLM Gateway" \
-    --http "http://127.0.0.1:8088/v1/models" \
-    --tcp "127.0.0.1:8088" \
-    --process "agent-gateway" \
-    --log-service llm-gateway \
-    --test --json
-  ```
-- **Docker Container or Kubernetes Pod**:
-  ```bash
-  mhm service add --name "Redis Cache" --docker redis --tcp 127.0.0.1:6379 --test --json
-  mhm service add --name "Order Pod" --group k8s --k8s-pod default/order-api --log-service default/order-api --test --json
-  ```
-- **macOS LaunchAgent or Unix Socket**:
-  ```bash
-  mhm service add --name "My Worker" --launchd com.example.worker --test --json
-  mhm service add --name "Colima Docker" --unix-socket "~/.colima/default/docker.sock" --socket-http-path "/_ping" --test --json
-  ```
-
-### Dry-Run, List, and Remove
-- Dry-run without saving: `mhm service test --http http://127.0.0.1:8080/health --assert status=ok --json`
-- List all configured/drop-in services: `mhm service list --json`
-- Remove a drop-in service: `mhm service remove <id> --json`
-
-If `--test` exits with code `2` (probe `down`), report the exact failing layer from the JSON output and fix the URL/port/assertion before retrying. Only pass `--allow-unhealthy` if the user explicitly asks to pre-register an offline service.
-
----
-
-## 3. Connecting Application Logs & Diagnosing Errors
-
-1. **Zero-config directory convention**: Any app writing logs to `~/logs/<service-name>/*.log` is automatically tagged as `service="<service-name>"` by Vector.
-2. **Custom log path (Drop-in `vector.d/`)**:
-   ```bash
-   mhm log-source add --service my-api --path "/path/to/my-api/*.log" --json
-   ```
-   This writes `~/.config/macmini-monitor/vector.d/cli-my_api.yaml`, runs `vector validate` (auto-rolling back on syntax error), and restarts `local.monitor.vector`.
-3. **Querying logs to diagnose alerts or failures**:
-   ```bash
-   mhm logs --service my-api --level error --since 1h --limit 30 --json
-   ```
-4. **Live status overview**:
-   ```bash
-   mhm status --json
-   ```
-
----
-
-## 4. Multi-Node Onboarding & Container Zero-Config Labels
-
-- Retrieve this Hub's Beszel SSH public key, recommended IP, and VictoriaLogs push URL:
-  ```bash
-  mhm onboarding --json
-  ```
-- For Docker Compose / Kubernetes apps that want **zero-config auto-discovery**, add labels/annotations instead of manual files:
-  - `monitor.enable: "true"`
-  - `monitor.name: "My Service"`
-  - `monitor.http: "http://127.0.0.1:8080/health"`
-  - `monitor.tcp: "127.0.0.1:8080"`
-  - `monitor.log_service: "my-service"`
-
----
-
-## 5. Optional Local MCP Server (`mhm mcp`)
-
-For desktop chat clients or AgentGateways without shell execution, `mhm` embeds a lightweight local **stdio** MCP server (no background daemon, no extra open ports):
-
-```json
-{
-  "mcpServers": {
-    "mac-host-monitor": {
-      "command": "mhm",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-
-Tools exposed: `get_host_health`, `discover_services`, `list_services`, `test_service`, `add_service`, `remove_service`, `add_log_source`, `query_logs`.
-
----
-
-## 6. Hard Safety Rules
-
-- **Never auto-restart user business services** when a probe is down—monitor, inspect logs, and report to the user.
-- **Never print raw secrets or tokens** from `~/.config/macmini-monitor/*.env` (Telegram bot tokens, Cloudflare Tunnel tokens, Beszel admin passwords).
-- **Never weaken or disable Cloudflare Access** (`access.env`) to query the dashboard; use `mhm` locally instead.
-- **Never edit base `~/.config/macmini-monitor/services.yaml`** when adding user apps—always add isolated files in `services.d/` via `mhm service add`.
+1. **Never auto-restart or kill user business processes or containers** when a probe fails—diagnose, correlate logs, and propose remediation for user approval.
+2. **Never print or expose raw secrets** from `~/.config/macmini-monitor/*.env` (Telegram tokens, Webhook secrets, Cloudflare Tunnel tokens, Beszel admin passwords, MCP Bearer tokens).
+3. **Never weaken Cloudflare Access (`access.env`)** to read metrics; use `mhm` locally or enable scoped Bearer auth in `mcp.env` for remote `/mcp`.
+4. **Never overwrite base `~/.config/macmini-monitor/services.yaml`** when adding user apps—always write isolated drop-ins in `services.d/` via `mhm service add` / `upsert_service`.

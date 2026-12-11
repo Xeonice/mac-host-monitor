@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import type { MiddlewareHandler } from 'hono';
 import { CONFIG_DIR, readEnvFile } from './env.js';
+import { loadMcpHttpConfig } from './mcp.js';
 
 interface AccessConfig {
   enabled: boolean;
@@ -159,6 +160,15 @@ export function cfAccessMiddleware(): MiddlewareHandler {
     // Allow local watchdog health probe on loopback without Cloudflare headers
     if (reqPath === '/api/health' && !viaCloudflare) {
       return next();
+    }
+
+    // Optional Streamable HTTP MCP endpoint (/mcp) uses its own timing-safe Bearer Token auth
+    // unless MCP_REQUIRE_CF_ACCESS=true is explicitly set for dual-layer enforcement.
+    if (reqPath === '/mcp') {
+      const mcpCfg = loadMcpHttpConfig();
+      if (mcpCfg.enabled && !mcpCfg.requireCfAccess) {
+        return next();
+      }
     }
 
     // If enforceAll is false, only enforce on traffic coming through Cloudflare

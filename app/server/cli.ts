@@ -1,28 +1,30 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import readline from 'node:readline';
-import { promisify } from 'node:util';
 import yaml from 'js-yaml';
-import {
-  CONFIG_DIR,
-  DATA_DIR,
-  SERVICES_D_DIR,
-  VECTOR_D_DIR,
-  detectDockerSocket,
-  expandHome,
-  findExecutable,
-  getDefaultHostname,
-  getDefaultSearchPath,
-} from './env.js';
+import { VECTOR_D_DIR, expandHome } from './env.js';
 import { discoverLocalServices, getNodeOnboardingInfo } from './discovery.js';
-import { listBeszelHosts } from './beszel.js';
-import { listLogHosts, listLogServices, queryLogs } from './logs.js';
+import { queryLogs } from './logs.js';
+import { MCP_SERVER_VERSION, runMcpStdioServer } from './mcp.js';
+import {
+  addLogSource,
+  getAlertsOverview,
+  getHostMetrics,
+  getServicesOverview,
+  listLogHosts,
+  listLogServices,
+  listLogSources,
+  listWorkloads,
+  normalizeRange,
+  removeLogSource,
+  runDoctor,
+  safeId,
+  setAlertRule,
+  triageIncident,
+  triggerTestAlert,
+} from './ops.js';
 import {
   deleteDropinService,
   loadServicesConfig,
-  probeAllReadOnly,
   saveDropinService,
   testServiceDefinition,
   type AtomicCheckDef,
@@ -30,28 +32,7 @@ import {
   type ServiceDef,
 } from './probes.js';
 
-const execFileAsync = promisify(execFile);
-const CLI_VERSION = '1.0.0';
-
-function safeSlug(raw: string): string {
-  return (
-    raw
-      .toLowerCase()
-      .replace(/[^a-z0-9_]+/g, '_')
-      .replace(/^_+|_+$/g, '')
-      .slice(0, 40) || 'svc'
-  );
-}
-
-function safeId(raw: string): string {
-  return (
-    raw
-      .toLowerCase()
-      .replace(/[^a-z0-9-_]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 48) || `svc-${Date.now()}`
-  );
-}
+const CLI_VERSION = MCP_SERVER_VERSION;
 
 interface ParsedArgs {
   positionals: string[];
@@ -72,6 +53,9 @@ function parseArgv(argv: string[]): ParsedArgs {
     'test',
     'allow-unhealthy',
     'unmonitored-only',
+    'incidents-only',
+    'series',
+    'direct',
     'force-direct-telegram',
     'exact',
     'no-reload',
@@ -254,507 +238,19 @@ function buildServiceFromFlags(parsed: ParsedArgs): ServiceDef {
   };
 }
 
-async function checkHttpOk(url: string, timeoutMs = 2000): Promise<{ ok: boolean; status: number; body?: any }> {
-  try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-    let body: any;
-    try {
-      body = await res.json();
-    } catch {
-      body = undefined;
-    }
-    return { ok: res.ok, status: res.status, body };
-  } catch {
-    return { ok: false, status: 0 };
-  }
-}
-
-async function checkLaunchAgent(label: string): Promise<{ label: string; loaded: boolean; pid: number | null }> {
-  const uid = process.getuid ? process.getuid() : 501;
-  try {
-    const { stdout } = await execFileAsync('launchctl', ['print', `gui/${uid}/${label}`], { timeout: 2500 });
-    const pidMatch = stdout.match(/\bpid\s*=\s*(\d+)/);
-    return { label, loaded: true, pid: pidMatch ? Number(pidMatch[1]) : null };
-  } catch {
-    return { label, loaded: false, pid: null };
-  }
-}
-
-export async function runDoctor() {
-  const searchBins = (name: string) =>
-    findExecutable([`/opt/homebrew/bin/${name}`, `/usr/local/bin/${name}`, `/usr/bin/${name}`]);
-
-  const bins = {
-    node: process.execPath,
-    nodeVersion: process.version,
-    beszel: searchBins('beszel'),
-    beszelAgent: searchBins('beszel-agent'),
-    victoriaLogs: searchBins('victoria-logs'),
-    vector: searchBins('vector'),
-    macmon: searchBins('macmon'),
-    cloudflared: searchBins('cloudflared'),
-  };
-
-  const labels = [
-    'local.monitor.beszel-hub',
-    'local.monitor.victorialogs',
-    'local.monitor.beszel-agent',
-    'local.monitor.vector',
-    'local.monitor.web',
-    'local.monitor.watchdog',
-    'local.monitor.cloudflared',
-  ];
-
-  const [agents, webHealth, beszelHealth, vlHealth] = await Promise.all([
-    Promise.all(labels.map(checkLaunchAgent)),
-    checkHttpOk('http://127.0.0.1:8095/api/health'),
-    checkHttpOk('http://127.0.0.1:8090/api/health'),
-    checkHttpOk('http://127.0.0.1:9428/health'),
-  ]);
-
-  const dockerSocket = detectDockerSocket();
-  const beszelHosts = listBeszelHosts();
-  const coreHealthy = webHealth.ok && beszelHealth.ok && vlHealth.ok;
-  const issues: string[] = [];
-  if (!bins.beszel) issues.push('Missing beszel (brew install beszel)');
-  if (!bins.beszelAgent) issues.push('Missing beszel-agent (brew install beszel-agent)');
-  if (!bins.victoriaLogs) issues.push('Missing victoria-logs (brew install victorialogs)');
-  if (!bins.vector) issues.push('Missing vector (brew install vectordotdev/brew/vector)');
-  if (os.arch() === 'arm64' && !bins.macmon) issues.push('Recommended: brew install macmon for Apple Silicon GPU/power/fan telemetry');
-  if (!webHealth.ok) issues.push('Web UI (127.0.0.1:8095) is not reachable');
-  if (!beszelHealth.ok) issues.push('Beszel Hub (127.0.0.1:8090) is not reachable');
-  if (beszelHealth.ok && beszelHosts.length === 0) {
-    issues.push('Beszel has 0 registered systems — run ~/mac-host-monitor/scripts/manage.sh bootstrap-beszel');
-  }
-  if (!vlHealth.ok) issues.push('VictoriaLogs (127.0.0.1:9428) is not reachable');
-
-  return {
-    ok: coreHealthy && issues.filter((x) => !x.startsWith('Recommended')).length === 0,
-    host: getDefaultHostname(),
-    platform: `${os.platform()}/${os.arch()}`,
-    configDir: CONFIG_DIR,
-    servicesDDir: SERVICES_D_DIR,
-    vectorDDir: VECTOR_D_DIR,
-    dataDir: DATA_DIR,
-    dockerSocket,
-    beszelSystems: beszelHosts.length,
-    binaries: bins,
-    launchAgents: agents,
-    endpoints: {
-      web: webHealth,
-      beszel: { ok: beszelHealth.ok, status: beszelHealth.status },
-      victorialogs: { ok: vlHealth.ok, status: vlHealth.status },
-    },
-    issues,
-  };
-}
-
-export async function addLogSource(params: { service: string; logPath: string; reload?: boolean }) {
-  const svc = params.service.trim();
-  if (!svc) throw new Error('service 名称不能为空');
-  const expanded = expandHome(params.logPath.trim());
-  if (!expanded) throw new Error('日志文件路径不能为空');
-
-  const slug = safeSlug(svc);
-  fs.mkdirSync(VECTOR_D_DIR, { recursive: true });
-  const targetFile = path.join(VECTOR_D_DIR, `cli-${slug}.yaml`);
-  const prevContent = fs.existsSync(targetFile) ? fs.readFileSync(targetFile, 'utf-8') : null;
-
-  const doc = {
-    sources: {
-      [`cli_src_${slug}`]: {
-        type: 'file',
-        read_from: 'end',
-        include: [expanded],
-      },
-    },
-    transforms: {
-      [`cli_norm_${slug}`]: {
-        type: 'remap',
-        inputs: [`cli_src_${slug}`],
-        source: [
-          '.source_type = "host"',
-          `.service = ${JSON.stringify(svc)}`,
-          'msg = string(.message) ?? ""',
-          'if match(msg, r\'(?i)\\b(fatal|panic|crit|critical)\\b\') {',
-          '  .level = "fatal"',
-          '} else if match(msg, r\'(?i)\\b(error|err|exception|traceback)\\b\') {',
-          '  .level = "error"',
-          '} else if match(msg, r\'(?i)\\b(warn|warning)\\b\') {',
-          '  .level = "warn"',
-          '} else if match(msg, r\'(?i)\\b(debug|trace)\\b\') {',
-          '  .level = "debug"',
-          '} else {',
-          '  .level = "info"',
-          '}',
-        ].join('\n'),
-      },
-    },
-    sinks: {
-      [`cli_vl_${slug}`]: {
-        type: 'http',
-        inputs: [`cli_norm_${slug}`],
-        uri: 'http://127.0.0.1:9428/insert/jsonline?_stream_fields=source_type,service&_msg_field=message&_time_field=timestamp',
-        compression: 'gzip',
-        encoding: { codec: 'json' },
-        framing: { method: 'newline_delimited' },
-        batch: { max_events: 500, timeout_secs: 2 },
-        healthcheck: { enabled: false },
-      },
-    },
-  };
-
-  fs.writeFileSync(
-    targetFile,
-    `# Managed by mhm CLI (${new Date().toISOString()})\n${yaml.dump(doc, { noRefs: true, lineWidth: 140 })}`,
-    'utf-8',
-  );
-
-  // Validate with vector before reloading; rollback on error
-  const vectorBin = findExecutable(['/opt/homebrew/bin/vector', '/usr/local/bin/vector']);
-  const mainVectorYaml = path.join(CONFIG_DIR, 'vector.yaml');
-  if (vectorBin && fs.existsSync(mainVectorYaml)) {
-    try {
-      await execFileAsync(
-        vectorBin,
-        ['validate', '--no-environment', '--config-yaml', mainVectorYaml, '--config-dir', VECTOR_D_DIR],
-        { timeout: 8000, env: { ...process.env, PATH: getDefaultSearchPath() } },
-      );
-    } catch (err: any) {
-      if (prevContent !== null) fs.writeFileSync(targetFile, prevContent, 'utf-8');
-      else fs.rmSync(targetFile, { force: true });
-      throw new Error(`Vector 配置校验失败（已自动回滚）：${err?.stderr || err?.message}`);
-    }
-  }
-
-  let reloaded = false;
-  if (params.reload !== false) {
-    const uid = process.getuid ? process.getuid() : 501;
-    try {
-      await execFileAsync('launchctl', ['kickstart', '-k', `gui/${uid}/local.monitor.vector`], { timeout: 5000 });
-      reloaded = true;
-    } catch {
-      reloaded = false;
-    }
-  }
-
-  return { ok: true, service: svc, path: expanded, file: targetFile, reloaded };
-}
-
-export async function removeLogSource(service: string, reload = true) {
-  const slug = safeSlug(service);
-  const targetFile = path.join(VECTOR_D_DIR, `cli-${slug}.yaml`);
-  if (!fs.existsSync(targetFile)) {
-    return { deleted: false, file: targetFile };
-  }
-  fs.unlinkSync(targetFile);
-  let reloaded = false;
-  if (reload) {
-    const uid = process.getuid ? process.getuid() : 501;
-    try {
-      await execFileAsync('launchctl', ['kickstart', '-k', `gui/${uid}/local.monitor.vector`], { timeout: 5000 });
-      reloaded = true;
-    } catch {
-      reloaded = false;
-    }
-  }
-  return { deleted: true, file: targetFile, reloaded };
-}
-
-function listLogSources() {
-  if (!fs.existsSync(VECTOR_D_DIR)) return [];
-  return fs
-    .readdirSync(VECTOR_D_DIR)
-    .filter((f) => /\.ya?ml$/i.test(f) && !f.startsWith('.'))
-    .sort()
-    .map((file) => {
-      const full = path.join(VECTOR_D_DIR, file);
-      let paths: string[] = [];
-      try {
-        const parsed = yaml.load(fs.readFileSync(full, 'utf-8')) as any;
-        const sources = parsed?.sources || {};
-        for (const s of Object.values(sources) as any[]) {
-          if (Array.isArray(s?.include)) paths.push(...s.include);
-        }
-      } catch {
-        // ignore
-      }
-      return { file, fullPath: full, paths };
-    });
-}
-
-// ==================== OPTIONAL STDIO MCP SERVER (`mhm mcp`) ====================
-
-const MCP_TOOLS = [
-  {
-    name: 'get_host_health',
-    description:
-      'Inspect mac-host-monitor installation health (binaries, LaunchAgents, endpoints) and live status of all monitored services.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-  {
-    name: 'discover_services',
-    description:
-      'Scan this Mac for listening TCP ports, running Docker/Kubernetes containers, and user LaunchAgents so the user can choose which services to monitor.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        kind: { type: 'string', enum: ['port', 'container', 'launchagent'] },
-        unmonitored_only: { type: 'boolean', description: 'Return only candidates not yet monitored.' },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'list_services',
-    description: 'List all currently configured, drop-in, and auto-discovered service probe definitions.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-  {
-    name: 'test_service',
-    description: 'Dry-run a composable service probe definition without saving it.',
-    inputSchema: {
-      type: 'object',
-      required: ['name', 'checks'],
-      properties: {
-        id: { type: 'string' },
-        name: { type: 'string' },
-        group: { type: 'string', enum: ['host', 'k8s', 'monitor'] },
-        checks: {
-          type: 'array',
-          description:
-            'Composable atomic checks: http (with optional assert_json), tcp, unix_socket, process, launchd, docker, k8s_pod.',
-          items: { type: 'object' },
-        },
-      },
-    },
-  },
-  {
-    name: 'add_service',
-    description:
-      'Add or update a drop-in monitored service in ~/.config/macmini-monitor/services.d/. Tests the probe first by default and rejects if unhealthy unless allow_unhealthy is true.',
-    inputSchema: {
-      type: 'object',
-      required: ['name', 'checks'],
-      properties: {
-        id: { type: 'string' },
-        name: { type: 'string' },
-        badge: { type: 'string' },
-        group: { type: 'string', enum: ['host', 'k8s', 'monitor'] },
-        host: { type: 'string' },
-        log_service: { type: 'string' },
-        force_direct_telegram: { type: 'boolean' },
-        checks: { type: 'array', items: { type: 'object' } },
-        verify_before_save: { type: 'boolean', default: true },
-        allow_unhealthy: { type: 'boolean', default: false },
-      },
-    },
-  },
-  {
-    name: 'remove_service',
-    description: 'Remove a drop-in monitored service by its id (does not edit base services.yaml).',
-    inputSchema: {
-      type: 'object',
-      required: ['id'],
-      properties: { id: { type: 'string' } },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'add_log_source',
-    description:
-      'Register a local log file glob into ~/.config/macmini-monitor/vector.d/, run vector validate, and reload Vector.',
-    inputSchema: {
-      type: 'object',
-      required: ['service', 'path'],
-      properties: {
-        service: { type: 'string', description: 'Logical service name used in VictoriaLogs & alerts.' },
-        path: { type: 'string', description: 'File glob path, e.g. ~/logs/my-api/*.log' },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'query_logs',
-    description: 'Query recent logs from local VictoriaLogs by service, host, level, time window, and keyword/LogsQL.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        service: { type: 'string' },
-        host: { type: 'string' },
-        level: { type: 'string', enum: ['all', 'error', 'warn', 'info', 'debug'] },
-        q: { type: 'string' },
-        since: { type: 'string', description: 'Duration such as 15m, 1h, 24h, 7d' },
-        limit: { type: 'number', description: 'Max entries (1-200)' },
-      },
-      additionalProperties: false,
-    },
-  },
-];
-
-async function handleMcpToolCall(name: string, args: Record<string, any> = {}) {
-  switch (name) {
-    case 'get_host_health': {
-      const [doctor, services] = await Promise.all([runDoctor(), probeAllReadOnly()]);
-      return { doctor, services };
-    }
-    case 'discover_services': {
-      const res = await discoverLocalServices();
-      let candidates = res.candidates;
-      if (args.kind) candidates = candidates.filter((c) => c.kind === args.kind);
-      if (args.unmonitored_only) candidates = candidates.filter((c) => !c.alreadyMonitored);
-      return { scannedAt: res.scannedAt, total: candidates.length, candidates };
-    }
-    case 'list_services': {
-      const cfg = loadServicesConfig();
-      return {
-        interval_seconds: cfg.interval_seconds,
-        services: cfg.services.map(({ _sourceFile, ...rest }) => rest),
-      };
-    }
-    case 'test_service': {
-      const def: ServiceDef = {
-        id: safeId(args.id || args.name || 'test'),
-        name: String(args.name || 'Test Service'),
-        group: args.group || 'host',
-        type: 'composite',
-        checks: Array.isArray(args.checks) ? args.checks : [],
-      };
-      return testServiceDefinition(def);
-    }
-    case 'add_service': {
-      const def: ServiceDef = {
-        id: safeId(args.id || args.name),
-        name: String(args.name || ''),
-        badge: args.badge,
-        group: args.group || 'host',
-        host: args.host || 'local',
-        type: 'composite',
-        checks: Array.isArray(args.checks) ? args.checks : [],
-        log_service: args.log_service || 'all',
-        force_direct_telegram: Boolean(args.force_direct_telegram),
-      };
-      const verify = args.verify_before_save !== false;
-      let probeResult: any = null;
-      if (verify) {
-        probeResult = await testServiceDefinition(def);
-        if (probeResult.status === 'down' && !args.allow_unhealthy) {
-          return {
-            saved: false,
-            reason: 'Probe returned down before saving. Pass allow_unhealthy=true to save anyway.',
-            probeResult,
-          };
-        }
-      }
-      const saved = saveDropinService(def);
-      return { saved: true, service: { ...saved, _sourceFile: undefined }, probeResult };
-    }
-    case 'remove_service': {
-      return deleteDropinService(String(args.id || ''));
-    }
-    case 'add_log_source': {
-      return addLogSource({ service: String(args.service || ''), logPath: String(args.path || '') });
-    }
-    case 'query_logs': {
-      return queryLogs({
-        service: args.service,
-        host: args.host,
-        level: args.level,
-        q: args.q,
-        since: args.since || '1h',
-        limit: Math.min(Number(args.limit || 50), 200),
-      });
-    }
-    default:
-      throw new Error(`Unknown MCP tool: ${name}`);
-  }
-}
-
-async function runMcpStdioServer() {
-  const send = (msg: Record<string, any>) => {
-    process.stdout.write(`${JSON.stringify(msg)}\n`);
-  };
-
-  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-  for await (const line of rl) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    let req: any;
-    try {
-      req = JSON.parse(trimmed);
-    } catch {
-      continue;
-    }
-
-    const id = req.id;
-    const method = req.method;
-
-    // Notifications (no id) require no response
-    if (id === undefined || id === null) continue;
-
-    try {
-      if (method === 'initialize') {
-        send({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            protocolVersion: req.params?.protocolVersion || '2024-11-05',
-            capabilities: { tools: {} },
-            serverInfo: { name: 'mac-host-monitor', version: CLI_VERSION },
-          },
-        });
-      } else if (method === 'ping') {
-        send({ jsonrpc: '2.0', id, result: {} });
-      } else if (method === 'tools/list') {
-        send({ jsonrpc: '2.0', id, result: { tools: MCP_TOOLS } });
-      } else if (method === 'tools/call') {
-        const toolName = req.params?.name;
-        const toolArgs = req.params?.arguments || {};
-        const data = await handleMcpToolCall(toolName, toolArgs);
-        send({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content: [{ type: 'text', text: JSON.stringify(data, null, 2) }],
-            isError: false,
-          },
-        });
-      } else {
-        send({
-          jsonrpc: '2.0',
-          id,
-          error: { code: -32601, message: `Method not found: ${method}` },
-        });
-      }
-    } catch (err: any) {
-      if (method === 'tools/call') {
-        send({
-          jsonrpc: '2.0',
-          id,
-          result: {
-            content: [{ type: 'text', text: JSON.stringify({ error: err?.message || String(err) }) }],
-            isError: true,
-          },
-        });
-      } else {
-        send({
-          jsonrpc: '2.0',
-          id,
-          error: { code: -32603, message: err?.message || String(err) },
-        });
-      }
-    }
-  }
-}
-
-// ==================== CLI ENTRYPOINT ====================
-
 function printHelp() {
   console.log(`Mac Host Monitor CLI (mhm v${CLI_VERSION})
 
 Usage:
-  mhm doctor [--json]                         检查依赖、LaunchAgents 与本地健康状态
-  mhm status [--json]                         实时探测所有已纳管服务并汇总状态
+  mhm doctor [--json]                         检查依赖、LaunchAgents、Beszel 节点与本地健康
+  mhm metrics [--host <名>] [--range 1h|24h|7d|30d] [--series] [--json]
+                                              查看主机硬件实时指标（CPU/内存/GPU/功耗/温度/磁盘）与趋势摘要
+  mhm top [--host <名>] [--kind containers|processes|all] [--sort cpu|memory] [--query <词>] [--limit 15] [--json]
+                                              查看容器与宿主机高占用进程排行
+  mhm status [--host <名>] [--range 1h|24h|7d|30d] [--incidents-only] [--json]
+                                              实时探测所有服务并汇总指定时段的可用率与异常根因
+  mhm triage [--host <名>] [--service <id>] [--since 1h|6h|24h|7d] [--json]
+                                              一键综合排障（硬件 + Top 负载 + 异常服务 + ERROR 日志 + 近期告警）
   mhm discover [--kind port|container|launchagent] [--unmonitored-only] [--json]
                                               扫描本机端口、Docker/K8s 容器与 LaunchAgents
   mhm service list [--json]                   查看所有服务探测定义（config / dropin）
@@ -763,14 +259,19 @@ Usage:
   mhm service add --name <名称> [探针参数] [--test] [--json]
                                               新增/更新 services.d/ 监控项（推荐带 --test）
   mhm service remove <id> [--json]            删除 drop-in 监控项
+  mhm log-services [--since 24h] [--json]     查看 VictoriaLogs 当前已采集的主机与服务列表
   mhm log-source list [--json]                查看 vector.d/ 自定义日志源
   mhm log-source add --service <名> --path <glob> [--json]
                                               新增日志采集源并自动校验重载 Vector
   mhm log-source remove <service> [--json]    移除自定义日志采集源
   mhm logs [--service <名>] [--host <主机>] [--level error|warn|info] [--since 1h] [--q <词>] [--limit 50] [--json]
                                               查询本机 VictoriaLogs 日志
+  mhm alerts list [--limit 20] [--json]       查看告警通道状态（脱敏）、规则列表与近期告警事件
+  mhm alerts rule-set <id> [--enabled true|false] [--threshold <数>] [--duration <分>] [--json]
+                                              修改告警规则开关、阈值或持续分钟数
+  mhm alerts test [--direct] [--json]         发送测试通知（默认主通道 Webhook+兜底，--direct 强制 Telegram 直发）
   mhm onboarding [--json]                     输出 Beszel SSH 公钥与多节点回连信息
-  mhm mcp                                     以 stdio 模式运行本地 MCP Server
+  mhm mcp                                     以 stdio 模式运行本地 MCP Server（18 工具 + Prompts + Resources）
 
 Probe Flags (可重复组合):
   --http <url>               HTTP/HTTPS 健康检查
@@ -822,8 +323,12 @@ async function main() {
     const report = await runDoctor();
     out(report, asJson, () => {
       console.log(`Host: ${report.host} (${report.platform})  Status: ${report.ok ? 'OK' : 'ISSUES FOUND'}`);
-      console.log(`Endpoints: web=${report.endpoints.web.ok ? 'UP' : 'DOWN'}  beszel=${report.endpoints.beszel.ok ? 'UP' : 'DOWN'}  victorialogs=${report.endpoints.victorialogs.ok ? 'UP' : 'DOWN'}`);
-      console.log(`Beszel Systems: ${report.beszelSystems}  Docker Socket: ${report.dockerSocket || 'none'}`);
+      console.log(
+        `Endpoints: web=${report.endpoints.web.ok ? 'UP' : 'DOWN'}  beszel=${report.endpoints.beszel.ok ? 'UP' : 'DOWN'}  victorialogs=${report.endpoints.victorialogs.ok ? 'UP' : 'DOWN'}`,
+      );
+      console.log(
+        `Beszel Systems: ${report.beszelSystems}  HTTP MCP: ${report.mcpHttpEnabled ? 'ON' : 'OFF'}  Docker Socket: ${report.dockerSocket || 'none'}`,
+      );
       for (const a of report.launchAgents) {
         console.log(`  [${a.loaded ? 'LOADED' : 'OFF   '}] ${a.label}${a.pid ? ` (PID ${a.pid})` : ''}`);
       }
@@ -836,23 +341,111 @@ async function main() {
     return;
   }
 
-  if (cmd === 'status') {
-    const snapshots = await probeAllReadOnly();
-    const summary = {
-      total: snapshots.length,
-      up: snapshots.filter((s) => s.status === 'up').length,
-      warn: snapshots.filter((s) => s.status === 'warn').length,
-      down: snapshots.filter((s) => s.status === 'down').length,
-      services: snapshots,
-    };
-    out(summary, asJson, () => {
-      console.log(`Services: ${summary.up}/${summary.total} UP (warn=${summary.warn}, down=${summary.down})`);
-      for (const s of snapshots) {
-        const icon = s.status === 'up' ? 'OK  ' : s.status === 'warn' ? 'WARN' : 'DOWN';
-        console.log(`  [${icon}] ${s.name} (${s.id}, ${s.source}) — ${s.summary} · 24h ${s.uptime24h}%`);
+  if (cmd === 'metrics') {
+    const range = normalizeRange(getFlag(parsed, 'range') || '1h');
+    const data = getHostMetrics({
+      host: getFlag(parsed, 'host'),
+      range,
+      includeSeries: parsed.booleans.has('series'),
+    });
+    out(data, asJson, () => {
+      const c = data.current;
+      console.log(`Host: ${data.host.name} (${data.host.cores} cores, status=${data.host.status})`);
+      console.log(
+        `  CPU:     ${c.cpuPct}%  (Load: ${c.loadAvg.join(' / ')})  [${range} avg=${data.trend.avgCpuPct}% peak=${data.trend.peakCpuPct}%]`,
+      );
+      console.log(
+        `  Memory:  ${c.memory.usedGb}/${c.memory.totalGb} GB (${c.memory.usedPct}%${c.memory.pressurePct !== null ? `, pressure ${c.memory.pressurePct}%` : ''})  Swap: ${c.memory.swapUsedGb}/${c.memory.swapTotalGb} GB`,
+      );
+      console.log(
+        `  GPU/Pwr: GPU ${c.gpu.pct}%${c.power ? ` · Sys ${c.power.sysW} W (Chip ${c.power.chipW} W)` : ''}`,
+      );
+      console.log(
+        `  Thermal: Peak ${c.thermal.maxTempC}°C${c.thermal.cpuTempC !== null ? ` (CPU ${c.thermal.cpuTempC}°C / GPU ${c.thermal.gpuTempC}°C)` : ''}${c.thermal.fanRpm !== null ? ` · Fan ${c.thermal.fanRpm} RPM` : ''}`,
+      );
+      console.log(
+        `  Disk/IO: ${c.disk.usedGb}/${c.disk.totalGb} GB (${c.disk.usedPct}%) · R ${c.disk.readMBs} MB/s / W ${c.disk.writeMBs} MB/s`,
+      );
+      console.log(`  Network: ↓ ${c.network.inMBs} MB/s · ↑ ${c.network.outMBs} MB/s`);
+    });
+    return;
+  }
+
+  if (cmd === 'top') {
+    const kindRaw = getFlag(parsed, 'kind') || 'all';
+    const kind = (['all', 'containers', 'processes'].includes(kindRaw) ? kindRaw : 'all') as
+      | 'all'
+      | 'containers'
+      | 'processes';
+    const sortRaw = getFlag(parsed, 'sort') || 'cpu';
+    const sortBy = (sortRaw === 'memory' || sortRaw === 'mem' ? 'memory' : 'cpu') as 'cpu' | 'memory';
+    const data = await listWorkloads({
+      host: getFlag(parsed, 'host'),
+      kind,
+      sortBy,
+      query: getFlag(parsed, 'query') || getFlag(parsed, 'q'),
+      limit: Number(getFlag(parsed, 'limit') || 15),
+    });
+    out(data, asJson, () => {
+      console.log(`Host: ${data.host} (sorted by ${data.sortBy})`);
+      if (data.containers) {
+        console.log(`Containers (${data.containers.length}/${data.containersTotal}):`);
+        for (const c of data.containers) {
+          console.log(`  ${String(c.cpuPct).padStart(6)}% CPU  ${String(c.memoryMb).padStart(7)} MB  ${c.name} (${c.status})`);
+        }
+      }
+      if (data.processes) {
+        console.log(`Host Processes (${data.processes.length}/${data.processesTotal}):`);
+        for (const p of data.processes) {
+          console.log(
+            `  PID ${String(p.pid).padStart(6)}  ${String(p.cpu).padStart(5)}% CPU  ${String(p.rssMb).padStart(6)} MB  ${p.name}`,
+          );
+        }
       }
     });
-    if (summary.down > 0) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'status') {
+    const range = normalizeRange(getFlag(parsed, 'range') || '24h');
+    const data = await getServicesOverview({
+      host: getFlag(parsed, 'host'),
+      range,
+      incidentsOnly: parsed.booleans.has('incidents-only'),
+    });
+    out(data, asJson, () => {
+      const sm = data.summary;
+      console.log(
+        `Services (${range}): ${sm.up}/${sm.total} UP (warn=${sm.warn}, down=${sm.down}, withIncidents=${sm.withIncidentsInRange})`,
+      );
+      for (const s of data.services) {
+        const icon = s.status === 'up' ? 'OK  ' : s.status === 'warn' ? 'WARN' : 'DOWN';
+        console.log(
+          `  [${icon}] ${s.name} (${s.id}, ${s.source}) — ${s.summary} · ${range} ${s.uptimePct}%${s.incidents.length ? ` (${s.incidents.length} incident window(s))` : ''}`,
+        );
+      }
+    });
+    if (data.summary.down > 0) process.exitCode = 1;
+    return;
+  }
+
+  if (cmd === 'triage') {
+    const data = await triageIncident({
+      host: getFlag(parsed, 'host'),
+      service: getFlag(parsed, 'service'),
+      since: getFlag(parsed, 'since') || '1h',
+    });
+    out(data, asJson, () => {
+      console.log(`Triage Report — ${data.host} (last ${data.since})`);
+      console.log('Findings:');
+      for (const f of data.findings) console.log(`  - ${f}`);
+      console.log(
+        `Hardware: CPU ${data.hardware.current.cpuPct}% · Mem ${data.hardware.current.memory.usedPct}% · Peak ${data.hardware.current.thermal.maxTempC}°C · Disk ${data.hardware.current.disk.usedPct}%`,
+      );
+      console.log(
+        `Services: ${data.servicesSummary.up}/${data.servicesSummary.total} UP · Error Logs (${data.recentErrorLogs.serviceFilter}): ${data.recentErrorLogs.count}`,
+      );
+    });
     return;
   }
 
@@ -941,6 +534,19 @@ async function main() {
     throw new Error(`未知 service 子命令：${sub}`);
   }
 
+  if (cmd === 'log-services') {
+    const since = getFlag(parsed, 'since') || '24h';
+    const [services, hosts] = await Promise.all([listLogServices(since), listLogHosts(since)]);
+    out({ since, hosts, services }, asJson, () => {
+      console.log(`Indexed Log Hosts (${since}): ${hosts.map((h) => `${h.host}(${h.count})`).join(', ') || 'none'}`);
+      console.log(`Indexed Log Services (${services.length}):`);
+      for (const s of services) {
+        console.log(`  [${s.source_type.padEnd(4)}] ${s.service.padEnd(32)} ${s.count}`);
+      }
+    });
+    return;
+  }
+
   if (cmd === 'log-source') {
     if (sub === 'list' || !sub) {
       const [dropins, activeServices, hosts] = await Promise.all([
@@ -1004,6 +610,67 @@ async function main() {
       }
     });
     return;
+  }
+
+  if (cmd === 'alerts') {
+    if (!sub || sub === 'list') {
+      const limit = Number(getFlag(parsed, 'limit') || 20);
+      const data = await getAlertsOverview(limit);
+      out(data, asJson, () => {
+        console.log(
+          `Channels: Webhook=${data.channels.webhook.configured ? (data.channels.webhook.healthy ? 'ONLINE' : 'UNREACHABLE') : 'OFF'}  TelegramDirect=${data.channels.telegramDirect.configured ? `READY (${data.channels.telegramDirect.chatIdMasked})` : 'OFF'}`,
+        );
+        console.log(`Alert Rules (${data.rules.length}):`);
+        for (const r of data.rules) {
+          console.log(
+            `  [${r.enabled ? 'ON ' : 'OFF'}] ${r.id.padEnd(18)} ${r.name} (threshold=${r.threshold}, duration=${r.duration_mins}m)`,
+          );
+        }
+        console.log(`Recent Events (${data.events.length}):`);
+        for (const e of data.events.slice(0, 10)) {
+          console.log(`  ${e.ts.slice(0, 19)} [${e.severity.toUpperCase()}] ${e.title} (${e.channel})`);
+        }
+      });
+      return;
+    }
+
+    if (sub === 'rule-set') {
+      const id = rest[0] || getFlag(parsed, 'id');
+      if (!id) {
+        throw new Error('用法：mhm alerts rule-set <id> [--enabled true|false] [--threshold <数>] [--duration <分>]');
+      }
+      const enabledStr = getFlag(parsed, 'enabled');
+      const thresholdStr = getFlag(parsed, 'threshold');
+      const durationStr = getFlag(parsed, 'duration');
+      const patch: { enabled?: boolean; threshold?: number; duration_mins?: number } = {};
+      if (enabledStr !== undefined) patch.enabled = enabledStr === 'true' || enabledStr === '1';
+      if (thresholdStr !== undefined && !Number.isNaN(Number(thresholdStr))) patch.threshold = Number(thresholdStr);
+      if (durationStr !== undefined && !Number.isNaN(Number(durationStr))) patch.duration_mins = Number(durationStr);
+      const updated = setAlertRule(id, patch);
+      if (!updated) throw new Error(`未找到告警规则：${id}`);
+      out({ updated: true, rule: updated }, asJson, () => {
+        console.log(
+          `[OK] 规则已更新：${updated.id} (enabled=${updated.enabled}, threshold=${updated.threshold}, duration=${updated.duration_mins}m)`,
+        );
+      });
+      return;
+    }
+
+    if (sub === 'test') {
+      const mode = parsed.booleans.has('direct') ? 'direct' : 'webhook';
+      const res = await triggerTestAlert(mode);
+      out(res, asJson, () => {
+        console.log(
+          res.delivered
+            ? `[OK] 测试通知已送达（通道：${res.channel}）`
+            : `[FAIL] 测试通知发送失败（尝试通道：${res.channel}）`,
+        );
+      });
+      if (!res.delivered) process.exitCode = 1;
+      return;
+    }
+
+    throw new Error(`未知 alerts 子命令：${sub}（支持 list | rule-set | test）`);
   }
 
   if (cmd === 'onboarding') {

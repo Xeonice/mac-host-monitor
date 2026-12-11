@@ -337,8 +337,8 @@ export const COPY: Record<Locale, SiteCopy> = {
           code: 'CF_ACCESS_AUD · RS256 verified',
         },
       ],
-      mcpOpen: 'stdio MCP 配置 ▾',
-      mcpClose: '收起 stdio MCP 配置 ▴',
+      mcpOpen: 'MCP 配置（stdio / HTTP）▾',
+      mcpClose: '收起 MCP 配置 ▴',
       license: 'Mac Host Monitor · GNU GPLv3 Open Source',
     },
     app: {
@@ -630,8 +630,8 @@ export const COPY: Record<Locale, SiteCopy> = {
           code: 'CF_ACCESS_AUD · RS256 verified',
         },
       ],
-      mcpOpen: 'stdio MCP Config ▾',
-      mcpClose: 'Hide stdio MCP Config ▴',
+      mcpOpen: 'MCP Config (stdio / HTTP) ▾',
+      mcpClose: 'Hide MCP Config ▴',
       license: 'Mac Host Monitor · GNU GPLv3 Open Source',
     },
     app: {
@@ -923,8 +923,8 @@ export const COPY: Record<Locale, SiteCopy> = {
           code: 'CF_ACCESS_AUD · RS256 verified',
         },
       ],
-      mcpOpen: 'stdio MCP 設定 ▾',
-      mcpClose: 'stdio MCP 設定を閉じる ▴',
+      mcpOpen: 'MCP 設定（stdio / HTTP）▾',
+      mcpClose: 'MCP 設定を閉じる ▴',
       license: 'Mac Host Monitor · GNU GPLv3 Open Source',
     },
     app: {

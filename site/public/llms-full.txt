@@ -7,7 +7,7 @@ License: GNU GPLv3
 ## 1. Architecture Overview
 
 Mac Host Monitor runs natively on macOS (Apple Silicon & Intel) via user LaunchAgents (`~/Library/LaunchAgents/local.monitor.*.plist`):
-- `local.monitor.web` (port 8095): Unified Apple-style web dashboard + Hono API + SQLite (`node:sqlite`) + probe scheduler + Telegram alert engine + optional Cloudflare Access RS256 JWT verifier.
+- `local.monitor.web` (port 8095): Unified Apple-style web dashboard + Hono API + SQLite (`node:sqlite`, including 30-day hourly service rollups) + probe scheduler + Telegram/Webhook alert engine + optional Cloudflare Access RS256 JWT verifier + optional Streamable HTTP `/mcp` server.
 - `local.monitor.beszel-hub` (port 8090): Multi-host hardware metrics storage & SSH agent collector.
 - `local.monitor.beszel-agent` (port 45876): Local host & container metrics exporter.
 - `local.monitor.victorialogs` (port 9428): Single-binary log database with LogsQL & vmui.
@@ -17,27 +17,35 @@ Mac Host Monitor runs natively on macOS (Apple Silicon & Intel) via user LaunchA
 
 All user configuration lives outside git in `~/.config/macmini-monitor/`:
 - `services.yaml` — Base service definitions
-- `services.d/*.yaml` — Hot-reloaded drop-in service definitions (managed by UI, `mhm`, or GitOps)
+- `services.d/*.yaml` — Hot-reloaded drop-in service definitions (managed by UI, `mhm`, MCP, or GitOps)
 - `vector.yaml` + `vector.d/*.yaml` — Log collection pipelines
 - `alerts.env` — Optional Telegram direct / webhook credentials (`chmod 600`)
 - `access.env` & `cloudflared.env` — Optional Cloudflare Access & Tunnel secrets (`chmod 600`)
+- `mcp.env` — Optional remote Streamable HTTP `/mcp` toggle and `readonly`/`admin` Bearer tokens (`chmod 600`)
 - `monitor.env` — Optional `LOCAL_HOST_NAME` override
 
 ## 2. Complete `mhm` CLI Reference
 
-Every command supports `--json` for structured machine output.
+Every command supports `--json` for pure structured machine output (zero Node ExperimentalWarning noise).
 
-- `mhm doctor [--json]` — Inspect binaries, LaunchAgents, Docker socket, and HTTP health endpoints.
-- `mhm status [--json]` — Live read-only probe pass across all services + 24h uptime summary.
+- `mhm doctor [--json]` — Inspect binaries, LaunchAgents, Beszel registered systems count, HTTP MCP toggle, Docker socket, and HTTP health endpoints.
+- `mhm metrics [--host <name>] [--range 1h|24h|7d|30d] [--series] [--json]` — Real-time CPU, unified memory pressure, GPU, power, thermal sensors, fan, disk, network, plus range trend summary.
+- `mhm top [--host <name>] [--kind all|containers|processes] [--sort cpu|memory] [--query <q>] [--limit 15] [--json]` — Top containers and host processes.
+- `mhm status [--host <name>] [--range 1h|24h|7d|30d] [--incidents-only] [--json]` — Live read-only probe pass across all services + multi-range SLA uptime & incident root causes.
+- `mhm triage [--host <name>] [--service <id>] [--since 1h|6h|24h|7d] [--json]` — One-shot root-cause triage bundle (hardware + top workloads + service incidents + ERROR logs + recent alerts).
 - `mhm discover [--kind port|container|launchagent] [--unmonitored-only] [--json]` — Scan listening TCP ports, running Docker/K8s containers, and user LaunchAgents.
 - `mhm service list [--json]` — List active service definitions (`config` / `dropin`).
 - `mhm service test <probe flags | --file path.yaml> [--json]` — Dry-run composable probe without writing.
 - `mhm service add --name "<Name>" [--id <id>] [--group host|k8s|monitor] [--host local|<name>] [--log-service <svc>] [--force-direct-telegram] <probe flags> [--test] [--allow-unhealthy] [--json]` — Add/update drop-in service in `services.d/`.
 - `mhm service remove <id> [--json]` — Delete a drop-in service.
+- `mhm log-services [--since 24h] [--json]` — List hosts and service names currently indexed in VictoriaLogs.
 - `mhm log-source list [--json]` — List `vector.d/` drop-ins and active 24h VictoriaLogs services/hosts.
 - `mhm log-source add --service <svc> --path "<glob>" [--no-reload] [--json]` — Generate `vector.d/cli-<svc>.yaml`, run `vector validate` (rollback on error), and reload Vector.
 - `mhm log-source remove <svc> [--no-reload] [--json]` — Remove `vector.d/cli-<svc>.yaml` and reload Vector.
 - `mhm logs [--service <svc>] [--host <host>] [--level all|error|warn|info|debug] [--q <query>] [--since 1h] [--limit 50] [--json]` — Query VictoriaLogs.
+- `mhm alerts list [--limit 20] [--json]` — View redacted alert channel status, alert rules, and recent events.
+- `mhm alerts rule-set <id> [--enabled true|false] [--threshold <num>] [--duration <mins>] [--json]` — Update an alert rule.
+- `mhm alerts test [--direct] [--json]` — Send a test alert via Webhook (+fallback) or direct Telegram Bot API.
 - `mhm onboarding [--json]` — Output Beszel SSH public key, Hub IP, and VictoriaLogs push URI for adding Linux/NAS/Mac worker nodes.
 - `mhm mcp` — Run embedded local `stdio` MCP server.
 
@@ -90,14 +98,39 @@ Docker Compose labels or Kubernetes Pod annotations scanned every 30s:
 - `monitor.tcp: "127.0.0.1:8080"`
 - `monitor.log_service: "order-service"`
 
-## 5. Embedded stdio MCP Server (`mhm mcp`)
+## 5. Embedded MCP Server (`mhm mcp` & Optional Streamable HTTP `POST /mcp`)
 
-Tools exposed over JSON-RPC 2.0 stdio:
-1. `get_host_health` — Runs doctor + live service status summary.
-2. `discover_services` — Scans listening ports, containers, and LaunchAgents (`kind`, `unmonitored_only`).
-3. `list_services` — Lists all active service definitions.
-4. `test_service` — Dry-runs a composable probe definition.
-5. `add_service` — Verifies (by default) and saves a drop-in service into `services.d/`.
-6. `remove_service` — Removes a drop-in service by `id`.
-7. `add_log_source` — Registers a `vector.d/` log source, validates with Vector, and reloads Vector.
-8. `query_logs` — Searches local VictoriaLogs by service, host, level, time range, and query.
+Supports JSON-RPC 2.0 over **local `stdio`** (`mhm mcp`) and **optional remote Streamable HTTP** (`POST /mcp` on port `8095`, enabled via `~/.config/macmini-monitor/mcp.env` with timing-safe `MCP_API_TOKEN` [admin] and/or `MCP_READONLY_TOKEN` [readonly]).
+
+### Tools (18 total, annotated with `readOnlyHint` / `destructiveHint` / `idempotentHint`)
+Read-only tools (13 — allowed for both `readonly` and `admin` scopes):
+1. `get_host_overview` — Hardware telemetry & `1h/24h/7d/30d` trend summary (`host`, `range`, `include_series`).
+2. `list_workloads` — Top containers & host processes (`host`, `kind`, `sort_by`, `query`, `limit`).
+3. `get_monitor_doctor` — Installation & LaunchAgent health check (including `beszelSystems` and `mcpHttpEnabled`).
+4. `get_services_status` — Live layered service status + `1h/24h/7d/30d` uptime & incident root causes (`host`, `range`, `incidents_only`).
+5. `discover_services` — Scans listening ports, containers, and LaunchAgents (`kind`, `unmonitored_only`).
+6. `list_services` — Lists all active service definitions.
+7. `test_service` — Dry-runs a composable probe definition.
+8. `list_log_services` — Lists VictoriaLogs indexed hosts and service names (`since`).
+9. `query_logs` — Queries local VictoriaLogs (`service`, `host`, `level`, `q`, `since`, `limit`).
+10. `list_log_sources` — Lists custom `vector.d/` drop-in files.
+11. `get_alerts` — Redacted alert channels, alert rules, and recent events (`limit`).
+12. `triage_incident` — One-shot root-cause triage bundle (`host`, `service`, `since`).
+13. `get_onboarding_info` — Hub Beszel SSH public key, return IP, and VictoriaLogs push URI.
+
+Write / management tools (5 — require `admin` scope; blocked for `readonly` tokens):
+14. `upsert_service` (legacy alias `add_service`) — Verifies live by default and writes `~/.config/macmini-monitor/services.d/`.
+15. `remove_service` — Removes a drop-in service by `id`.
+16. `manage_log_source` (legacy alias `add_log_source`) — Adds or removes a `vector.d/` log source with `vector validate` & rollback.
+17. `update_alert_rule` — Modifies rule `enabled`, `threshold`, or `duration_mins`.
+18. `send_test_alert` — Sends a test alert (`mode: "webhook" | "direct"`).
+
+### Prompts (3)
+- `daily-health-report` (`host?`, `range?`)
+- `triage-service` (`service`, `since?`)
+- `onboard-services` (`kind?`)
+
+### Resources (3)
+- `monitor://host/overview`
+- `monitor://services/status`
+- `monitor://alerts/recent`

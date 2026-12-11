@@ -46,14 +46,19 @@ npx skills add Xeonice/mac-host-monitor
 curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash
 ```
 
-安装完成后可直接使用全局 `mhm` CLI（全命令支持 `--json`，纯本机执行不冲突 Cloudflare Access；并内置 `mhm mcp` stdio MCP Server）：
+安装完成后可直接使用全局 `mhm` CLI（全命令支持 `--json`，纯本机执行不冲突 Cloudflare Access；并内置 **18 工具 + 3 Prompts + 3 Resources** 的本机 `stdio` MCP 与可选远端 Streamable HTTP `/mcp`）：
 
 ```bash
 mhm doctor --json
+mhm triage --since 1h --json
+mhm metrics --range 24h --json
+mhm top --sort cpu --limit 10 --json
+mhm status --range 24h --incidents-only --json
 mhm discover --unmonitored-only --json
 mhm service add --name "My API" --http "http://127.0.0.1:8080/health" --assert "status=ok" --test --json
 mhm log-source add --service my-api --path "~/logs/my-api/*.log" --json
 mhm logs --service my-api --level error --since 1h --json
+mhm alerts list --json
 ```
 
 ### 方式 C：手动分步安装
