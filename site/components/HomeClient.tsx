@@ -1,59 +1,44 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
-import { DICT, REPO_URL, SITE_URL, type Locale } from '../lib/i18n';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { DICT, REPO_URL, SITE_URL, type Locale, type ProbeKind } from '../lib/i18n';
 
-type ProbeKind = 'http' | 'tcp' | 'docker' | 'k8s_pod' | 'launchd' | 'process';
-type GroupKind = 'host' | 'k8s' | 'monitor';
+type InstallMode = 'agent' | 'skill' | 'terminal';
+type PreviewTab = 'light' | 'dark' | 'services';
 type OutTab = 'prompt' | 'cli' | 'yaml';
 
-const DEFAULTS_BY_KIND: Record<
-  ProbeKind,
-  { name: string; target: string; assertStr: string; logPath: string; group: GroupKind }
-> = {
-  http: {
-    name: 'Order API',
-    target: 'http://127.0.0.1:8080/health',
-    assertStr: 'status=ok',
-    logPath: '~/logs/order-api/*.log',
-    group: 'host',
-  },
-  tcp: {
-    name: 'Redis Cache',
-    target: '127.0.0.1:6379',
-    assertStr: '',
-    logPath: '',
-    group: 'host',
-  },
-  docker: {
-    name: 'Postgres Container',
-    target: 'postgres',
-    assertStr: '',
-    logPath: '',
-    group: 'k8s',
-  },
-  k8s_pod: {
-    name: 'Payment Pod',
-    target: 'default/payment-api',
-    assertStr: '',
-    logPath: '',
-    group: 'k8s',
-  },
-  launchd: {
-    name: 'Sync Daemon',
-    target: 'com.example.sync-worker',
-    assertStr: '',
-    logPath: '~/logs/sync-worker/*.log',
-    group: 'host',
-  },
-  process: {
-    name: 'Ollama Engine',
-    target: 'ollama',
-    assertStr: '',
-    logPath: '~/logs/ollama/*.log',
-    group: 'host',
-  },
+const INSTALL_MODES: InstallMode[] = ['agent', 'skill', 'terminal'];
+const PREVIEW_TABS: PreviewTab[] = ['light', 'dark', 'services'];
+const PROBE_KINDS: ProbeKind[] = ['http', 'tcp', 'container', 'launchd'];
+const OUT_TABS: OutTab[] = ['prompt', 'cli', 'yaml'];
+
+const BUILDER_DEFAULTS: Record<ProbeKind, { name: string; target: string; extra: string }> = {
+  http: { name: 'Order API', target: 'http://127.0.0.1:8080/health', extra: 'status=ok' },
+  tcp: { name: 'Redis Cache', target: '127.0.0.1:6379', extra: '~/logs/redis/*.log' },
+  container: { name: 'Payment Pod', target: 'default/payment-api', extra: '' },
+  launchd: { name: 'Sync Worker', target: 'com.example.sync-worker', extra: '~/logs/sync-worker/*.log' },
 };
+
+const CORE_SPEC = [
+  { s: false, min: 0.16, max: 0.42, dur: 3.1, delay: 0.0 },
+  { s: false, min: 0.12, max: 0.36, dur: 2.8, delay: 0.2 },
+  { s: false, min: 0.18, max: 0.46, dur: 3.5, delay: 0.4 },
+  { s: false, min: 0.14, max: 0.34, dur: 2.9, delay: 0.1 },
+  { s: false, min: 0.20, max: 0.52, dur: 3.3, delay: 0.5 },
+  { s: false, min: 0.15, max: 0.38, dur: 3.0, delay: 0.3 },
+  { s: false, min: 0.22, max: 0.55, dur: 3.4, delay: 0.7 },
+  { s: false, min: 0.18, max: 0.44, dur: 2.7, delay: 0.2 },
+  { s: false, min: 0.24, max: 0.58, dur: 3.2, delay: 0.6 },
+  { s: false, min: 0.16, max: 0.40, dur: 2.9, delay: 0.4 },
+  { s: false, min: 0.20, max: 0.48, dur: 3.6, delay: 0.1 },
+  { s: false, min: 0.14, max: 0.36, dur: 3.0, delay: 0.5 },
+  { s: true, min: 0.42, max: 0.88, dur: 2.6, delay: 0.0 },
+  { s: true, min: 0.36, max: 0.78, dur: 2.9, delay: 0.3 },
+  { s: true, min: 0.48, max: 0.94, dur: 2.5, delay: 0.6 },
+  { s: true, min: 0.32, max: 0.72, dur: 3.1, delay: 0.2 },
+  { s: true, min: 0.44, max: 0.86, dur: 2.7, delay: 0.4 },
+  { s: true, min: 0.38, max: 0.80, dur: 3.0, delay: 0.7 },
+];
 
 const MCP_SNIPPET = `{
   "mcpServers": {
@@ -63,17 +48,6 @@ const MCP_SNIPPET = `{
     }
   }
 }`;
-
-const MCP_TOOLS = [
-  'get_host_health',
-  'discover_services',
-  'list_services',
-  'test_service',
-  'add_service',
-  'remove_service',
-  'add_log_source',
-  'query_logs',
-];
 
 function slugifyId(name: string): string {
   const s = name
@@ -92,24 +66,25 @@ function shQuote(v: string): string {
 export default function HomeClient() {
   const [locale, setLocale] = useState<Locale>('zh');
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
-  const [installTab, setInstallTab] = useState<'agent' | 'terminal'>('agent');
-  const [previewTab, setPreviewTab] = useState<'light' | 'dark' | 'services'>('light');
+  const [installMode, setInstallMode] = useState<InstallMode>('agent');
+  const [previewTab, setPreviewTab] = useState<PreviewTab>('light');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [mcpOpen, setMcpOpen] = useState(false);
 
-  // Task Builder state
+  // Builder state
   const [kind, setKind] = useState<ProbeKind>('http');
-  const [svcName, setSvcName] = useState(DEFAULTS_BY_KIND.http.name);
-  const [target, setTarget] = useState(DEFAULTS_BY_KIND.http.target);
-  const [assertStr, setAssertStr] = useState(DEFAULTS_BY_KIND.http.assertStr);
-  const [logPath, setLogPath] = useState(DEFAULTS_BY_KIND.http.logPath);
-  const [group, setGroup] = useState<GroupKind>('host');
+  const [svcName, setSvcName] = useState(BUILDER_DEFAULTS.http.name);
+  const [target, setTarget] = useState(BUILDER_DEFAULTS.http.target);
+  const [extra, setExtra] = useState(BUILDER_DEFAULTS.http.extra);
   const [outTab, setOutTab] = useState<OutTab>('prompt');
 
+  const stageRef = useRef<HTMLDivElement | null>(null);
+
+  // Locale + theme init
   useEffect(() => {
     try {
       const savedLoc = localStorage.getItem('mhm_site_locale') as Locale | null;
-      if (savedLoc && (savedLoc === 'zh' || savedLoc === 'en' || savedLoc === 'ja')) {
+      if (savedLoc === 'zh' || savedLoc === 'en' || savedLoc === 'ja') {
         setLocale(savedLoc);
       } else {
         const nav = (navigator.language || '').toLowerCase();
@@ -128,6 +103,54 @@ export default function HomeClient() {
     }
   }, []);
 
+  // Scroll-linked 3D perspective flatten for Hero Mac stage (GPU transform only)
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    let raf = 0;
+    const update = () => {
+      raf = 0;
+      const rect = el.getBoundingClientRect();
+      const vh = window.innerHeight || 900;
+      // 0 when lower in viewport -> 1 once centered/top
+      const progress = Math.max(0, Math.min(1, (vh * 0.92 - rect.top) / (vh * 0.58)));
+      el.style.setProperty('--reveal', progress.toFixed(3));
+    };
+    const onScroll = () => {
+      if (!raf) raf = window.requestAnimationFrame(update);
+    };
+    update();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll, { passive: true });
+    return () => {
+      if (raf) window.cancelAnimationFrame(raf);
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onScroll);
+    };
+  }, []);
+
+  // IntersectionObserver for smooth Apple scroll reveals
+  useEffect(() => {
+    const nodes = Array.from(document.querySelectorAll<HTMLElement>('.reveal'));
+    if (!('IntersectionObserver' in window)) {
+      nodes.forEach((n) => n.classList.add('is-visible'));
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('is-visible');
+            io.unobserve(entry.target);
+          }
+        }
+      },
+      { threshold: 0.12, rootMargin: '0px 0px -40px 0px' },
+    );
+    nodes.forEach((n) => io.observe(n));
+    return () => io.disconnect();
+  }, []);
+
   const changeLocale = (next: Locale) => {
     setLocale(next);
     document.documentElement.lang = next === 'zh' ? 'zh-CN' : next;
@@ -138,7 +161,8 @@ export default function HomeClient() {
     }
   };
 
-  const changeTheme = (next: 'light' | 'dark') => {
+  const toggleTheme = () => {
+    const next = theme === 'light' ? 'dark' : 'light';
     setTheme(next);
     document.documentElement.setAttribute('data-theme', next);
     if (previewTab !== 'services') setPreviewTab(next);
@@ -149,161 +173,144 @@ export default function HomeClient() {
     }
   };
 
-  const handleKindSelect = (next: ProbeKind) => {
+  const selectKind = (next: ProbeKind) => {
     setKind(next);
-    const d = DEFAULTS_BY_KIND[next];
+    const d = BUILDER_DEFAULTS[next];
     setSvcName(d.name);
     setTarget(d.target);
-    setAssertStr(d.assertStr);
-    setLogPath(d.logPath);
-    setGroup(d.group);
+    setExtra(d.extra);
   };
 
   const copyText = async (key: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedKey(key);
-      setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800);
+      setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1700);
     } catch {
-      // fallback
+      // ignore
     }
   };
 
   const t = DICT[locale];
 
+  const activeInstallText =
+    installMode === 'agent'
+      ? t.hero.agentPrompt
+      : installMode === 'skill'
+        ? 'npx skills add Xeonice/mac-host-monitor'
+        : `curl -fsSL ${SITE_URL}/install.sh | bash`;
+
   const generated = useMemo(() => {
     const cleanName = svcName.trim() || 'My Service';
     const id = slugifyId(cleanName);
-    const cleanTarget = target.trim() || DEFAULTS_BY_KIND[kind].target;
-    const cleanAssert = kind === 'http' ? assertStr.trim() : '';
-    const cleanLog = logPath.trim();
+    const cleanTarget = target.trim() || BUILDER_DEFAULTS[kind].target;
+    const cleanExtra = extra.trim();
+    const isK8s = kind === 'container' && cleanTarget.includes('/');
+    const group = kind === 'container' ? 'k8s' : 'host';
 
-    // 1. CLI command
-    const flagMap: Record<ProbeKind, string> = {
-      http: `--http ${shQuote(cleanTarget)}`,
-      tcp: `--tcp ${shQuote(cleanTarget)}`,
-      docker: `--docker ${shQuote(cleanTarget)}`,
-      k8s_pod: `--k8s-pod ${shQuote(cleanTarget)}`,
-      launchd: `--launchd ${shQuote(cleanTarget)}`,
-      process: `--process ${shQuote(cleanTarget)}`,
-    };
-    const cliParts = [
-      `mhm service add`,
-      `  --id ${id}`,
-      `  --name ${shQuote(cleanName)}`,
-      `  --group ${group}`,
-      `  ${flagMap[kind]}`,
+    const flag =
+      kind === 'http'
+        ? `--http ${shQuote(cleanTarget)}`
+        : kind === 'tcp'
+          ? `--tcp ${shQuote(cleanTarget)}`
+          : kind === 'launchd'
+            ? `--launchd ${shQuote(cleanTarget)}`
+            : isK8s
+              ? `--k8s-pod ${shQuote(cleanTarget)}`
+              : `--docker ${shQuote(cleanTarget)}`;
+
+    const cliLines = [
+      `mhm service add --id ${id} --name ${shQuote(cleanName)} --group ${group} \\`,
+      `  ${flag}${kind === 'http' && cleanExtra ? ` --assert ${shQuote(cleanExtra)}` : ''} --test --json`,
     ];
-    if (cleanAssert) cliParts.push(`  --assert ${shQuote(cleanAssert)}`);
-    if (cleanLog) cliParts.push(`  --log-service ${id}`);
-    cliParts.push(`  --test --json`);
-
-    let cli = cliParts.join(' \\\n');
-    if (cleanLog) {
-      cli += `\n\nmhm log-source add \\\n  --service ${id} \\\n  --path ${shQuote(cleanLog)} \\\n  --json`;
+    if (kind !== 'http' && cleanExtra) {
+      cliLines.push('', `mhm log-source add --service ${id} --path ${shQuote(cleanExtra)} --json`);
     }
+    const cli = cliLines.join('\n');
 
-    // 2. Drop-in YAML
-    const checkYamlLines: string[] = [];
+    let checkYaml = '';
     if (kind === 'http') {
-      checkYamlLines.push(`  - type: http`, `    label: HTTP Health`, `    url: ${cleanTarget}`, `    severity: critical`);
-      if (cleanAssert) {
-        const eq = cleanAssert.indexOf('=');
-        if (eq > 0) {
-          checkYamlLines.push(
-            `    assert_json:`,
-            `      - path: ${cleanAssert.slice(0, eq).trim()}`,
-            `        equals: ${cleanAssert.slice(eq + 1).trim()}`,
-          );
-        } else {
-          checkYamlLines.push(`    assert_json:`, `      - path: ${cleanAssert}`, `        not_empty: true`);
-        }
-      }
+      const eq = cleanExtra.indexOf('=');
+      const assertBlock = cleanExtra
+        ? eq > 0
+          ? `\n    assert_json:\n      - { path: ${cleanExtra.slice(0, eq).trim()}, equals: ${cleanExtra.slice(eq + 1).trim()} }`
+          : `\n    assert_json:\n      - { path: ${cleanExtra}, not_empty: true }`
+        : '';
+      checkYaml = `  - type: http\n    url: ${cleanTarget}\n    severity: critical${assertBlock}`;
     } else if (kind === 'tcp') {
       const idx = cleanTarget.lastIndexOf(':');
       const host = idx > 0 ? cleanTarget.slice(0, idx) : '127.0.0.1';
       const port = idx > 0 ? cleanTarget.slice(idx + 1) : cleanTarget;
-      checkYamlLines.push(`  - type: tcp`, `    label: TCP :${port}`, `    host: ${host}`, `    port: ${port}`, `    severity: critical`);
-    } else if (kind === 'docker') {
-      checkYamlLines.push(`  - type: docker`, `    label: Docker ${cleanTarget}`, `    container: ${cleanTarget}`, `    severity: critical`);
-    } else if (kind === 'k8s_pod') {
-      const slash = cleanTarget.indexOf('/');
-      const ns = slash > 0 ? cleanTarget.slice(0, slash) : 'default';
-      const prefix = slash > 0 ? cleanTarget.slice(slash + 1) : cleanTarget;
-      checkYamlLines.push(`  - type: k8s_pod`, `    label: Pod ${ns}/${prefix}`, `    namespace: ${ns}`, `    prefix: ${prefix}`, `    severity: critical`);
+      checkYaml = `  - type: tcp\n    host: ${host}\n    port: ${port}\n    severity: critical`;
     } else if (kind === 'launchd') {
-      checkYamlLines.push(`  - type: launchd`, `    label: LaunchAgent`, `    launchd_label: ${cleanTarget}`, `    severity: critical`);
+      checkYaml = `  - type: launchd\n    launchd_label: ${cleanTarget}\n    severity: critical`;
+    } else if (isK8s) {
+      const [ns, prefix] = cleanTarget.split('/');
+      checkYaml = `  - type: k8s_pod\n    namespace: ${ns}\n    prefix: ${prefix}\n    severity: critical`;
     } else {
-      checkYamlLines.push(`  - type: process`, `    label: Process ${cleanTarget}`, `    match: ${cleanTarget}`, `    severity: critical`);
+      checkYaml = `  - type: docker\n    container: ${cleanTarget}\n    severity: critical`;
     }
 
-    const yamlText = [
-      `# Save to ~/.config/macmini-monitor/services.d/${id}.yaml`,
-      `id: ${id}`,
-      `name: ${cleanName}`,
-      `host: local`,
-      `group: ${group}`,
-      `type: composite`,
-      `log_service: ${cleanLog ? id : 'all'}`,
-      `checks:`,
-      ...checkYamlLines,
-    ].join('\n');
+    const yaml = `id: ${id}\nname: ${cleanName}\nhost: local\ngroup: ${group}\ntype: composite\nchecks:\n${checkYaml}`;
 
-    // 3. Localized Agent natural-language prompt
     let prompt = '';
     if (locale === 'zh') {
-      const assertClause = cleanAssert ? `，并校验返回 JSON 满足 ${cleanAssert}` : '';
-      const logClause = cleanLog ? `；同时通过 mhm log-source add 把 ${cleanLog} 接入日志检索（service=${id}）` : '';
-      prompt = `请使用 Mac Host Monitor 的 mhm CLI 帮我新增一项服务监控：\n- 服务名：${cleanName}（id: ${id}，分组: ${group}）\n- 探测方式：${t.builder.kinds[kind]} -> ${cleanTarget}${assertClause}\n请先带 --test --json 试探验证通过后再写入 services.d/${logClause}，最后回报探测延迟与状态。`;
+      const extraClause =
+        kind === 'http' && cleanExtra
+          ? `，校验 JSON 满足 ${cleanExtra}`
+          : kind !== 'http' && cleanExtra
+            ? `，并将 ${cleanExtra} 接入日志检索`
+            : '';
+      prompt = `使用 mhm CLI 新增服务监控「${cleanName}」（${t.builder.kinds[kind]}: ${cleanTarget}${extraClause}），带 --test --json 验活通过后写入 services.d/。`;
     } else if (locale === 'ja') {
-      const assertClause = cleanAssert ? `（JSON 検証: ${cleanAssert}）` : '';
-      const logClause = cleanLog ? ` さらに \`mhm log-source add\` で ${cleanLog} をログ収集（service=${id}）に登録してください。` : '';
-      prompt = `Mac Host Monitor の \`mhm\` CLI を使って新しい監視タスクを追加してください：\n- サービス名: ${cleanName} (id: ${id}, グループ: ${group})\n- チェック種別: ${t.builder.kinds[kind]} -> ${cleanTarget}${assertClause}\n必ず \`--test --json\` で事前検証を通過させてから services.d/ へ保存してください。${logClause}`;
+      const extraClause =
+        kind === 'http' && cleanExtra
+          ? `（JSON 検証: ${cleanExtra}）`
+          : kind !== 'http' && cleanExtra
+            ? `、および ${cleanExtra} のログ連携`
+            : '';
+      prompt = `mhm CLI で「${cleanName}」（${t.builder.kinds[kind]}: ${cleanTarget}${extraClause}）を監視追加し、--test --json 通過後に services.d/ へ保存してください。`;
     } else {
-      const assertClause = cleanAssert ? ` with JSON assertion \`${cleanAssert}\`` : '';
-      const logClause = cleanLog ? ` Also register \`${cleanLog}\` via \`mhm log-source add --service ${id}\`.` : '';
-      prompt = `Use the Mac Host Monitor \`mhm\` CLI to add a new monitored service:\n- Name: ${cleanName} (id: ${id}, group: ${group})\n- Probe: ${t.builder.kinds[kind]} -> ${cleanTarget}${assertClause}\nRun with \`--test --json\` so it verifies live health before saving to services.d/.${logClause}`;
+      const extraClause =
+        kind === 'http' && cleanExtra
+          ? ` asserting ${cleanExtra}`
+          : kind !== 'http' && cleanExtra
+            ? ` and collect logs from ${cleanExtra}`
+            : '';
+      prompt = `Use the mhm CLI to monitor "${cleanName}" (${t.builder.kinds[kind]}: ${cleanTarget}${extraClause}) with --test --json so it verifies live before saving to services.d/.`;
     }
 
-    return { prompt, cli, yaml: yamlText };
-  }, [svcName, target, assertStr, logPath, kind, group, locale, t.builder.kinds]);
+    return { prompt, cli, yaml };
+  }, [svcName, target, extra, kind, locale, t.builder.kinds]);
 
-  const previewImg =
-    previewTab === 'light'
-      ? '/screenshots/overview-light.png'
-      : previewTab === 'dark'
-        ? '/screenshots/overview-dark.png'
-        : '/screenshots/services-light.png';
-
-  const previewCaption =
-    previewTab === 'light'
-      ? t.preview.captionLight
-      : previewTab === 'dark'
-        ? t.preview.captionDark
-        : t.preview.captionServices;
-
-  const skillCmd = 'npx skills add Xeonice/mac-host-monitor';
-  const curlCmd = `curl -fsSL ${SITE_URL}/install.sh | bash`;
+  const installIdx = INSTALL_MODES.indexOf(installMode);
+  const previewIdx = PREVIEW_TABS.indexOf(previewTab);
+  const outIdx = OUT_TABS.indexOf(outTab);
+  const kindIdx = PROBE_KINDS.indexOf(kind);
 
   return (
     <>
-      {/* Sticky Apple Frosted Header */}
-      <header className="top-header">
-        <div className="header-inner">
-          <a href="#" className="brand">
-            <span className="brand-mark">M</span>
+      {/* 48px Ultra-Clean Apple Navigation */}
+      <header className="nav-bar">
+        <div className="nav-inner">
+          <a href="#" className="nav-brand">
+            <span className="nav-brand-dot" aria-hidden="true">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
+                <rect x="2" y="7" width="20" height="10" rx="3" />
+                <circle cx="17.5" cy="12" r="1.2" fill="currentColor" stroke="none" />
+              </svg>
+            </span>
             <span>Mac Host Monitor</span>
           </a>
 
           <nav className="nav-links" aria-label="Primary">
             <a href="#install">{t.nav.install}</a>
+            <a href="#highlights">{t.nav.highlights}</a>
             <a href="#builder">{t.nav.builder}</a>
-            <a href="#features">{t.nav.features}</a>
-            <a href="#agent-protocols">{t.nav.agent}</a>
           </nav>
 
-          <div className="header-controls">
-            <div className="seg-pill" role="group" aria-label="Language">
+          <div className="nav-right">
+            <div className="lang-switch" role="group" aria-label="Language">
               {(['zh', 'en', 'ja'] as Locale[]).map((loc) => (
                 <button
                   key={loc}
@@ -316,24 +323,26 @@ export default function HomeClient() {
               ))}
             </div>
 
-            <div className="seg-pill" role="group" aria-label="Theme">
-              <button
-                type="button"
-                className={theme === 'light' ? 'active' : ''}
-                onClick={() => changeTheme('light')}
-              >
-                {t.theme.light}
-              </button>
-              <button
-                type="button"
-                className={theme === 'dark' ? 'active' : ''}
-                onClick={() => changeTheme('dark')}
-              >
-                {t.theme.dark}
-              </button>
-            </div>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={toggleTheme}
+              aria-label={t.themeToggleLabel}
+              title={t.themeToggleLabel}
+            >
+              {theme === 'light' ? (
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                </svg>
+              ) : (
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+                </svg>
+              )}
+            </button>
 
-            <a className="gh-link" href={REPO_URL} target="_blank" rel="noreferrer">
+            <a className="nav-gh" href={REPO_URL} target="_blank" rel="noreferrer">
               {t.nav.github} ↗
             </a>
           </div>
@@ -341,394 +350,449 @@ export default function HomeClient() {
       </header>
 
       <main>
-        {/* Hero + Dual Install Card */}
-        <section id="install" className="hero container">
-          <div className="eyebrow">
-            <span className="dot-green" />
-            <span>{t.hero.eyebrow}</span>
-          </div>
+        {/* ACT 1: HERO + SPOTLIGHT INSTALL + SCROLL-LINKED 3D STAGE */}
+        <section id="install" className="hero-section">
+          <div className="hero-glow" aria-hidden="true" />
+          <div className="wrap" style={{ position: 'relative' }}>
+            <div className="hero-kicker anim-rise anim-d1">{t.hero.kicker}</div>
+            <h1 className="hero-title anim-rise anim-d2">
+              {t.hero.titleLine1}
+              <span className="hero-title-muted">{t.hero.titleLine2}</span>
+            </h1>
+            <p className="hero-sub anim-rise anim-d3">{t.hero.subtitle}</p>
 
-          <h1>{t.hero.title}</h1>
-          <p className="hero-sub">{t.hero.subtitle}</p>
+            {/* Spotlight Command Bar */}
+            <div className="spotlight-wrap anim-rise anim-d4">
+              <div className="sliding-seg" role="tablist">
+                <span
+                  className="sliding-seg-thumb"
+                  style={{
+                    width: `calc((100% - 6px) / 3)`,
+                    transform: `translateX(${installIdx * 100}%)`,
+                  }}
+                />
+                {INSTALL_MODES.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    role="tab"
+                    aria-selected={installMode === m}
+                    className={installMode === m ? 'active' : ''}
+                    onClick={() => setInstallMode(m)}
+                  >
+                    {t.hero.modes[m]}
+                  </button>
+                ))}
+              </div>
 
-          <div className="hero-badges">
-            {t.hero.badges.map((b) => (
-              <span key={b} className="hero-badge">
-                {b}
-              </span>
-            ))}
-          </div>
+              <div className="spotlight-bar">
+                <div
+                  key={`${installMode}-${locale}`}
+                  className={`spotlight-cmd ${installMode === 'agent' ? 'is-prompt' : ''}`}
+                >
+                  {activeInstallText}
+                </div>
+                <button
+                  type="button"
+                  className={`apple-btn ${copiedKey === 'hero' ? 'copied' : ''}`}
+                  onClick={() => copyText('hero', activeInstallText)}
+                >
+                  {copiedKey === 'hero' ? (
+                    <>
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="m5 13 4 4L19 7" />
+                      </svg>
+                      {t.hero.copied}
+                    </>
+                  ) : (
+                    t.hero.copy
+                  )}
+                </button>
+              </div>
 
-          <div className="install-card">
-            <div className="install-tabs" role="tablist">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={installTab === 'agent'}
-                className={installTab === 'agent' ? 'active' : ''}
-                onClick={() => setInstallTab('agent')}
-              >
-                {t.hero.tabAgent}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={installTab === 'terminal'}
-                className={installTab === 'terminal' ? 'active' : ''}
-                onClick={() => setInstallTab('terminal')}
-              >
-                {t.hero.tabTerminal}
-              </button>
+              <p key={`hint-${installMode}-${locale}`} className="spotlight-hint">
+                {t.hero.modeHint[installMode]}
+              </p>
             </div>
 
-            {installTab === 'agent' ? (
-              <>
-                <div className="code-block-wrap">
-                  <div className="code-label">
-                    <span>{t.hero.agentPromptLabel}</span>
-                  </div>
-                  <div className="code-surface prompt-surface">
-                    <pre>{t.hero.agentPrompt}</pre>
-                    <button
-                      type="button"
-                      className={`copy-btn primary ${copiedKey === 'agent-prompt' ? 'copied' : ''}`}
-                      onClick={() => copyText('agent-prompt', t.hero.agentPrompt)}
-                    >
-                      {copiedKey === 'agent-prompt' ? t.hero.copied : t.hero.copy}
-                    </button>
-                  </div>
-                </div>
+            {/* Hardware Display Stage with Scroll-Linked 3D Perspective Reveal */}
+            <div className="stage-outer anim-rise anim-d5">
+              <div ref={stageRef} className="stage-frame">
+                <img
+                  src="/screenshots/overview-light.png"
+                  alt="Mac Host Monitor Overview Light"
+                  className={`stage-img ${previewTab === 'light' ? 'active' : ''}`}
+                />
+                <img
+                  src="/screenshots/overview-dark.png"
+                  alt="Mac Host Monitor Overview Dark"
+                  className={`stage-img ${previewTab === 'dark' ? 'active' : ''}`}
+                />
+                <img
+                  src="/screenshots/services-light.png"
+                  alt="Mac Host Monitor Services View"
+                  className={`stage-img ${previewTab === 'services' ? 'active' : ''}`}
+                />
+              </div>
 
-                <div className="code-block-wrap">
-                  <div className="code-label">
-                    <span>{t.hero.skillLabel}</span>
-                  </div>
-                  <div className="code-surface">
-                    <pre>{skillCmd}</pre>
+              <div className="stage-controls">
+                <div className="sliding-seg" role="tablist">
+                  <span
+                    className="sliding-seg-thumb"
+                    style={{
+                      width: `calc((100% - 6px) / 3)`,
+                      transform: `translateX(${previewIdx * 100}%)`,
+                    }}
+                  />
+                  {PREVIEW_TABS.map((p) => (
                     <button
+                      key={p}
                       type="button"
-                      className={`copy-btn ${copiedKey === 'skill-cmd' ? 'copied' : ''}`}
-                      onClick={() => copyText('skill-cmd', skillCmd)}
+                      role="tab"
+                      aria-selected={previewTab === p}
+                      className={previewTab === p ? 'active' : ''}
+                      onClick={() => setPreviewTab(p)}
                     >
-                      {copiedKey === 'skill-cmd' ? t.hero.copied : t.hero.copy}
+                      {t.hero.previewTabs[p]}
                     </button>
-                  </div>
-                  <p className="install-hint">{t.hero.skillHint}</p>
-                </div>
-
-                <div className="compat-row">
-                  <span>{t.hero.compatPrefix}</span>
-                  {['Claude Code', 'Codex', 'Cursor', 'Antigravity', 'Hermes'].map((tool) => (
-                    <span key={tool} className="compat-chip">
-                      {tool}
-                    </span>
                   ))}
                 </div>
-              </>
-            ) : (
-              <>
-                <div className="code-block-wrap">
-                  <div className="code-label">
-                    <span>{t.hero.terminalLabel}</span>
-                  </div>
-                  <div className="code-surface">
-                    <pre>{curlCmd}</pre>
-                    <button
-                      type="button"
-                      className={`copy-btn primary ${copiedKey === 'curl-cmd' ? 'copied' : ''}`}
-                      onClick={() => copyText('curl-cmd', curlCmd)}
-                    >
-                      {copiedKey === 'curl-cmd' ? t.hero.copied : t.hero.copy}
-                    </button>
-                  </div>
-                  <p className="install-hint">{t.hero.terminalHint}</p>
-                </div>
-              </>
-            )}
-          </div>
-        </section>
-
-        {/* Live Sanitized Dashboard Preview */}
-        <section className="preview-section container">
-          <div className="sec-head">
-            <h2>{t.preview.title}</h2>
-            <p>{t.preview.subtitle}</p>
-          </div>
-
-          <div className="preview-tabs-wrap">
-            <div className="seg-pill" role="tablist">
-              <button
-                type="button"
-                className={previewTab === 'light' ? 'active' : ''}
-                onClick={() => setPreviewTab('light')}
-              >
-                {t.preview.tabLight}
-              </button>
-              <button
-                type="button"
-                className={previewTab === 'dark' ? 'active' : ''}
-                onClick={() => setPreviewTab('dark')}
-              >
-                {t.preview.tabDark}
-              </button>
-              <button
-                type="button"
-                className={previewTab === 'services' ? 'active' : ''}
-                onClick={() => setPreviewTab('services')}
-              >
-                {t.preview.tabServices}
-              </button>
+              </div>
             </div>
           </div>
-
-          <div className="preview-frame">
-            <img src={previewImg} alt={previewCaption} />
-          </div>
-          <p className="preview-caption">{previewCaption}</p>
         </section>
 
-        {/* 4-Step Agent-Native Operations Loop */}
-        <section className="container">
-          <div className="sec-head">
-            <div className="sec-eyebrow">{t.workflow.eyebrow}</div>
-            <h2>{t.workflow.title}</h2>
-            <p>{t.workflow.subtitle}</p>
-          </div>
+        {/* ACT 2: 4-CARD APPLE BENTO WITH LIVE AMBIENT MOTION */}
+        <section id="highlights" className="band-tinted bento-section">
+          <div className="wrap">
+            <div className="section-header reveal">
+              <div className="section-eyebrow">{t.bento.eyebrow}</div>
+              <h2>{t.bento.title}</h2>
+              <p>{t.bento.subtitle}</p>
+            </div>
 
-          <div className="steps-grid">
-            {t.workflow.steps.map((step) => (
-              <div key={step.num} className="step-card">
-                <div className="step-top">
-                  <span className="step-num">{step.num}</span>
-                  <h3>{step.title}</h3>
+            <div className="bento-grid">
+              {/* Card 1: Apple Silicon Live Core Visualizer */}
+              <article className="bento-card span-7 reveal reveal-d1">
+                <div>
+                  <div className="bento-eyebrow">{t.bento.silicon.eyebrow}</div>
+                  <h3>{t.bento.silicon.title}</h3>
+                  <p>{t.bento.silicon.desc}</p>
                 </div>
-                <p>{step.desc}</p>
-                <div className="step-cmd">{step.cmd}</div>
-              </div>
-            ))}
+                <div className="viz-silicon" aria-hidden="true">
+                  <div className="viz-silicon-top">
+                    <span>
+                      <strong>22.6%</strong> · 29.6 W SoC
+                    </span>
+                    <span>
+                      {t.bento.silicon.statChip} · {t.bento.silicon.statPower}
+                    </span>
+                  </div>
+                  <div className="core-bars">
+                    {CORE_SPEC.map((c, idx) => (
+                      <div className="core-bar-track" key={idx}>
+                        <div
+                          className={`core-bar-fill ${c.s ? 'is-s' : ''}`}
+                          style={
+                            {
+                              '--min-s': c.min,
+                              '--max-s': c.max,
+                              '--dur': `${c.dur}s`,
+                              '--delay': `${c.delay}s`,
+                            } as React.CSSProperties
+                          }
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </article>
+
+              {/* Card 2: Agent Safe Pipeline */}
+              <article className="bento-card span-5 reveal reveal-d2">
+                <div>
+                  <div className="bento-eyebrow">{t.bento.agentLoop.eyebrow}</div>
+                  <h3>{t.bento.agentLoop.title}</h3>
+                  <p>{t.bento.agentLoop.desc}</p>
+                </div>
+                <div className="viz-pipeline" aria-hidden="true">
+                  <div className="pipe-row">
+                    <span className="pipe-left">
+                      <span className="pipe-dot" />
+                      {t.bento.agentLoop.s1}
+                    </span>
+                    <span className="pipe-cmd">mhm discover</span>
+                  </div>
+                  <div className="pipe-row p2">
+                    <span className="pipe-left">
+                      <span className="pipe-dot" />
+                      {t.bento.agentLoop.s2}
+                    </span>
+                    <span className="pipe-cmd">--test ✓ 7ms</span>
+                  </div>
+                  <div className="pipe-row p3">
+                    <span className="pipe-left">
+                      <span className="pipe-dot" />
+                      {t.bento.agentLoop.s3}
+                    </span>
+                    <span className="pipe-cmd">hot-reload 30s</span>
+                  </div>
+                </div>
+              </article>
+
+              {/* Card 3: Zero-Config & Multi-Node Topology */}
+              <article className="bento-card span-5 reveal reveal-d3">
+                <div>
+                  <div className="bento-eyebrow">{t.bento.multiNode.eyebrow}</div>
+                  <h3>{t.bento.multiNode.title}</h3>
+                  <p>{t.bento.multiNode.desc}</p>
+                </div>
+                <div className="viz-topo" aria-hidden="true">
+                  <svg className="topo-svg" viewBox="0 0 340 118" fill="none">
+                    <line x1="170" y1="59" x2="54" y2="26" className="topo-line" />
+                    <line x1="170" y1="59" x2="54" y2="92" className="topo-line" />
+                    <line x1="170" y1="59" x2="286" y2="26" className="topo-line" />
+                    <line x1="170" y1="59" x2="286" y2="92" className="topo-line" />
+
+                    <circle cx="170" cy="59" r="24" stroke="var(--accent)" strokeWidth="1.5" className="topo-pulse" />
+                    <rect x="132" y="42" width="76" height="34" rx="11" fill="var(--surface)" stroke="var(--accent)" strokeWidth="1.5" />
+                    <text x="170" y="63" textAnchor="middle" fill="var(--text)" fontSize="11.5" fontWeight="600">
+                      {t.bento.multiNode.hubLabel}
+                    </text>
+
+                    {[
+                      { x: 14, y: 12, label: 'Docker' },
+                      { x: 14, y: 78, label: 'K8s Pods' },
+                      { x: 248, y: 12, label: 'Linux' },
+                      { x: 248, y: 78, label: 'NAS / Mac' },
+                    ].map((n) => (
+                      <g key={n.label}>
+                        <rect x={n.x} y={n.y} width="78" height="28" rx="9" fill="var(--surface)" stroke="var(--border-strong)" strokeWidth="1" />
+                        <text x={n.x + 39} y={n.y + 18} textAnchor="middle" fill="var(--text-secondary)" fontSize="11" fontWeight="500">
+                          {n.label}
+                        </text>
+                      </g>
+                    ))}
+                  </svg>
+                </div>
+              </article>
+
+              {/* Card 4: Logs + Zero Trust */}
+              <article className="bento-card span-7 reveal reveal-d4">
+                <div>
+                  <div className="bento-eyebrow">{t.bento.logsTrust.eyebrow}</div>
+                  <h3>{t.bento.logsTrust.title}</h3>
+                  <p>{t.bento.logsTrust.desc}</p>
+                </div>
+                <div className="viz-logs" aria-hidden="true">
+                  <div className="viz-log-lines">
+                    <div className="viz-log-row">
+                      <span>14:32:01</span>
+                      <span className="log-lvl-info">INFO</span>
+                      <span>order-api · healthz 200 OK (6ms)</span>
+                    </div>
+                    <div className="viz-log-row">
+                      <span>14:32:18</span>
+                      <span className="log-lvl-warn">WARN</span>
+                      <span>worker-pool · queue depth elevated (42)</span>
+                    </div>
+                    <div className="viz-log-row">
+                      <span>14:32:31</span>
+                      <span className="log-lvl-err">ERROR</span>
+                      <span>redis · connection refused → attached to Telegram alert</span>
+                    </div>
+                  </div>
+                  <div className="viz-badges">
+                    <span className="mini-pill">
+                      <span className="pipe-dot" />
+                      {t.bento.logsTrust.badge1}
+                    </span>
+                    <span className="mini-pill">
+                      <span className="pipe-dot" />
+                      {t.bento.logsTrust.badge2}
+                    </span>
+                  </div>
+                </div>
+              </article>
+            </div>
           </div>
         </section>
 
-        {/* Interactive Agent Task & Probe Builder */}
-        <section id="builder" className="container">
-          <div className="sec-head">
-            <div className="sec-eyebrow">{t.builder.eyebrow}</div>
-            <h2>{t.builder.title}</h2>
-            <p>{t.builder.subtitle}</p>
-          </div>
+        {/* ACT 3: STREAMLINED MACOS SETTINGS TASK BUILDER */}
+        <section id="builder" className="band-canvas builder-section">
+          <div className="wrap">
+            <div className="section-header reveal">
+              <div className="section-eyebrow">{t.builder.eyebrow}</div>
+              <h2>{t.builder.title}</h2>
+              <p>{t.builder.subtitle}</p>
+            </div>
 
-          <div className="builder-shell">
-            <div className="builder-form">
-              <div className="field">
-                <label>{t.builder.kindLabel}</label>
-                <div className="kind-pills">
-                  {(['http', 'tcp', 'docker', 'k8s_pod', 'launchd', 'process'] as ProbeKind[]).map((k) => (
+            <div className="builder-card reveal reveal-d1">
+              <div className="settings-pane">
+                <div className="sliding-seg" role="tablist" style={{ width: '100%' }}>
+                  <span
+                    className="sliding-seg-thumb"
+                    style={{
+                      width: `calc((100% - 6px) / 4)`,
+                      transform: `translateX(${kindIdx * 100}%)`,
+                    }}
+                  />
+                  {PROBE_KINDS.map((k) => (
                     <button
                       key={k}
                       type="button"
+                      role="tab"
+                      aria-selected={kind === k}
                       className={kind === k ? 'active' : ''}
-                      onClick={() => handleKindSelect(k)}
+                      style={{ padding: '6px 8px' }}
+                      onClick={() => selectKind(k)}
                     >
                       {t.builder.kinds[k]}
                     </button>
                   ))}
                 </div>
-              </div>
 
-              <div className="field">
-                <label htmlFor="mhm-svc-name">{t.builder.nameLabel}</label>
-                <input
-                  id="mhm-svc-name"
-                  value={svcName}
-                  onChange={(e) => setSvcName(e.target.value)}
-                  placeholder="Order API"
-                />
-              </div>
-
-              <div className="field">
-                <label htmlFor="mhm-target">{t.builder.targetLabel[kind]}</label>
-                <input
-                  id="mhm-target"
-                  value={target}
-                  onChange={(e) => setTarget(e.target.value)}
-                />
-              </div>
-
-              {kind === 'http' && (
-                <div className="field">
-                  <label htmlFor="mhm-assert">{t.builder.assertLabel}</label>
-                  <input
-                    id="mhm-assert"
-                    value={assertStr}
-                    onChange={(e) => setAssertStr(e.target.value)}
-                    placeholder={t.builder.assertPlaceholder}
-                  />
-                </div>
-              )}
-
-              <div className="field">
-                <label htmlFor="mhm-log">{t.builder.logPathLabel}</label>
-                <input
-                  id="mhm-log"
-                  value={logPath}
-                  onChange={(e) => setLogPath(e.target.value)}
-                  placeholder={t.builder.logPathPlaceholder}
-                />
-              </div>
-
-              <div className="field">
-                <label>{t.builder.groupLabel}</label>
-                <div className="kind-pills">
-                  {(['host', 'k8s', 'monitor'] as GroupKind[]).map((g) => (
-                    <button
-                      key={g}
-                      type="button"
-                      className={group === g ? 'active' : ''}
-                      onClick={() => setGroup(g)}
-                    >
-                      {t.builder.groups[g]}
-                    </button>
-                  ))}
+                <div className="settings-group">
+                  <div className="settings-row">
+                    <label htmlFor="mhm-name">{t.builder.nameLabel}</label>
+                    <input
+                      id="mhm-name"
+                      value={svcName}
+                      onChange={(e) => setSvcName(e.target.value)}
+                    />
+                  </div>
+                  <div className="settings-row">
+                    <label htmlFor="mhm-target">{t.builder.targetLabel[kind]}</label>
+                    <input
+                      id="mhm-target"
+                      value={target}
+                      onChange={(e) => setTarget(e.target.value)}
+                    />
+                  </div>
+                  <div className="settings-row">
+                    <label htmlFor="mhm-extra">
+                      {kind === 'http' ? t.builder.extraLabel.http : t.builder.extraLabel.other}
+                    </label>
+                    <input
+                      id="mhm-extra"
+                      value={extra}
+                      onChange={(e) => setExtra(e.target.value)}
+                      placeholder={
+                        kind === 'http'
+                          ? t.builder.extraPlaceholder.http
+                          : t.builder.extraPlaceholder.other
+                      }
+                    />
+                  </div>
                 </div>
               </div>
-            </div>
 
-            <div className="builder-output">
-              <div className="builder-out-head">
-                <div className="seg-pill" role="tablist">
-                  {(['prompt', 'cli', 'yaml'] as OutTab[]).map((tab) => (
-                    <button
-                      key={tab}
-                      type="button"
-                      className={outTab === tab ? 'active' : ''}
-                      onClick={() => setOutTab(tab)}
-                    >
-                      {t.builder.outTabs[tab]}
-                    </button>
-                  ))}
-                </div>
-                <button
-                  type="button"
-                  className={`copy-btn primary ${copiedKey === `builder-${outTab}` ? 'copied' : ''}`}
-                  onClick={() => copyText(`builder-${outTab}`, generated[outTab])}
-                >
-                  {copiedKey === `builder-${outTab}` ? t.hero.copied : t.hero.copy}
-                </button>
-              </div>
+              <div className="output-pane">
+                <div className="output-top">
+                  <div className="sliding-seg" role="tablist">
+                    <span
+                      className="sliding-seg-thumb"
+                      style={{
+                        width: `calc((100% - 6px) / 3)`,
+                        transform: `translateX(${outIdx * 100}%)`,
+                      }}
+                    />
+                    {OUT_TABS.map((tab) => (
+                      <button
+                        key={tab}
+                        type="button"
+                        role="tab"
+                        aria-selected={outTab === tab}
+                        className={outTab === tab ? 'active' : ''}
+                        onClick={() => setOutTab(tab)}
+                      >
+                        {t.builder.outTabs[tab]}
+                      </button>
+                    ))}
+                  </div>
 
-              <pre className={`builder-pre ${outTab === 'prompt' ? 'as-prompt' : ''}`}>
-                {generated[outTab]}
-              </pre>
-              <p className="builder-note">{t.builder.outNote[outTab]}</p>
-            </div>
-          </div>
-        </section>
-
-        {/* Architecture & Features Grid */}
-        <section id="features" className="container">
-          <div className="sec-head">
-            <div className="sec-eyebrow">{t.features.eyebrow}</div>
-            <h2>{t.features.title}</h2>
-            <p>{t.features.subtitle}</p>
-          </div>
-
-          <div className="features-grid">
-            {t.features.items.map((item) => (
-              <div key={item.tag} className="feature-card">
-                <div className="feature-tag">{item.tag}</div>
-                <h3>{item.title}</h3>
-                <p>{item.desc}</p>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        {/* Agent Protocols & Optional Local MCP */}
-        <section id="agent-protocols" className="container">
-          <div className="sec-head">
-            <div className="sec-eyebrow">{t.agentHub.eyebrow}</div>
-            <h2>{t.agentHub.title}</h2>
-            <p>{t.agentHub.subtitle}</p>
-          </div>
-
-          <div className="proto-grid">
-            {t.agentHub.endpoints.map((ep) => (
-              <a key={ep.path} href={ep.path} className="proto-card" target="_blank" rel="noreferrer">
-                <span className="proto-path">{ep.path} ↗</span>
-                <p>{ep.desc}</p>
-              </a>
-            ))}
-          </div>
-
-          <div className="neg-bar">
-            <span>{t.agentHub.contentNegNote}</span>
-            <button
-              type="button"
-              className={`copy-btn ${copiedKey === 'neg-curl' ? 'copied' : ''}`}
-              onClick={() =>
-                copyText('neg-curl', `curl -s -H "Accept: text/markdown" ${SITE_URL}/`)
-              }
-            >
-              {copiedKey === 'neg-curl' ? t.hero.copied : t.hero.copy}
-            </button>
-          </div>
-
-          <div className="mcp-box">
-            <button
-              type="button"
-              className="mcp-toggle"
-              aria-expanded={mcpOpen}
-              onClick={() => setMcpOpen((v) => !v)}
-            >
-              <span>{mcpOpen ? t.agentHub.mcpToggleHide : t.agentHub.mcpToggleShow}</span>
-              <span>{mcpOpen ? '−' : '+'}</span>
-            </button>
-
-            {mcpOpen && (
-              <div className="mcp-body">
-                <h4>{t.agentHub.mcpTitle}</h4>
-                <p>{t.agentHub.mcpDesc}</p>
-                <div className="code-surface">
-                  <pre>{MCP_SNIPPET}</pre>
                   <button
                     type="button"
-                    className={`copy-btn ${copiedKey === 'mcp-json' ? 'copied' : ''}`}
-                    onClick={() => copyText('mcp-json', MCP_SNIPPET)}
+                    className={`apple-btn ${copiedKey === `out-${outTab}` ? 'copied' : ''}`}
+                    style={{ padding: '6px 14px', fontSize: 12.5 }}
+                    onClick={() => copyText(`out-${outTab}`, generated[outTab])}
                   >
-                    {copiedKey === 'mcp-json' ? t.hero.copied : t.hero.copy}
+                    {copiedKey === `out-${outTab}` ? t.hero.copied : t.hero.copy}
                   </button>
                 </div>
-                <div className="tools-list">
-                  <span style={{ fontSize: 12, color: 'var(--text-muted)', alignSelf: 'center', marginRight: 4 }}>
-                    {t.agentHub.mcpToolsLabel}
-                  </span>
-                  {MCP_TOOLS.map((tool) => (
-                    <span key={tool} className="tool-chip">
-                      {tool}
-                    </span>
-                  ))}
+
+                <pre
+                  key={`${outTab}-${kind}-${locale}`}
+                  className={`output-code ${outTab === 'prompt' ? 'is-prompt' : ''}`}
+                >
+                  {generated[outTab]}
+                </pre>
+                <p className="output-caption">{t.builder.outCaption[outTab]}</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* ACT 4: COMPACT AGENT PROTOCOL STRIP + OPTIONAL MCP DRAWER */}
+        <section className="band-tinted specs-band">
+          <div className="wrap">
+            <div className="specs-row">
+              <div className="specs-links">
+                <span className="specs-title">{t.specs.title}</span>
+                {['/install.md', '/install.sh', '/SKILL.md', '/llms.txt', '/llms-full.txt'].map((p) => (
+                  <a key={p} href={p} className="spec-chip" target="_blank" rel="noreferrer">
+                    {p}
+                  </a>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                className="mcp-trigger"
+                aria-expanded={mcpOpen}
+                onClick={() => setMcpOpen((v) => !v)}
+              >
+                <span>{t.specs.mcpButton}</span>
+                <span style={{ display: 'inline-block', transform: mcpOpen ? 'rotate(180deg)' : 'none', transition: 'transform 0.25s ease' }}>
+                  ▾
+                </span>
+              </button>
+            </div>
+
+            <div className={`mcp-drawer ${mcpOpen ? 'open' : ''}`}>
+              <div className="mcp-drawer-inner">
+                <div className="mcp-panel">
+                  <div>
+                    <p>{t.specs.mcpDesc}</p>
+                    <pre className="mcp-pre">{MCP_SNIPPET}</pre>
+                  </div>
+                  <button
+                    type="button"
+                    className={`apple-btn ${copiedKey === 'mcp' ? 'copied' : ''}`}
+                    onClick={() => copyText('mcp', MCP_SNIPPET)}
+                  >
+                    {copiedKey === 'mcp' ? t.hero.copied : t.hero.copy}
+                  </button>
                 </div>
               </div>
-            )}
+            </div>
+
+            <div className="specs-meta">
+              {t.specs.negotiationHint} ·{' '}
+              <span style={{ fontFamily: 'var(--font-mono)' }}>
+                curl -s -H &quot;Accept: text/markdown&quot; {SITE_URL}/
+              </span>
+            </div>
           </div>
         </section>
       </main>
 
-      <footer className="site-footer">
-        <div className="container footer-inner">
-          <div>
-            <div>{t.footer.tagline}</div>
-            <div style={{ marginTop: 4 }}>{t.footer.license}</div>
-          </div>
-          <div className="footer-links">
-            <a href={REPO_URL} target="_blank" rel="noreferrer">
-              GitHub
-            </a>
-            <a href="/llms.txt">llms.txt</a>
-            <a href="/install.md">install.md</a>
-            <a href="/install.sh">install.sh</a>
-            <a href="/SKILL.md">SKILL.md</a>
-          </div>
+      <footer className="band-tinted quiet-footer">
+        <div className="wrap footer-row">
+          <span>{t.footer.copyright}</span>
+          <a href={REPO_URL} target="_blank" rel="noreferrer">
+            github.com/Xeonice/mac-host-monitor ↗
+          </a>
         </div>
       </footer>
     </>
