@@ -39,6 +39,15 @@ import { getBuildMeta } from './version.js';
 const execFileAsync = promisify(execFile);
 export const NODE_AGENT_LABEL = 'local.monitor.node';
 
+function shouldSkipLaunchd(explicitSkip?: boolean): boolean {
+  if (explicitSkip) return true;
+  if (process.env.MHM_SKIP_LAUNCHD === '1' || process.env.MHM_SKIP_LAUNCHD === 'true') {
+    return true;
+  }
+  const defaultCfgDir = path.resolve(path.join(os.homedir(), '.config/macmini-monitor'));
+  return path.resolve(CONFIG_DIR) !== defaultCfgDir;
+}
+
 function xmlEscape(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
@@ -247,7 +256,7 @@ export async function renderNodeVectorConfig(cfg: NodeRoleConfig, reload = true)
   }
   fs.writeFileSync(mainYaml, renderNodeVectorYaml(cfg), { mode: 0o600, encoding: 'utf-8' });
 
-  if (!reload) return true;
+  if (!reload || shouldSkipLaunchd()) return true;
 
   const logDir = path.join(os.homedir(), 'Library/Logs/macmini-monitor');
   const laDir = path.join(os.homedir(), 'Library/LaunchAgents');
@@ -471,7 +480,7 @@ export async function joinHub(opts: {
 
   let nodePlist = '';
   let vectorConfigured = false;
-  if (!opts.skipLaunchd) {
+  if (!shouldSkipLaunchd(opts.skipLaunchd)) {
     if (!opts.keepLocalWeb) {
       for (const lbl of [
         'local.monitor.web',
@@ -501,7 +510,7 @@ export async function joinHub(opts: {
 
 export async function leaveHub(opts: { skipLaunchd?: boolean } = {}) {
   const prev = loadNodeConfig();
-  if (!opts.skipLaunchd) {
+  if (!shouldSkipLaunchd(opts.skipLaunchd)) {
     await bootoutLabel(NODE_AGENT_LABEL);
     const plistPath = path.join(os.homedir(), 'Library/LaunchAgents', `${NODE_AGENT_LABEL}.plist`);
     try {
@@ -683,8 +692,7 @@ export async function runNodeAgent(): Promise<void> {
           const newToken = String(p.newToken || '').trim();
           if (!newToken) throw new Error('newToken required');
           const nextCfg = { ...cfg!, nodeToken: newToken };
-          const reloadVector =
-            process.env.MHM_SKIP_LAUNCHD !== '1' && process.env.MHM_SKIP_LAUNCHD !== 'true';
+          const reloadVector = !shouldSkipLaunchd();
           result = { rotated: true };
           afterAck = () => {
             // Delay briefly after RPC ACK so Hub commits nextHash in SQLite before we switch tokens.
@@ -700,8 +708,9 @@ export async function runNodeAgent(): Promise<void> {
         case 'unpair': {
           result = { unpaired: true };
           stopped = true;
+          const skipLaunchd = shouldSkipLaunchd();
           setTimeout(() => {
-            void leaveHub().finally(() => process.exit(0));
+            void leaveHub({ skipLaunchd }).finally(() => process.exit(0));
           }, 400);
           break;
         }

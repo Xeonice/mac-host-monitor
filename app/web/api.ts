@@ -116,8 +116,11 @@ export const api = {
     getJson<{ host: string; containers: ContainerRow[]; processes: HostProcessRow[] }>(
       `/api/containers?host=${encodeURIComponent(host)}`,
     ),
-  getLogServices: (since = '24h') =>
-    getJson<{ services: LogServiceStat[] }>(`/api/logs/services?since=${encodeURIComponent(since)}`),
+  getLogServices: (since = '24h', host = 'all') => {
+    const qs = new URLSearchParams({ since });
+    if (host && host !== 'all') qs.set('host', host);
+    return getJson<{ services: LogServiceStat[] }>(`/api/logs/services?${qs.toString()}`);
+  },
   getLogHosts: (since = '24h') =>
     getJson<{ hosts: LogHostStat[] }>(`/api/logs/hosts?since=${encodeURIComponent(since)}`),
   queryLogs: (params: {

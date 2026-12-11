@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DATA_DIR } from './env.js';
 
-export const APP_VERSION = '1.3.1';
+export const APP_VERSION = '1.3.2';
 export const REPO_OWNER = 'Xeonice';
 export const REPO_NAME = 'mac-host-monitor';
 export const REPO_SLUG = `${REPO_OWNER}/${REPO_NAME}`;

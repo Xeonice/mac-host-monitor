@@ -173,7 +173,7 @@ export interface AppMessages {
   };
   logs: {
     title: string;
-    sub: (total: string, svcCount: number) => string;
+    sub: (total: string, svcCount: number, sinceLabel: string) => string;
     liveTailOn: string;
     liveTailOff: string;
     openVmui: string;
@@ -195,6 +195,9 @@ export interface AppMessages {
     searching: string;
     search: string;
     empty: string;
+    expand24h: string;
+    expand7d: string;
+    resetFilters: string;
     queryFailed: string;
   };
   alerts: {
@@ -588,7 +591,7 @@ const MESSAGES: Record<Locale, AppMessages> = {
     },
     logs: {
       title: '统一日志检索',
-      sub: (total, svcCount) => `直连本机 VictoriaLogs（24h 已采集 ${total} 条 · 覆盖 ${svcCount} 个服务 · 保留 14 天）`,
+      sub: (total, svcCount, sinceLabel) => `直连本机 VictoriaLogs（${sinceLabel} 已采集 ${total} 条 · 覆盖 ${svcCount} 个服务 · 保留 14 天）`,
       liveTailOn: 'Live Tail：开',
       liveTailOff: 'Live Tail：关',
       openVmui: '原版 vmui ↗',
@@ -610,6 +613,9 @@ const MESSAGES: Record<Locale, AppMessages> = {
       searching: '查询中…',
       search: '检索',
       empty: '当前时间范围与条件下无匹配日志',
+      expand24h: '查看最近 24 小时',
+      expand7d: '查看最近 7 天',
+      resetFilters: '重置筛选条件',
       queryFailed: '日志查询失败',
     },
     alerts: {
@@ -1014,7 +1020,7 @@ const MESSAGES: Record<Locale, AppMessages> = {
     },
     logs: {
       title: 'Unified Logs',
-      sub: (total, svcCount) => `Connected to local VictoriaLogs (${total} entries in 24h · ${svcCount} services · 14d retention)`,
+      sub: (total, svcCount, sinceLabel) => `Connected to local VictoriaLogs (${sinceLabel}: ${total} entries · ${svcCount} services · 14d retention)`,
       liveTailOn: 'Live Tail: On',
       liveTailOff: 'Live Tail: Off',
       openVmui: 'Open vmui ↗',
@@ -1036,6 +1042,9 @@ const MESSAGES: Record<Locale, AppMessages> = {
       searching: 'Querying…',
       search: 'Query',
       empty: 'No matching logs for the selected time range and filters',
+      expand24h: 'Expand to 24h',
+      expand7d: 'Expand to 7d',
+      resetFilters: 'Reset filters',
       queryFailed: 'Log query failed',
     },
     alerts: {
@@ -1440,7 +1449,7 @@ const MESSAGES: Record<Locale, AppMessages> = {
     },
     logs: {
       title: '統合ログ検索',
-      sub: (total, svcCount) => `ローカル VictoriaLogs 直結（24h 収集 ${total} 件 · ${svcCount} サービス · 14 日保持）`,
+      sub: (total, svcCount, sinceLabel) => `ローカル VictoriaLogs 直結（${sinceLabel} 収集 ${total} 件 · ${svcCount} サービス · 14 日保持）`,
       liveTailOn: 'Live Tail：オン',
       liveTailOff: 'Live Tail：オフ',
       openVmui: 'vmui を開く ↗',
@@ -1462,6 +1471,9 @@ const MESSAGES: Record<Locale, AppMessages> = {
       searching: '検索中…',
       search: '検索',
       empty: '指定条件に一致するログがありません',
+      expand24h: '直近 24 時間に拡大',
+      expand7d: '直近 7 日間に拡大',
+      resetFilters: '条件をリセット',
       queryFailed: 'ログ検索に失敗しました',
     },
     alerts: {

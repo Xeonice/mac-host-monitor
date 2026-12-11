@@ -433,14 +433,15 @@ render_initial_vector_config() {
   local src="$1"
   local dst="$2"
   local docker_sock="${3:-}"
-  python3 - "$src" "$dst" "$HOME" "$docker_sock" <<'PY'
+  local local_host_name="${4:-$(detect_local_host_name)}"
+  python3 - "$src" "$dst" "$HOME" "$docker_sock" "$local_host_name" <<'PY'
 import sys, re
 
-src, dst, home, sock = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+src, dst, home, sock, host_name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 with open(src, "r", encoding="utf-8") as f:
     text = f.read()
 
-text = text.replace("${HOME}", home)
+text = text.replace("${HOME}", home).replace("${LOCAL_HOST_NAME}", host_name)
 if sock:
     text = text.replace("${DOCKER_HOST}", f"unix://{sock}")
 else:
@@ -854,7 +855,7 @@ cmd_install() {
   docker_sock="$(detect_docker_socket || true)"
 
   if [[ "$reset_cfg" == "true" || ! -f "$CONFIG_DIR/vector.yaml" ]]; then
-    render_initial_vector_config "$REPO_DIR/config/vector.yaml" "$CONFIG_DIR/vector.yaml" "$docker_sock"
+    render_initial_vector_config "$REPO_DIR/config/vector.yaml" "$CONFIG_DIR/vector.yaml" "$docker_sock" "$(detect_local_host_name)"
     echo "[OK] 已生成 $CONFIG_DIR/vector.yaml${docker_sock:+（检测到容器 Socket: $docker_sock）}"
   else
     echo "[KEEP] 保留已有 $CONFIG_DIR/vector.yaml（如需恢复模板可传 --reset-config）"

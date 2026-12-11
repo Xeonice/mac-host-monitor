@@ -281,6 +281,10 @@ export const MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         since: { type: 'string', default: '24h', description: 'Lookback duration such as 1h, 6h, 24h, 7d.' },
+        host: {
+          type: 'string',
+          description: 'Optional host name filter to scope listed services to a single Mac.',
+        },
       },
       additionalProperties: false,
     },
@@ -826,8 +830,13 @@ export async function handleMcpToolCall(
 
     case 'list_log_services': {
       const since = String(args.since || '24h');
-      const [services, hosts] = await Promise.all([listLogServices(since), listLogHosts(since)]);
-      return { since, hosts, services };
+      const hostFilter = typeof args.host === 'string' && args.host.trim() ? args.host.trim() : undefined;
+      const knownHosts = (await getManagedHostsAsync().catch(() => [])).map((h) => h.name);
+      const [services, hosts] = await Promise.all([
+        listLogServices(since, hostFilter),
+        listLogHosts(since, knownHosts),
+      ]);
+      return { since, host: hostFilter || 'all', hosts, services };
     }
 
     case 'query_logs':

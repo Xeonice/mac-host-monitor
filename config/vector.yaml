@@ -40,6 +40,7 @@ transforms:
       - filter_docker
     source: |
       .source_type = "docker"
+      .host = "${LOCAL_HOST_NAME}"
       cname = string(.container_name) ?? "unknown"
       labels = object(.label) ?? {}
 
@@ -89,6 +90,7 @@ transforms:
       - host_logs
     source: |
       .source_type = "host"
+      .host = "${LOCAL_HOST_NAME}"
       filepath = string(.file) ?? "unknown"
       fname = replace(filepath, r'^.*/', "")
       # 约定目录 ~/logs/<service-name>/*.log 自动按子目录名打 service 标签
@@ -118,7 +120,7 @@ sinks:
     inputs:
       - normalize_docker
       - normalize_host
-    uri: "http://127.0.0.1:9428/insert/jsonline?_stream_fields=source_type,service&_msg_field=message&_time_field=timestamp"
+    uri: "http://127.0.0.1:9428/insert/jsonline?_stream_fields=host,source_type,service&_msg_field=message&_time_field=timestamp"
     compression: gzip
     encoding:
       codec: json

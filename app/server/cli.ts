@@ -562,8 +562,9 @@ async function main() {
 
   if (cmd === 'log-services') {
     const since = getFlag(parsed, 'since') || '24h';
-    const [services, hosts] = await Promise.all([listLogServices(since), listLogHosts(since)]);
-    out({ since, hosts, services }, asJson, () => {
+    const host = getFlag(parsed, 'host');
+    const [services, hosts] = await Promise.all([listLogServices(since, host), listLogHosts(since)]);
+    out({ since, host: host || 'all', hosts, services }, asJson, () => {
       console.log(`Indexed Log Hosts (${since}): ${hosts.map((h) => `${h.host}(${h.count})`).join(', ') || 'none'}`);
       console.log(`Indexed Log Services (${services.length}):`);
       for (const s of services) {

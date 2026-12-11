@@ -646,7 +646,13 @@ export const App: React.FC = () => {
             </span>
           </button>
 
-          <button className={`nav-item ${tab === 'logs' ? 'active' : ''}`} onClick={() => setTab('logs')}>
+          <button
+            className={`nav-item ${tab === 'logs' ? 'active' : ''}`}
+            onClick={() => {
+              setLogTargetService('all');
+              setTab('logs');
+            }}
+          >
             <span className="nav-left">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
                 <path d="M4 6h16M4 12h12M4 18h8" />
@@ -829,7 +835,13 @@ export const App: React.FC = () => {
 
           {tab === 'containers' && <ContainersView host={selectedHost} onJumpLogs={jumpToLogs} />}
 
-          {tab === 'logs' && <LogsView initialService={logTargetService} />}
+          {tab === 'logs' && (
+            <LogsView
+              initialService={logTargetService}
+              selectedHost={selectedHost}
+              managedHosts={hosts}
+            />
+          )}
 
           {tab === 'alerts' && <AlertsView onToast={showToast} />}
         </div>
@@ -861,7 +873,14 @@ export const App: React.FC = () => {
           <span>{t.sidebar.containersShort}</span>
         </button>
 
-        <button type="button" className={`m-tab ${tab === 'logs' ? 'active' : ''}`} onClick={() => setTab('logs')}>
+        <button
+          type="button"
+          className={`m-tab ${tab === 'logs' ? 'active' : ''}`}
+          onClick={() => {
+            setLogTargetService('all');
+            setTab('logs');
+          }}
+        >
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round">
             <path d="M4 6h16M4 12h12M4 18h8" />
           </svg>

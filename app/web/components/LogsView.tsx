@@ -1,29 +1,40 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
-import type { LogEntry, LogHostStat, LogServiceStat } from '../types';
+import type { HostSummary, LogEntry, LogHostStat, LogServiceStat } from '../types';
 import { MacSelect, type MacSelectOption } from './MacSelect';
 
 interface LogsViewProps {
   initialService: string;
+  selectedHost?: string;
+  managedHosts?: HostSummary[];
 }
 
-export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
+export const LogsView: React.FC<LogsViewProps> = ({
+  initialService,
+  selectedHost = '',
+  managedHosts = [],
+}) => {
   const { t } = useI18n();
   const lv = t.logs;
 
   const [hosts, setHosts] = useState<LogHostStat[]>([]);
-  const [host, setHost] = useState('all');
+  const [host, setHost] = useState(() => selectedHost || 'all');
   const [services, setServices] = useState<LogServiceStat[]>([]);
   const [service, setService] = useState(initialService || 'all');
   const [level, setLevel] = useState('all');
   const [since, setSince] = useState('1h');
   const [q, setQ] = useState('');
+  const [queryNonce, setQueryNonce] = useState(0);
   const [entries, setEntries] = useState<LogEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [liveTail, setLiveTail] = useState(false);
   const esRef = useRef<EventSource | null>(null);
+  const prevSelectedHostRef = useRef(selectedHost);
+  const userPickedSinceRef = useRef(false);
+  const querySeqRef = useRef(0);
+  const skipFetchOnceRef = useRef('');
 
   const fmtLogTs = (ts: string): string => {
     const d = new Date(ts);
@@ -36,26 +47,104 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
   }, [initialService]);
 
   useEffect(() => {
-    void api.getLogServices('24h').then((r) => setServices(r.services)).catch(() => {});
-    void api.getLogHosts('24h').then((r) => setHosts(r.hosts)).catch(() => {});
-  }, []);
+    if (selectedHost && selectedHost !== prevSelectedHostRef.current) {
+      prevSelectedHostRef.current = selectedHost;
+      setHost(selectedHost);
+      setService('all');
+      userPickedSinceRef.current = false;
+    } else if (selectedHost) {
+      prevSelectedHostRef.current = selectedHost;
+    }
+  }, [selectedHost]);
+
+  const handleHostChange = (nextHost: string) => {
+    setHost(nextHost);
+    setService('all');
+    userPickedSinceRef.current = false;
+  };
+
+  const handleSinceChange = (nextSince: string) => {
+    userPickedSinceRef.current = true;
+    setSince(nextSince);
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getLogHosts(since)
+      .then((r) => {
+        if (!cancelled) setHosts(r.hosts);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [since]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getLogServices(since, host)
+      .then((r) => {
+        if (!cancelled) setServices(r.services);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [since, host]);
 
   const fetchLogs = async () => {
+    const seq = ++querySeqRef.current;
     setLoading(true);
     setError('');
     try {
       const res = await api.queryLogs({ host, service, level, q, since, limit: 150 });
+      if (seq !== querySeqRef.current) return;
+
+      if (
+        res.entries.length === 0 &&
+        !userPickedSinceRef.current &&
+        since === '1h' &&
+        host !== 'all' &&
+        service === 'all' &&
+        level === 'all' &&
+        !q.trim()
+      ) {
+        for (const widerSince of ['24h', '7d'] as const) {
+          const wider = await api.queryLogs({ host, service, level, q, since: widerSince, limit: 150 });
+          if (seq !== querySeqRef.current) return;
+          if (wider.entries.length > 0) {
+            userPickedSinceRef.current = true;
+            skipFetchOnceRef.current = `${host}|${service}|${level}|${widerSince}`;
+            setEntries(wider.entries);
+            setSince(widerSince);
+            return;
+          }
+        }
+      }
+
       setEntries(res.entries);
     } catch (e: any) {
-      setError(e?.message || lv.queryFailed);
+      if (seq === querySeqRef.current) {
+        setError(e?.message || lv.queryFailed);
+      }
     } finally {
-      setLoading(false);
+      if (seq === querySeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    const key = `${host}|${service}|${level}|${since}`;
+    if (skipFetchOnceRef.current === key) {
+      skipFetchOnceRef.current = '';
+      return;
+    }
     void fetchLogs();
-  }, [host, service, level, since]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [host, service, level, since, queryNonce]);
 
   useEffect(() => {
     if (esRef.current) {
@@ -83,6 +172,21 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
       esRef.current = null;
     };
   }, [liveTail, host, service, level, q]);
+
+  const mergedHosts = useMemo<LogHostStat[]>(() => {
+    const out = [...hosts];
+    const seen = new Set(out.map((h) => h.host.toLowerCase()));
+    for (const mh of managedHosts) {
+      if (mh.name && !seen.has(mh.name.toLowerCase())) {
+        seen.add(mh.name.toLowerCase());
+        out.push({ host: mh.name, count: 0 });
+      }
+    }
+    if (host !== 'all' && !seen.has(host.toLowerCase())) {
+      out.push({ host, count: 0 });
+    }
+    return out;
+  }, [hosts, managedHosts, host]);
 
   const totalCount = services.reduce((s, x) => s + x.count, 0);
 
@@ -116,10 +220,10 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
 
   const hostOptions = useMemo<MacSelectOption[]>(() => {
     return [
-      { value: 'all', label: lv.allHosts(hosts.length) },
-      ...hosts.map((h) => ({ value: h.host, label: h.host, meta: h.count.toLocaleString() })),
+      { value: 'all', label: lv.allHosts(mergedHosts.length) },
+      ...mergedHosts.map((h) => ({ value: h.host, label: h.host, meta: h.count.toLocaleString() })),
     ];
-  }, [hosts, lv]);
+  }, [mergedHosts, lv]);
 
   const levelOptions = useMemo<MacSelectOption[]>(
     () => [
@@ -142,12 +246,15 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
     [lv],
   );
 
+  const sinceLabel = sinceOptions.find((o) => o.value === since)?.label || since;
+  const hasActiveFilter = service !== 'all' || level !== 'all' || Boolean(q.trim());
+
   return (
     <div className="pane-page">
       <div className="toolbar">
         <div>
           <div className="page-title">{lv.title}</div>
-          <div className="page-sub tnum">{lv.sub(totalCount.toLocaleString(), services.length)}</div>
+          <div className="page-sub tnum">{lv.sub(totalCount.toLocaleString(), services.length, sinceLabel)}</div>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <button
@@ -171,12 +278,12 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
           void fetchLogs();
         }}
       >
-        {hosts.length > 1 && (
+        {mergedHosts.length > 1 && (
           <MacSelect
             ariaLabel={lv.ariaHost}
             value={host}
             options={hostOptions}
-            onChange={setHost}
+            onChange={handleHostChange}
             minWidth={144}
             menuMinWidth={210}
           />
@@ -204,7 +311,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
           ariaLabel={lv.ariaSince}
           value={since}
           options={sinceOptions}
-          onChange={setSince}
+          onChange={handleSinceChange}
           minWidth={118}
           menuMinWidth={146}
         />
@@ -246,13 +353,42 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
       <div className="log-list">
         {entries.length === 0 ? (
           <div style={{ padding: 28, textAlign: 'center', color: 'var(--w-text-3)' }}>
-            {loading ? lv.searching : lv.empty}
+            <div>{loading ? lv.searching : lv.empty}</div>
+            {!loading && (since === '15m' || since === '1h' || since === '6h' || since === '24h' || hasActiveFilter) && (
+              <div style={{ display: 'flex', justifyContent: 'center', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
+                {(since === '15m' || since === '1h' || since === '6h') && (
+                  <button type="button" className="btn" onClick={() => handleSinceChange('24h')}>
+                    {lv.expand24h}
+                  </button>
+                )}
+                {since === '24h' && (
+                  <button type="button" className="btn" onClick={() => handleSinceChange('7d')}>
+                    {lv.expand7d}
+                  </button>
+                )}
+                {hasActiveFilter && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      setService('all');
+                      setLevel('all');
+                      setQ('');
+                      setQueryNonce((n) => n + 1);
+                    }}
+                  >
+                    {lv.resetFilters}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         ) : (
           entries.map((r, i) => {
             const isErr = /error|fatal|crit|panic/i.test(r.level);
             const isWarn = /warn/i.test(r.level);
             const col = isErr ? 'var(--w-red)' : isWarn ? 'var(--w-orange)' : 'var(--w-text-2)';
+            const showHostPrefix = host === 'all' && mergedHosts.length > 1 && Boolean(r.host);
             return (
               <div className="log-r" key={`${r.ts}_${i}`}>
                 <span className="l-ts" style={{ color: 'var(--w-text-3)' }}>{fmtLogTs(r.ts)}</span>
@@ -260,8 +396,9 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
                 <span
                   className="l-svc"
                   style={{ color: 'var(--w-text-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                  title={`${r.source_type} / ${r.service}`}
+                  title={`${r.host ? `${r.host} · ` : ''}${r.source_type} / ${r.service}`}
                 >
+                  {showHostPrefix && <span style={{ color: 'var(--w-text-3)' }}>{r.host}/</span>}
                   {r.service}
                 </span>
                 <span className="l-msg" style={{ wordBreak: 'break-word' }}>{r.msg}</span>

@@ -31,7 +31,7 @@ import {
   type ServiceDef,
 } from './probes.js';
 import { discoverLocalServices, getNodeOnboardingInfo } from './discovery.js';
-import { getVictoriaLogsTailUrl, listLogHosts, listLogServices, normalizeLevel, queryLogs } from './logs.js';
+import { getVictoriaLogsTailUrl, listLogHosts, listLogServices, normalizeLevel, normalizeLogHost, queryLogs } from './logs.js';
 import {
   dispatchNotification,
   evaluateHardwareAlerts,
@@ -1018,13 +1018,15 @@ app.get('/api/containers', (c) => {
 
 app.get('/api/logs/services', async (c) => {
   const since = c.req.query('since') || '24h';
-  const services = await listLogServices(since);
+  const host = c.req.query('host') || 'all';
+  const services = await listLogServices(since, host);
   return c.json({ services });
 });
 
 app.get('/api/logs/hosts', async (c) => {
   const since = c.req.query('since') || '24h';
-  const hosts = await listLogHosts(since);
+  const knownHosts = nodeRegistry.listManagedHosts().map((h) => h.name);
+  const hosts = await listLogHosts(since, knownHosts);
   return c.json({ hosts });
 });
 
@@ -1082,7 +1084,7 @@ app.get('/api/logs/tail', (c) => {
                 level: normalizeLevel(obj.level),
                 service: String(obj.service || 'unknown'),
                 source_type: String(obj.source_type || 'host'),
-                host: String(obj.host || ''),
+                host: normalizeLogHost(String(obj.host || '')),
                 msg: String(obj._msg || ''),
               }),
             });
