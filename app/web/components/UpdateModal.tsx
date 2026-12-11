@@ -150,6 +150,7 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
 
   const releaseUrl = job?.releaseUrl || latest?.htmlUrl || versionInfo?.releasesUrl || '#';
   const releaseNotes = latest?.notes?.length ? latest.notes : u.notesFallback;
+  const latestViewNotes = latest?.notes?.length ? latest.notes : u.notesLatest;
   const stepIdx = phaseToStepIndex(job?.phase, reconnecting);
   const progress = mode === 'completed' ? 100 : reconnecting ? Math.max(job?.progress ?? 88, 90) : job?.progress ?? 10;
   const lastLog = reconnecting
@@ -358,14 +359,16 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
                 <div className="upd-notes-hdr">
                   <span>{u.whatsNew}</span>
                   <span className="mono">
-                    {currentTag}
-                    {versionInfo?.current.commit && versionInfo.current.commit !== 'unknown'
+                    {latest?.tag || currentTag}
+                    {versionInfo?.current.commit &&
+                    versionInfo.current.commit !== 'unknown' &&
+                    (!latest || latest.tag === currentTag)
                       ? ` · ${versionInfo.current.commit}`
                       : ''}
                   </span>
                 </div>
                 <ul className="upd-notes-list">
-                  {u.notesLatest.map((line, i) => (
+                  {latestViewNotes.map((line, i) => (
                     <li key={i}>{line}</li>
                   ))}
                 </ul>

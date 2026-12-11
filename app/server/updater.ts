@@ -22,7 +22,7 @@ import {
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-const RELEASE_CACHE_TTL_MS = 6 * 3600 * 1000;
+const RELEASE_CACHE_TTL_MS = 60 * 60 * 1000;
 const UPDATER_LABEL = 'local.monitor.updater';
 const WEB_LABEL = 'local.monitor.web';
 const WEB_PORT = Number(process.env.PORT || 8095);
@@ -228,8 +228,8 @@ function extractReleaseNotes(body: string): string[] {
       .replace(/\s+by\s+@[\w-]+\s+in\s+https?:\/\/\S+$/i, '')
       .trim();
     if (!cleaned || cleaned.length < 3) continue;
-    bullets.push(cleaned.slice(0, 140));
-    if (bullets.length >= 6) break;
+    bullets.push(cleaned.slice(0, 220));
+    if (bullets.length >= 10) break;
   }
   return bullets;
 }

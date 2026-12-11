@@ -1924,6 +1924,9 @@ html.dark .upd-modal {
   gap: 5px;
   font-size: 12px;
   color: var(--w-text);
+  max-height: 188px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .upd-notes-list li {
   display: flex;
