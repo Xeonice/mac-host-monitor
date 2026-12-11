@@ -758,9 +758,9 @@ export const COPY: Record<Locale, SiteCopy> = {
       dark: 'ダーク',
     },
     hero: {
-      h1a: 'オープンソース Mac ホスト＆サービス監視。',
-      h1b: 'AI Agent へのワンクリック導入・管理にも対応。',
-      sub: 'ハードウェア計測、多層探活、コンテナ、ローカルログ、Telegram 通知をネイティブ macOS パネルに集約。',
+      h1a: 'オープンソースの Mac 監視。',
+      h1b: 'AI Agent での導入・管理にも対応。',
+      sub: 'ハードウェア計測・サービス監視・コンテナ・ログ・Telegram 通知をひとつに。',
       ctaPrimary: 'AI Agent 導入指示をコピー',
       ctaSecondary: '監視タスクを作成 ›',
       tabAgent: 'Agent',
@@ -771,8 +771,8 @@ export const COPY: Record<Locale, SiteCopy> = {
       copied: 'コピー済 ✓',
     },
     act2: {
-      h2Line1: 'ハードウェア、サービス、コンテナ、ログ、通知。',
-      h2Line2: '一画面に集約。',
+      h2Line1: '計測、監視、コンテナ、ログ、通知。',
+      h2Line2: 'すべてを一画面に。',
       lead: 'Beszel・VictoriaLogs・Vector・macmon をローカルで統合。クラウド課金なしで全データを手元に保持。',
       specs: [
         { val: '2s', lbl: 'Apple Silicon リアルタイム更新' },
@@ -786,7 +786,7 @@ export const COPY: Record<Locale, SiteCopy> = {
           desc: 'S/P コア周波数、4 分割ユニファイドメモリ圧迫、GPU/ANE 消費電力、19 箇所の温度、ファン回転数と I/O を可視化。',
         },
         {
-          title: '7 種の組合せ探活＆コンテナ一覧',
+          title: '7 種の監視とコンテナ一覧',
           desc: 'HTTP+JSON・TCP・Socket・Process・Launchd・Docker・K8s に対応。多列ソートから該当ログへワンクリック遷移。',
         },
         {
@@ -813,7 +813,7 @@ export const COPY: Record<Locale, SiteCopy> = {
         },
         {
           num: '03',
-          title: '探活検証＆ログ連携',
+          title: '監視検証＆ログ連携',
           desc: 'services.d/ を実疎通テスト付きで生成し、vector validate で安全反映。',
           cmd: '$ mhm service add --test',
         },
@@ -845,7 +845,7 @@ export const COPY: Record<Locale, SiteCopy> = {
       cols: [
         {
           title: 'コンテナラベル自動連携',
-          desc: 'monitor.enable=true を付与するだけで 30 秒以内に探活とログへ自動登録。',
+          desc: 'monitor.enable=true を付与するだけで 30 秒以内に監視とログへ自動登録。',
           code: 'monitor.enable=true',
         },
         {

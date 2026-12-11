@@ -32,6 +32,7 @@ body {
   --hairline-hi: rgba(0, 0, 0, 0.14);
   --blue: #0071e3;
   --blue-hover: #0077ed;
+  --blue-link: #0066cc;
   --rim: rgba(255, 255, 255, 0.92);
   --win-shadow: 0 38px 96px -24px rgba(0, 0, 0, 0.2), 0 4px 18px rgba(0, 0, 0, 0.06), 0 0 0 0.5px rgba(0, 0, 0, 0.09);
 
@@ -84,6 +85,7 @@ body {
   --text-3: #6e6e73;
   --hairline: rgba(255, 255, 255, 0.09);
   --hairline-hi: rgba(255, 255, 255, 0.17);
+  --blue-link: #2997ff;
   --rim: rgba(255, 255, 255, 0.32);
   --win-shadow: 0 46px 120px -24px rgba(0, 0, 0, 0.95), 0 0 0 1px rgba(255, 255, 255, 0.12);
 
@@ -247,12 +249,38 @@ body {
 
 .hero-h1 {
   margin: 0 auto 14px;
-  max-width: 960px;
+  max-width: 980px;
   font-size: clamp(32px, 4.4vw, 50px);
   font-weight: 600;
-  line-height: 1.09;
+  line-height: 1.1;
   letter-spacing: -0.036em;
   color: var(--text);
+  text-wrap: balance;
+}
+
+html[lang="ja"] .hero-h1 {
+  font-size: clamp(28px, 3.8vw, 46px);
+  letter-spacing: -0.025em;
+  line-height: 1.16;
+  word-break: auto-phrase;
+}
+
+html[lang="ja"] .hero-sub {
+  max-width: 720px;
+  word-break: auto-phrase;
+}
+
+html[lang="ja"] .a-h2 {
+  font-size: clamp(26px, 3.6vw, 42px);
+  letter-spacing: -0.025em;
+  word-break: auto-phrase;
+}
+
+html[lang="ja"] .apple-tile h3,
+html[lang="ja"] .apple-tile p,
+html[lang="ja"] .a-lead,
+html[lang="ja"] .clean-col p {
+  word-break: auto-phrase;
 }
 
 .site[data-mode="dark"] .hero-h1 {
@@ -271,11 +299,12 @@ body {
 
 .hero-sub {
   margin: 0 auto 24px;
-  max-width: 560px;
+  max-width: 620px;
   font-size: 16px;
-  line-height: 1.5;
+  line-height: 1.55;
   letter-spacing: -0.01em;
   color: var(--text-2);
+  text-wrap: balance;
 }
 
 .cta-row {
@@ -307,7 +336,7 @@ body {
 }
 
 .link-apple {
-  color: var(--blue);
+  color: var(--blue-link);
   font-size: 14.5px;
   font-weight: 400;
   text-decoration: none;
