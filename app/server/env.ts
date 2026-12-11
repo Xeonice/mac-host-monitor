@@ -7,6 +7,8 @@ export const CONFIG_DIR =
 
 export const SERVICES_D_DIR = path.join(CONFIG_DIR, 'services.d');
 
+export const VECTOR_D_DIR = path.join(CONFIG_DIR, 'vector.d');
+
 export const DATA_DIR =
   process.env.MONITOR_DATA_DIR || path.join(os.homedir(), '.local/share/macmini-monitor');
 

@@ -1,8 +1,11 @@
 # Mac Host Monitor
 
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE) [![Homepage](https://img.shields.io/badge/Homepage-hostmonitor.douglasdong.com-0071e3.svg)](https://hostmonitor.douglasdong.com)
 
-面向 **任意 macOS（Apple Silicon & Intel Mac 开箱即用，并可扩展监控 Linux / NAS / Windows 节点）** 的 Apple macOS 风格单入口一体化监控台，融合**硬件性能监控 + 核心服务分层探活 + 统一日志检索 + 独立双通道告警 + Cloudflare Zero Trust 公网安全访问**。
+面向 **任意 macOS（Apple Silicon & Intel Mac 开箱即用，并可扩展监控 Linux / NAS / Windows 节点）** 与 **AI Agent** 的 Apple macOS 风格单入口一体化监控台，融合**硬件性能监控 + 核心服务分层探活 + 统一日志检索 + 独立双通道告警 + Cloudflare Zero Trust 公网安全访问 + 本地确定性 `mhm` CLI / Agent Skill / 可选 stdio MCP**。
+
+- **官网与交互式任务生成器**：https://hostmonitor.douglasdong.com （中 / English / 日本語）
+- **AI Agent 协议端点**：[`/llms.txt`](https://hostmonitor.douglasdong.com/llms.txt) · [`/install.md`](https://hostmonitor.douglasdong.com/install.md) · [`/install.sh`](https://hostmonitor.douglasdong.com/install.sh) · [`/SKILL.md`](https://hostmonitor.douglasdong.com/SKILL.md)
 
 ---
 
@@ -24,6 +27,36 @@
 ---
 
 ## 快速开始（任意 Mac）
+
+### 方式 A：交给 AI Agent 一键安装与纳管（推荐）
+
+直接把下方指令发给 Claude Code / Codex / Cursor / Antigravity / Hermes：
+
+> 请阅读 `https://hostmonitor.douglasdong.com/install.md`，在这台 Mac 上安装并启动 Mac Host Monitor，执行 `mhm doctor --json` 验证通过后，运行 `mhm discover --unmonitored-only --json` 列出本机服务清单让我勾选需要监控的项目。
+
+如需长期让 Agent 托管添加监控项、接入日志与查报错，可安装标准 Skill：
+
+```bash
+npx skills add Xeonice/mac-host-monitor
+```
+
+### 方式 B：终端一键安装
+
+```bash
+curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash
+```
+
+安装完成后可直接使用全局 `mhm` CLI（全命令支持 `--json`，纯本机执行不冲突 Cloudflare Access；并内置 `mhm mcp` stdio MCP Server）：
+
+```bash
+mhm doctor --json
+mhm discover --unmonitored-only --json
+mhm service add --name "My API" --http "http://127.0.0.1:8080/health" --assert "status=ok" --test --json
+mhm log-source add --service my-api --path "~/logs/my-api/*.log" --json
+mhm logs --service my-api --level error --since 1h --json
+```
+
+### 方式 C：手动分步安装
 
 ### 1. 安装依赖
 

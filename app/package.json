@@ -9,7 +9,8 @@
     "dev:server": "tsx watch server/index.ts",
     "build:web": "vite build",
     "build:server": "esbuild server/index.ts --bundle --platform=node --format=esm --external:node:* --outfile=dist/server.mjs",
-    "build": "pnpm run build:web && pnpm run build:server",
+    "build:cli": "esbuild server/cli.ts --bundle --platform=node --format=esm --external:node:* --outfile=dist/mhm.mjs",
+    "build": "pnpm run build:web && pnpm run build:server && pnpm run build:cli",
     "start": "node dist/server.mjs",
     "typecheck": "tsc --noEmit"
   },

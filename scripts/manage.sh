@@ -537,12 +537,30 @@ PY
 }
 
 build_and_stage_app() {
-  echo ">>> 构建一体化监控前端与服务端..."
+  echo ">>> 构建一体化监控前端、服务端与 mhm CLI..."
   (cd "$REPO_DIR/app" && pnpm run build)
   rm -rf "$APP_RUNTIME_DIR/web"
   cp "$REPO_DIR/app/dist/server.mjs" "$APP_RUNTIME_DIR/server.mjs"
+  cp "$REPO_DIR/app/dist/mhm.mjs" "$APP_RUNTIME_DIR/mhm.mjs"
   cp -R "$REPO_DIR/app/dist/web" "$APP_RUNTIME_DIR/web"
+  install_mhm_wrapper
   echo "[OK] 已同步运行产物到 $APP_RUNTIME_DIR"
+}
+
+install_mhm_wrapper() {
+  local bin_dir=""
+  if [[ -d "${BREW_PREFIX}/bin" && -w "${BREW_PREFIX}/bin" ]]; then
+    bin_dir="${BREW_PREFIX}/bin"
+  else
+    bin_dir="$HOME/.local/bin"
+    mkdir -p "$bin_dir"
+  fi
+  cat > "${bin_dir}/mhm" <<EOF
+#!/usr/bin/env bash
+exec "${NODE_BIN_RESOLVED}" "${APP_RUNTIME_DIR}/mhm.mjs" "\$@"
+EOF
+  chmod 755 "${bin_dir}/mhm"
+  echo "[OK] 已安装全局 CLI 命令：${bin_dir}/mhm"
 }
 
 find_tailscale() {

@@ -1,0 +1,103 @@
+# Mac Host Monitor — Full Technical Reference for LLMs & Agents
+
+Homepage: https://hostmonitor.douglasdong.com
+Repository: https://github.com/Xeonice/mac-host-monitor
+License: GNU GPLv3
+
+## 1. Architecture Overview
+
+Mac Host Monitor runs natively on macOS (Apple Silicon & Intel) via user LaunchAgents (`~/Library/LaunchAgents/local.monitor.*.plist`):
+- `local.monitor.web` (port 8095): Unified Apple-style web dashboard + Hono API + SQLite (`node:sqlite`) + probe scheduler + Telegram alert engine + optional Cloudflare Access RS256 JWT verifier.
+- `local.monitor.beszel-hub` (port 8090): Multi-host hardware metrics storage & SSH agent collector.
+- `local.monitor.beszel-agent` (port 45876): Local host & container metrics exporter.
+- `local.monitor.victorialogs` (port 9428): Single-binary log database with LogsQL & vmui.
+- `local.monitor.vector`: Log collector watching Docker/K8s containers, `~/logs/<svc>/*.log`, and `~/.config/macmini-monitor/vector.d/*.yaml`.
+- `local.monitor.watchdog`: 120s self-monitoring watchdog with direct Telegram fallback.
+- `local.monitor.cloudflared` (optional): Remotely managed Cloudflare Tunnel for Zero Trust public access.
+
+All user configuration lives outside git in `~/.config/macmini-monitor/`:
+- `services.yaml` — Base service definitions
+- `services.d/*.yaml` — Hot-reloaded drop-in service definitions (managed by UI, `mhm`, or GitOps)
+- `vector.yaml` + `vector.d/*.yaml` — Log collection pipelines
+- `alerts.env` — Optional Telegram direct / webhook credentials (`chmod 600`)
+- `access.env` & `cloudflared.env` — Optional Cloudflare Access & Tunnel secrets (`chmod 600`)
+- `monitor.env` — Optional `LOCAL_HOST_NAME` override
+
+## 2. Complete `mhm` CLI Reference
+
+Every command supports `--json` for structured machine output.
+
+- `mhm doctor [--json]` — Inspect binaries, LaunchAgents, Docker socket, and HTTP health endpoints.
+- `mhm status [--json]` — Live read-only probe pass across all services + 24h uptime summary.
+- `mhm discover [--kind port|container|launchagent] [--unmonitored-only] [--json]` — Scan listening TCP ports, running Docker/K8s containers, and user LaunchAgents.
+- `mhm service list [--json]` — List active service definitions (`config` / `dropin`).
+- `mhm service test <probe flags | --file path.yaml> [--json]` — Dry-run composable probe without writing.
+- `mhm service add --name "<Name>" [--id <id>] [--group host|k8s|monitor] [--host local|<name>] [--log-service <svc>] [--force-direct-telegram] <probe flags> [--test] [--allow-unhealthy] [--json]` — Add/update drop-in service in `services.d/`.
+- `mhm service remove <id> [--json]` — Delete a drop-in service.
+- `mhm log-source list [--json]` — List `vector.d/` drop-ins and active 24h VictoriaLogs services/hosts.
+- `mhm log-source add --service <svc> --path "<glob>" [--no-reload] [--json]` — Generate `vector.d/cli-<svc>.yaml`, run `vector validate` (rollback on error), and reload Vector.
+- `mhm log-source remove <svc> [--no-reload] [--json]` — Remove `vector.d/cli-<svc>.yaml` and reload Vector.
+- `mhm logs [--service <svc>] [--host <host>] [--level all|error|warn|info|debug] [--q <query>] [--since 1h] [--limit 50] [--json]` — Query VictoriaLogs.
+- `mhm onboarding [--json]` — Output Beszel SSH public key, Hub IP, and VictoriaLogs push URI for adding Linux/NAS/Mac worker nodes.
+- `mhm mcp` — Run embedded local `stdio` MCP server.
+
+### Composable Probe Flags (`mhm service test` / `mhm service add`)
+- `--http <url>` (repeatable)
+- `--assert <path=value>` or `--assert <path>` (repeatable, applied to HTTP JSON response)
+- `--expect-status <code>`
+- `--tcp <host:port|port>` (repeatable)
+- `--unix-socket <path>` + optional `--socket-http-path <path>`
+- `--process <pattern>` + optional `--exact`
+- `--launchd <label>`
+- `--docker <container-name>`
+- `--k8s-pod <namespace/pod-prefix>`
+- `--severity <critical|warn>`
+
+## 3. Drop-In Service Schema (`~/.config/macmini-monitor/services.d/*.yaml`)
+
+```yaml
+id: order-api
+name: Order API
+host: local
+group: host # host | k8s | monitor
+type: composite
+log_service: order-api
+force_direct_telegram: false
+checks:
+  - type: http
+    label: Health API
+    url: http://127.0.0.1:8080/health
+    severity: critical
+    assert_json:
+      - path: status
+        equals: ok
+      - path: db.ready
+        equals: true
+  - type: tcp
+    label: Port 8080
+    host: 127.0.0.1
+    port: 8080
+    severity: critical
+```
+
+## 4. Zero-Config Container Auto-Discovery
+
+Docker Compose labels or Kubernetes Pod annotations scanned every 30s:
+- `monitor.enable: "true"`
+- `monitor.name: "Order Service"`
+- `monitor.group: "host"` (`host` | `k8s` | `monitor`)
+- `monitor.http: "http://127.0.0.1:8080/health"`
+- `monitor.tcp: "127.0.0.1:8080"`
+- `monitor.log_service: "order-service"`
+
+## 5. Embedded stdio MCP Server (`mhm mcp`)
+
+Tools exposed over JSON-RPC 2.0 stdio:
+1. `get_host_health` — Runs doctor + live service status summary.
+2. `discover_services` — Scans listening ports, containers, and LaunchAgents (`kind`, `unmonitored_only`).
+3. `list_services` — Lists all active service definitions.
+4. `test_service` — Dry-runs a composable probe definition.
+5. `add_service` — Verifies (by default) and saves a drop-in service into `services.d/`.
+6. `remove_service` — Removes a drop-in service by `id`.
+7. `add_log_source` — Registers a `vector.d/` log source, validates with Vector, and reloads Vector.
+8. `query_logs` — Searches local VictoriaLogs by service, host, level, time range, and query.

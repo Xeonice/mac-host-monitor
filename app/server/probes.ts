@@ -1134,6 +1134,44 @@ export async function testServiceDefinition(def: ServiceDef) {
   return runSingleProbe(def, ctx);
 }
 
+/** Read-only live probe pass for CLI/MCP (does not write SQLite or trigger alerts). */
+export async function probeAllReadOnly(): Promise<ServiceStatusSnapshot[]> {
+  const cfg = loadServicesConfig();
+  const ctx = await collectSharedBatch(cfg.services);
+  const existingIds = new Set(cfg.services.map((s) => s.id));
+  const autoDiscovered = discoverLabelServices(ctx, existingIds);
+  const allDefs = [...cfg.services, ...autoDiscovered];
+  const localHost = getLocalHostName();
+  const now = Date.now();
+
+  return Promise.all(
+    allDefs.map(async (def) => {
+      const res = await runSingleProbe(def, ctx);
+      const hostId = !def.host || def.host === 'local' ? localHost : def.host;
+      const { uptime24h, strip } = computeUptimeAndStrip(hostId, def.id);
+      const source = def._source || 'config';
+      return {
+        id: def.id,
+        badge: def.badge || '',
+        host: hostId,
+        group: def.group || 'host',
+        name: def.name,
+        status: res.status,
+        latencyMs: res.latencyMs,
+        summary: res.summary,
+        layers: res.layers,
+        logService: def.log_service || 'all',
+        forceDirectTelegram: Boolean(def.force_direct_telegram),
+        source,
+        editable: source === 'dropin',
+        checkedAt: now,
+        uptime24h,
+        strip,
+      } satisfies ServiceStatusSnapshot;
+    }),
+  );
+}
+
 class ProbeScheduler {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
