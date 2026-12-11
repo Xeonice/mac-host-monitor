@@ -19,7 +19,7 @@ services:
     beszel_url: http://127.0.0.1:8090/api/health
     victorialogs_url: http://127.0.0.1:9428/health
     beszel_agent_port: 45876
-    log_service: beszel-agent
+    log_service: all
 
   # ============== 通用组合探针示例（支持 http+JSON断言 / tcp / process / launchd / docker / k8s_pod / unix_socket） ==============
 

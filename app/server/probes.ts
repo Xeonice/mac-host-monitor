@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import yaml from 'js-yaml';
@@ -15,6 +16,8 @@ import {
   expandHome,
   findExecutable,
   getDefaultSearchPath,
+  isNodeMode,
+  loadNodeConfig,
   readEnvFile,
 } from './env.js';
 
@@ -1203,11 +1206,6 @@ async function runSingleProbe(
   }
 
   if (type === 'monitor_stack') {
-    const [bz, vl, ag] = await Promise.all([
-      checkHttp(def.beszel_url),
-      checkHttp(def.victorialogs_url),
-      checkTcp('127.0.0.1', Number(def.beszel_agent_port || 45876)),
-    ]);
     let vectorOk = false;
     try {
       const { stdout } = await execFileAsync('pgrep', ['-x', 'vector']);
@@ -1215,12 +1213,93 @@ async function runSingleProbe(
     } catch {
       vectorOk = false;
     }
-    const layers: ProbeLayer[] = [
-      { text: bz.ok ? 'Beszel :8090' : 'Beszel 离线', state: bz.ok ? 'ok' : 'down' },
-      { text: ag.ok ? 'Agent :45876' : 'Agent 离线', state: ag.ok ? 'ok' : 'down' },
+
+    if (isNodeMode()) {
+      const nodeCfg = loadNodeConfig();
+      const cfHeaders: Record<string, string> = {};
+      if (nodeCfg?.cfClientId && nodeCfg?.cfClientSecret) {
+        cfHeaders['CF-Access-Client-Id'] = nodeCfg.cfClientId;
+        cfHeaders['CF-Access-Client-Secret'] = nodeCfg.cfClientSecret;
+      }
+      const vectorInstalled = Boolean(findExecutable(['/opt/homebrew/bin/vector', '/usr/local/bin/vector']));
+      const hubPing = nodeCfg
+        ? await checkHttp(
+            `${nodeCfg.hubUrl}/api/node/ping`,
+            3500,
+            'GET',
+            Object.keys(cfHeaders).length ? cfHeaders : undefined,
+          )
+        : { ok: false, status: 0, ms: 0, text: '' };
+
+      let agentOk = process.argv.includes('node-agent');
+      if (!agentOk) {
+        try {
+          const { stdout } = await execFileAsync('pgrep', ['-f', 'mhm\\.mjs node-agent']);
+          agentOk = Boolean(stdout.trim());
+        } catch {
+          agentOk = false;
+        }
+      }
+
+      const layers: ProbeLayer[] = [
+        { text: agentOk ? 'Node Agent 运行中' : 'Node Agent 离线', state: agentOk ? 'ok' : 'down' },
+        { text: hubPing.ok ? 'Hub 网关在线' : 'Hub 网关不可达', state: hubPing.ok ? 'ok' : 'down' },
+        {
+          text: vectorOk ? 'Vector 转发中' : vectorInstalled ? 'Vector 停止' : 'Vector 未安装',
+          state: vectorOk ? 'ok' : vectorInstalled ? 'down' : 'warn',
+        },
+      ];
+      const criticalDown = !agentOk || !hubPing.ok || (vectorInstalled && !vectorOk);
+      const hasWarn = !vectorInstalled && !vectorOk;
+      const status = criticalDown ? 'down' : hasWarn ? 'warn' : 'up';
+      return {
+        status,
+        latencyMs: hubPing.ms,
+        summary:
+          status === 'up'
+            ? '子节点采集与转发正常'
+            : status === 'warn'
+              ? '子节点运行中（未启用日志转发）'
+              : '子节点底座组件异常',
+        layers,
+      };
+    }
+
+    const gwEnabled = (process.env.NODE_GATEWAY_ENABLED || 'true').trim().toLowerCase() !== 'false';
+    const gwPort = Number(process.env.NODE_GATEWAY_PORT || 8096);
+    const beszelEnabled =
+      Boolean(findExecutable(['/opt/homebrew/bin/beszel', '/usr/local/bin/beszel'])) ||
+      fs.existsSync(path.join(os.homedir(), 'Library/LaunchAgents/local.monitor.beszel-hub.plist'));
+
+    const targetVlUrl = process.env.VICTORIALOGS_URL
+      ? `${process.env.VICTORIALOGS_URL.replace(/\/+$/, '')}/health`
+      : def.victorialogs_url || 'http://127.0.0.1:9428/health';
+
+    const [vl, gwPing, bz, ag] = await Promise.all([
+      checkHttp(targetVlUrl),
+      gwEnabled
+        ? checkHttp(`http://127.0.0.1:${gwPort}/api/node/ping`)
+        : Promise.resolve({ ok: true, status: 200, ms: 0, text: '' }),
+      beszelEnabled ? checkHttp(def.beszel_url) : Promise.resolve({ ok: true, status: 200, ms: 0, text: '' }),
+      beszelEnabled
+        ? checkTcp('127.0.0.1', Number(def.beszel_agent_port || 45876))
+        : Promise.resolve({ ok: true, ms: 0 }),
+    ]);
+
+    const layers: ProbeLayer[] = [];
+    if (beszelEnabled) {
+      layers.push(
+        { text: bz.ok ? 'Beszel :8090' : 'Beszel 离线', state: bz.ok ? 'ok' : 'down' },
+        { text: ag.ok ? 'Agent :45876' : 'Agent 离线', state: ag.ok ? 'ok' : 'down' },
+      );
+    }
+    layers.push(
       { text: vl.ok ? 'VictoriaLogs :9428' : 'VictoriaLogs 离线', state: vl.ok ? 'ok' : 'down' },
       { text: vectorOk ? 'Vector 采集中' : 'Vector 停止', state: vectorOk ? 'ok' : 'down' },
-    ];
+    );
+    if (gwEnabled) {
+      layers.push({ text: gwPing.ok ? `节点网关 :${gwPort}` : '节点网关离线', state: gwPing.ok ? 'ok' : 'down' });
+    }
     const hasCfTunnel = fs.existsSync(path.join(CONFIG_DIR, 'cloudflared.env'));
     let cfOk = true;
     if (hasCfTunnel) {
@@ -1232,10 +1311,10 @@ async function runSingleProbe(
       }
       layers.push({ text: cfOk ? 'CF Tunnel 在线' : 'CF Tunnel 离线', state: cfOk ? 'ok' : 'down' });
     }
-    const allOk = bz.ok && vl.ok && ag.ok && vectorOk && cfOk;
+    const allOk = vl.ok && vectorOk && (!gwEnabled || gwPing.ok) && (!beszelEnabled || (bz.ok && ag.ok)) && cfOk;
     return {
       status: allOk ? 'up' : 'down',
-      latencyMs: Math.max(bz.ms, vl.ms),
+      latencyMs: Math.max(vl.ms, gwPing.ms, bz.ms),
       summary: allOk ? '采集与日志底座正常' : '监控底座组件异常',
       layers,
     };
@@ -1469,6 +1548,18 @@ export async function testServiceDefinition(def: ServiceDef) {
 }
 
 /** Read-only live probe pass for CLI/MCP (does not write SQLite or trigger alerts). */
+function resolveServiceLogName(def: ServiceDef): string {
+  const configured = (def.log_service || 'all').trim() || 'all';
+  if (
+    def.type === 'monitor_stack' &&
+    configured === 'beszel-agent' &&
+    (isNodeMode() || !findExecutable(['/opt/homebrew/bin/beszel', '/usr/local/bin/beszel']))
+  ) {
+    return 'all';
+  }
+  return configured;
+}
+
 export async function probeAllReadOnly(): Promise<ServiceStatusSnapshot[]> {
   const cfg = loadServicesConfig();
   const ctx = await collectSharedBatch(cfg.services);
@@ -1494,7 +1585,7 @@ export async function probeAllReadOnly(): Promise<ServiceStatusSnapshot[]> {
         latencyMs: res.latencyMs,
         summary: res.summary,
         layers: res.layers,
-        logService: def.log_service || 'all',
+        logService: resolveServiceLogName(def),
         forceDirectTelegram: Boolean(def.force_direct_telegram),
         source,
         editable: source === 'dropin',
@@ -1585,7 +1676,7 @@ class ProbeScheduler {
             latencyMs: res.latencyMs,
             summary: res.summary,
             layers: res.layers,
-            logService: def.log_service || 'all',
+            logService: resolveServiceLogName(def),
             forceDirectTelegram: Boolean(def.force_direct_telegram),
             source,
             editable: source === 'dropin',
