@@ -10,3 +10,4 @@ config/monitor.env
 *.db-shm
 app/node_modules/
 app/dist/
+release-dist/

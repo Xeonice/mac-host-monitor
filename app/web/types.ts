@@ -259,6 +259,70 @@ export interface LogEntry {
   msg: string;
 }
 
+export interface BuildMetaInfo {
+  version: string;
+  tag: string;
+  commit: string;
+  builtAt: string;
+  source: 'release-dist' | 'release-source' | 'local-build' | 'unknown';
+}
+
+export interface ReleaseInfoPayload {
+  tag: string;
+  version: string;
+  name: string;
+  publishedAt: string;
+  htmlUrl: string;
+  body: string;
+  notes: string[];
+  distAssetUrl: string | null;
+  distAssetName: string | null;
+  checksumAssetUrl: string | null;
+  sourceTarballUrl: string;
+}
+
+export type UpdatePhase =
+  | 'idle'
+  | 'queued'
+  | 'downloading'
+  | 'preparing'
+  | 'staging'
+  | 'restarting'
+  | 'completed'
+  | 'rolled_back'
+  | 'failed';
+
+export interface UpdateJobStatePayload {
+  jobId: string;
+  phase: UpdatePhase;
+  progress: number;
+  fromVersion: string;
+  targetVersion: string;
+  targetTag: string;
+  releaseUrl: string;
+  method: 'release-dist' | 'release-source' | '';
+  startedAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  newBuiltAt?: string;
+  message: string;
+  error?: string;
+  logs: string[];
+}
+
+export interface VersionPayload {
+  ok: boolean;
+  checkedAt: string;
+  cached: boolean;
+  repo: string;
+  releasesUrl: string;
+  current: BuildMetaInfo;
+  latest: ReleaseInfoPayload | null;
+  updateAvailable: boolean;
+  error?: string;
+  job: UpdateJobStatePayload | null;
+}
+
 export interface LogServiceStat {
   service: string;
   source_type: string;

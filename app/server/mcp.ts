@@ -29,8 +29,10 @@ import {
   testServiceDefinition,
   type ServiceDef,
 } from './probes.js';
+import { checkForUpdates } from './updater.js';
+import { APP_VERSION } from './version.js';
 
-export const MCP_SERVER_VERSION = '1.1.0';
+export const MCP_SERVER_VERSION = APP_VERSION;
 export type McpScope = 'admin' | 'readonly';
 
 interface McpToolAnnotations {
@@ -406,6 +408,29 @@ export const MCP_TOOLS: McpToolDef[] = [
       openWorldHint: false,
     },
   },
+  {
+    name: 'check_for_updates',
+    description:
+      'Check whether a newer official GitHub Release of Mac Host Monitor is available, returning current build metadata, latest release tag, release notes, and upgrade guidance.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        force: {
+          type: 'boolean',
+          default: false,
+          description: 'Bypass the 6-hour local cache and query GitHub Releases immediately.',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: {
+      title: 'Check for Official Release Updates',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+  },
 ];
 
 const WRITE_TOOLS = new Set([
@@ -718,6 +743,9 @@ export async function handleMcpToolCall(
 
     case 'get_onboarding_info':
       return getNodeOnboardingInfo();
+
+    case 'check_for_updates':
+      return checkForUpdates({ force: Boolean(args.force) });
 
     default: {
       const err = new Error(`Unknown MCP tool: ${name}`);

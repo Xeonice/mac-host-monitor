@@ -10,7 +10,8 @@
 #   MHM_INSTALL_DIR   Target clone directory (default: ~/mac-host-monitor)
 #   MHM_HOST_NAME     Override display hostname (default: current Mac hostname)
 #   MHM_REPO_URL      Custom git clone URL (default: https://github.com/Xeonice/mac-host-monitor.git)
-#   MHM_BRANCH        Git branch (default: main)
+#   MHM_VERSION       Pin a specific GitHub Release tag (e.g. v1.2.0)
+#   MHM_BRANCH        Override git branch (disables latest Release lookup, e.g. main)
 #   MHM_SKIP_BREW     Set to 1 to skip brew install checks
 
 set -euo pipefail
@@ -34,9 +35,18 @@ install_formula_if_missing() {
   fi
 }
 
+resolve_latest_release_tag() {
+  local api_url="https://api.github.com/repos/Xeonice/mac-host-monitor/releases/latest"
+  local tag=""
+  tag="$(curl -fsSL --max-time 8 -H 'Accept: application/vnd.github+json' "$api_url" 2>/dev/null \
+    | node -e 'const fs = require("fs"); try { const d = JSON.parse(fs.readFileSync(0,"utf8")); if (d && typeof d.tag_name === "string" && /^v\d+\.\d+\.\d+/.test(d.tag_name)) process.stdout.write(d.tag_name); } catch {}' 2>/dev/null || true)"
+  printf '%s' "$tag"
+}
+
 main() {
   local REPO_URL="${MHM_REPO_URL:-https://github.com/Xeonice/mac-host-monitor.git}"
-  local BRANCH="${MHM_BRANCH:-main}"
+  local EXPLICIT_BRANCH="${MHM_BRANCH:-}"
+  local EXPLICIT_VERSION="${MHM_VERSION:-}"
   local INSTALL_DIR="${MHM_INSTALL_DIR:-$HOME/mac-host-monitor}"
   local SKIP_BREW="${MHM_SKIP_BREW:-0}"
 
@@ -90,19 +100,43 @@ main() {
     die "Node.js >= 22.18 is required (found $(node -v 2>/dev/null || echo none)). Run: brew install node"
   fi
 
-  if [[ -d "$INSTALL_DIR/.git" ]]; then
-    log "Updating existing repository at $INSTALL_DIR..."
-    git -C "$INSTALL_DIR" fetch --depth=1 origin "$BRANCH" </dev/null
-    if [[ -z "$(git -C "$INSTALL_DIR" status --porcelain)" ]]; then
-      git -C "$INSTALL_DIR" checkout "$BRANCH" >/dev/null 2>&1 </dev/null || true
-      git -C "$INSTALL_DIR" merge --ff-only "origin/$BRANCH" </dev/null \
-        || warn "Could not fast-forward $INSTALL_DIR; keeping current checkout"
+  # Resolve official GitHub Release tag by default (unless MHM_BRANCH is explicitly set)
+  local TARGET_REF=""
+  local IS_RELEASE_TAG="0"
+  if [[ -n "$EXPLICIT_VERSION" ]]; then
+    TARGET_REF="$EXPLICIT_VERSION"
+    IS_RELEASE_TAG="1"
+  elif [[ -n "$EXPLICIT_BRANCH" ]]; then
+    TARGET_REF="$EXPLICIT_BRANCH"
+  else
+    local LATEST_TAG=""
+    LATEST_TAG="$(resolve_latest_release_tag || true)"
+    if [[ -n "$LATEST_TAG" ]]; then
+      TARGET_REF="$LATEST_TAG"
+      IS_RELEASE_TAG="1"
+      log "Installing latest official GitHub Release: $TARGET_REF"
     else
-      warn "Local modifications detected in $INSTALL_DIR; skipping git pull"
+      TARGET_REF="main"
+      log "No official GitHub Release found yet; installing from branch: $TARGET_REF"
+    fi
+  fi
+
+  if [[ -d "$INSTALL_DIR/.git" ]]; then
+    log "Updating existing repository at $INSTALL_DIR ($TARGET_REF)..."
+    if [[ -z "$(git -C "$INSTALL_DIR" status --porcelain)" ]]; then
+      if [[ "$IS_RELEASE_TAG" == "1" ]]; then
+        git -C "$INSTALL_DIR" fetch --depth=1 origin "refs/tags/${TARGET_REF}:refs/tags/${TARGET_REF}" </dev/null
+        git -C "$INSTALL_DIR" checkout --detach "refs/tags/${TARGET_REF}" </dev/null
+      else
+        git -C "$INSTALL_DIR" fetch --depth=1 origin "$TARGET_REF" </dev/null
+        git -C "$INSTALL_DIR" checkout -B "$TARGET_REF" FETCH_HEAD </dev/null
+      fi
+    else
+      warn "Local modifications detected in $INSTALL_DIR; skipping git update"
     fi
   else
-    log "Cloning repository to $INSTALL_DIR..."
-    git clone --depth=1 --branch "$BRANCH" "$REPO_URL" "$INSTALL_DIR" </dev/null
+    log "Cloning repository ($TARGET_REF) to $INSTALL_DIR..."
+    git clone --depth=1 --branch "$TARGET_REF" "$REPO_URL" "$INSTALL_DIR" </dev/null
   fi
 
   log "Installing dashboard dependencies..."
@@ -113,6 +147,10 @@ main() {
 
   if [[ -n "${MHM_HOST_NAME:-}" ]]; then
     export LOCAL_HOST_NAME="$MHM_HOST_NAME"
+  fi
+  if [[ "$IS_RELEASE_TAG" == "1" ]]; then
+    export MHM_BUILD_SOURCE="release-source"
+    export MHM_BUILD_TAG="$TARGET_REF"
   fi
 
   log "Installing LaunchAgents, building app + mhm CLI, and starting services..."
@@ -126,7 +164,8 @@ main() {
   printf '  Dashboard:  http://127.0.0.1:8095\n'
   printf '  CLI tool:   %s\n' "$(command -v mhm || echo "$HOME/.local/bin/mhm")"
   printf '  Next step:  mhm discover --json   (scan local services to monitor)\n'
-  printf '              mhm doctor --json     (verify installation health)\n\n'
+  printf '              mhm doctor --json     (verify installation health)\n'
+  printf '              mhm update --check    (check future official Releases)\n\n'
 }
 
 main "$@"

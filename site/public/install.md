@@ -88,6 +88,11 @@ mhm status --range 24h --incidents-only --json
 mhm alerts list --json
 mhm alerts rule-set cpu_high --threshold 85 --json
 mhm alerts test --direct --json
+
+# Check & upgrade to official GitHub Releases (atomic swap + auto-recovery on failure)
+mhm version --json
+mhm update --check --json
+mhm update --json
 ```
 
 ## Install the Reusable Agent Skill
@@ -100,7 +105,7 @@ npx skills add Xeonice/mac-host-monitor
 
 ## Embedded MCP Server (Local `stdio` + Optional Remote Streamable HTTP)
 
-Exposes **18 tools** (with `readOnlyHint`/`destructiveHint` annotations), **3 Prompts**, and **3 Resources**.
+Exposes **19 tools** (with `readOnlyHint`/`destructiveHint` annotations), **3 Prompts**, and **3 Resources**.
 
 ### Local `stdio` (Zero Open Ports — Claude Desktop, Hermes, Cursor, etc.)
 

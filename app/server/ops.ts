@@ -33,6 +33,7 @@ import {
   readEnvFile,
 } from './env.js';
 import { listLogHosts, listLogServices, queryLogs } from './logs.js';
+import { getBuildMeta } from './version.js';
 import {
   computeServiceHistory,
   normalizeServiceRange,
@@ -796,6 +797,7 @@ export async function runDoctor() {
 
   return {
     ok: coreHealthy && issues.filter((x) => !x.startsWith('Recommended')).length === 0,
+    version: getBuildMeta(),
     host: getDefaultHostname(),
     platform: `${os.platform()}/${os.arch()}`,
     configDir: CONFIG_DIR,

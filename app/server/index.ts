@@ -37,11 +37,19 @@ import {
 } from './alerts.js';
 import { cfAccessMiddleware, loadAccessConfig } from './cf-access.js';
 import { handleHttpMcpPost, loadMcpHttpConfig } from './mcp.js';
+import {
+  checkForUpdates,
+  readUpdateJobState,
+  startBackgroundWebUpdate,
+} from './updater.js';
+import { getBuildMeta } from './version.js';
 
 const PORT = Number(process.env.PORT || 8095);
 const HOST = process.env.HOST || '127.0.0.1';
 const VL_BASE = process.env.VICTORIALOGS_URL || 'http://127.0.0.1:9428';
 const BESZEL_BASE = process.env.BESZEL_URL || 'http://127.0.0.1:8090';
+// Snapshot the running process's build metadata at boot so /api/health only reports the new build after restart
+const BOOT_META = getBuildMeta();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = fs.existsSync(path.join(__dirname, 'web'))
@@ -304,6 +312,9 @@ app.get('/api/health', (c) => {
   const mcpHttp = loadMcpHttpConfig();
   return c.json({
     status: 'ok',
+    version: BOOT_META.version,
+    tag: BOOT_META.tag,
+    builtAt: BOOT_META.builtAt,
     uptimeSec: Math.round(process.uptime()),
     macmonLive: Boolean(localCollector.latest),
     servicesMonitored: probeScheduler.snapshots.length,
@@ -311,6 +322,36 @@ app.get('/api/health', (c) => {
     cfAccessEnabled: access.enabled,
     mcpHttpEnabled: mcpHttp.enabled,
   });
+});
+
+app.get('/api/version', async (c) => {
+  const force = c.req.query('refresh') === '1' || c.req.query('force') === '1';
+  const check = await checkForUpdates({ force });
+  const job = readUpdateJobState();
+  return c.json({
+    ...check,
+    current: BOOT_META,
+    job,
+  });
+});
+
+app.get('/api/update/status', (c) => {
+  return c.json({
+    boot: BOOT_META,
+    job: readUpdateJobState(),
+  });
+});
+
+app.post('/api/update/start', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { version?: string };
+  try {
+    const res = await startBackgroundWebUpdate({
+      version: typeof body.version === 'string' && body.version.trim() ? body.version.trim() : undefined,
+    });
+    return c.json(res, 202);
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'Failed to start update' }, 400);
+  }
 });
 
 // Optional Streamable HTTP MCP endpoint (disabled unless ~/.config/macmini-monitor/mcp.env enables it)

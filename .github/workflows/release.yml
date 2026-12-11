@@ -1,0 +1,62 @@
+name: Release Prebuilt Dist
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to package and publish (e.g. v1.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: app/pnpm-lock.yaml
+
+      - name: Install dependencies
+        working-directory: app
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and package dist tarball
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          chmod +x scripts/package-release.sh
+          ./scripts/package-release.sh "$TAG"
+
+      - name: Publish GitHub Release with prebuilt assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${RELEASE_TAG}"
+          TARBALL="release-dist/mac-host-monitor-${TAG}-dist.tar.gz"
+          CHECKSUMS="release-dist/SHA256SUMS.txt"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TARBALL" "$CHECKSUMS" --clobber
+          else
+            gh release create "$TAG" "$TARBALL" "$CHECKSUMS" \
+              --title "Mac Host Monitor ${TAG}" \
+              --generate-notes
+          fi

@@ -1,13 +1,21 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { useI18n, type Locale } from './i18n';
-import type { HostSummary, OverviewPayload, ServiceRange, ServiceStatus } from './types';
+import type {
+  HostSummary,
+  OverviewPayload,
+  ServiceRange,
+  ServiceStatus,
+  UpdateJobStatePayload,
+  VersionPayload,
+} from './types';
 import { PerfView } from './components/PerfView';
 import { ServicesView } from './components/ServicesView';
 import { ContainersView } from './components/ContainersView';
 import { LogsView } from './components/LogsView';
 import { AlertsView } from './components/AlertsView';
 import { NodeWizardModal } from './components/NodeWizardModal';
+import { UpdateModal, isUpdateActivePhase } from './components/UpdateModal';
 
 type TabKey = 'perf' | 'services' | 'containers' | 'logs' | 'alerts';
 
@@ -38,6 +46,16 @@ export const App: React.FC = () => {
   const [toast, setToast] = useState('');
   const [showNodeWizard, setShowNodeWizard] = useState(false);
   const [mobileSheet, setMobileSheet] = useState<'host' | 'more' | null>(null);
+  const [versionInfo, setVersionInfo] = useState<VersionPayload | null>(null);
+  const [updateJob, setUpdateJob] = useState<UpdateJobStatePayload | null>(null);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [updateFromMobilePrefs, setUpdateFromMobilePrefs] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [startingUpdate, setStartingUpdate] = useState(false);
+  const [updateReconnecting, setUpdateReconnecting] = useState(false);
+  const [updateReloading, setUpdateReloading] = useState(false);
+  const bootBuiltAtRef = useRef<string>('');
+  const reloadScheduledRef = useRef<boolean>(false);
   const mainRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -63,6 +81,160 @@ export const App: React.FC = () => {
       }
     });
   }, []);
+
+  // Show one-shot toast after an automated post-update page reload
+  useEffect(() => {
+    try {
+      const upgradedTag = sessionStorage.getItem('mhm-just-updated');
+      if (upgradedTag) {
+        sessionStorage.removeItem('mhm-just-updated');
+        showToast(t.update.toastUpgraded(upgradedTag));
+      }
+    } catch {
+      // ignore storage errors
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Load current version + cached GitHub Release status on mount (and every 6h)
+  useEffect(() => {
+    let cancelled = false;
+    const loadVersion = () => {
+      void api
+        .getVersion(false)
+        .then((res) => {
+          if (cancelled) return;
+          setVersionInfo(res);
+          if (!bootBuiltAtRef.current && res.current.builtAt) {
+            bootBuiltAtRef.current = res.current.builtAt;
+          }
+          if (res.job) {
+            setUpdateJob(res.job);
+          }
+        })
+        .catch(() => {
+          // ignore transient error
+        });
+    };
+    loadVersion();
+    const timer = setInterval(loadVersion, 6 * 3600_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, []);
+
+  const scheduleAutoReload = (tag: string) => {
+    if (reloadScheduledRef.current) return;
+    reloadScheduledRef.current = true;
+    setUpdateReconnecting(false);
+    setUpdateReloading(true);
+    try {
+      sessionStorage.setItem('mhm-just-updated', tag);
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      window.location.reload();
+    }, 1200);
+  };
+
+  const isUpdateRunning = isUpdateActivePhase(updateJob?.phase) || updateReconnecting;
+
+  // Poll live update progress & survive brief web restart before auto-reloading
+  useEffect(() => {
+    if (!isUpdateRunning || updateReloading) return;
+    let cancelled = false;
+    const expectedTag = updateJob?.targetTag || versionInfo?.latest?.tag || '';
+
+    const poll = async () => {
+      if (cancelled) return;
+      try {
+        const res = await api.getUpdateStatus();
+        if (cancelled) return;
+        const job = res.job;
+        if (job) setUpdateJob(job);
+
+        const newBootDetected = Boolean(
+          bootBuiltAtRef.current && res.boot.builtAt && res.boot.builtAt !== bootBuiltAtRef.current,
+        );
+        const targetMatchesBoot = Boolean(
+          expectedTag &&
+            res.boot.version &&
+            res.boot.version.replace(/^v/i, '') === expectedTag.replace(/^v/i, ''),
+        );
+
+        if (job?.phase === 'completed' || (updateReconnecting && (newBootDetected || targetMatchesBoot))) {
+          setUpdateReconnecting(false);
+          scheduleAutoReload(job?.targetTag || expectedTag || res.boot.tag);
+          return;
+        }
+        if (job?.phase === 'rolled_back' || job?.phase === 'failed') {
+          setUpdateReconnecting(false);
+          return;
+        }
+        if (updateReconnecting) {
+          setUpdateReconnecting(false);
+        }
+      } catch {
+        // Expected brief disconnect while local.monitor.web restarts
+        if (!cancelled) {
+          setUpdateReconnecting(true);
+          try {
+            const health = await api.getHealth();
+            if (cancelled) return;
+            const newBoot = Boolean(
+              bootBuiltAtRef.current && health.builtAt && health.builtAt !== bootBuiltAtRef.current,
+            );
+            if (health.status === 'ok' && newBoot) {
+              scheduleAutoReload(health.tag || expectedTag);
+            }
+          } catch {
+            // still restarting
+          }
+        }
+      }
+    };
+
+    const timer = setInterval(() => void poll(), 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isUpdateRunning, updateReloading, updateJob?.targetTag]);
+
+  const handleRecheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await api.getVersion(true);
+      setVersionInfo(res);
+      if (res.job && isUpdateActivePhase(res.job.phase)) {
+        setUpdateJob(res.job);
+      } else {
+        setUpdateJob(null);
+      }
+      showToast(res.ok ? t.update.toastChecked : t.update.toastCheckFailed);
+    } catch {
+      showToast(t.update.toastCheckFailed);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleStartUpdate = async (targetTag?: string) => {
+    setStartingUpdate(true);
+    reloadScheduledRef.current = false;
+    try {
+      const res = await api.startUpdate(targetTag);
+      setUpdateJob(res.state);
+      setUpdateReconnecting(false);
+    } catch (err: any) {
+      showToast(t.update.toastStartFailed(err?.message || 'error'));
+    } finally {
+      setStartingUpdate(false);
+    }
+  };
 
   // Live SSE stream for overview metrics
   useEffect(() => {
@@ -191,7 +363,7 @@ export const App: React.FC = () => {
           </button>
           <button
             type="button"
-            className="m-ico-btn"
+            className={`m-ico-btn ${versionInfo?.updateAvailable || isUpdateRunning ? 'has-upd' : ''}`}
             aria-label={t.sidebar.preferences}
             onClick={() => setMobileSheet('more')}
           >
@@ -200,6 +372,7 @@ export const App: React.FC = () => {
               <circle cx="12" cy="12" r="1.8" />
               <circle cx="19" cy="12" r="1.8" />
             </svg>
+            {(versionInfo?.updateAvailable || isUpdateRunning) && <span className="m-upd-dot" />}
           </button>
         </div>
       </header>
@@ -344,6 +517,32 @@ export const App: React.FC = () => {
                 : window.location.hostname}
             </span>
           </div>
+          {versionInfo && (
+            <button
+              type="button"
+              className={`ver-row ${isUpdateRunning ? 'is-running' : versionInfo.updateAvailable ? 'has-update' : ''}`}
+              onClick={() => {
+                setUpdateFromMobilePrefs(false);
+                setShowUpdateModal(true);
+              }}
+              title={t.update.menuLabel}
+            >
+              <span className="ver-cur mono">{versionInfo.current.tag}</span>
+              {isUpdateRunning ? (
+                <span className="ver-pill tnum">
+                  <span className="upd-spin sm" />
+                  <span>{t.update.updatingPill(updateReconnecting ? Math.max(updateJob?.progress ?? 88, 90) : updateJob?.progress ?? 10)}</span>
+                </span>
+              ) : versionInfo.updateAvailable && versionInfo.latest ? (
+                <span className="ver-pill">
+                  <span className="ver-dot" />
+                  <span>{t.update.updatePill(versionInfo.latest.tag)}</span>
+                </span>
+              ) : (
+                <span className="ver-uptodate">{t.update.upToDate}</span>
+              )}
+            </button>
+          )}
         </div>
       </aside>
 
@@ -526,6 +725,36 @@ export const App: React.FC = () => {
                     ))}
                   </div>
                 </div>
+                {versionInfo && (
+                  <button
+                    type="button"
+                    className={`m-sheet-pref clickable ${versionInfo.updateAvailable || isUpdateRunning ? 'has-update' : ''}`}
+                    onClick={() => {
+                      setMobileSheet(null);
+                      setUpdateFromMobilePrefs(true);
+                      setShowUpdateModal(true);
+                    }}
+                  >
+                    <span>{t.update.menuLabel}</span>
+                    <span className="m-ver-right">
+                      <span className="mono" style={{ color: 'var(--w-text-2)', fontSize: 11 }}>
+                        {isUpdateRunning || versionInfo.updateAvailable
+                          ? versionInfo.current.tag
+                          : `${versionInfo.current.tag} · ${t.update.upToDate}`}
+                      </span>
+                      {isUpdateRunning ? (
+                        <span className="m-upd-pill tnum">
+                          {t.update.updatingPill(updateReconnecting ? Math.max(updateJob?.progress ?? 88, 90) : updateJob?.progress ?? 10)}
+                        </span>
+                      ) : versionInfo.updateAvailable && versionInfo.latest ? (
+                        <span className="m-upd-pill">{t.update.updatePill(versionInfo.latest.tag)}</span>
+                      ) : null}
+                      <svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" style={{ color: 'var(--w-text-3)' }}>
+                        <path d="M4.5 2.5 8 6l-3.5 3.5" />
+                      </svg>
+                    </span>
+                  </button>
+                )}
                 <div className="m-sheet-foot mono">
                   <span className="sdot up" />
                   <span>{endpointHost}</span>
@@ -538,6 +767,36 @@ export const App: React.FC = () => {
 
       {showNodeWizard && (
         <NodeWizardModal onClose={() => setShowNodeWizard(false)} onToast={showToast} />
+      )}
+      {showUpdateModal && (
+        <UpdateModal
+          versionInfo={versionInfo}
+          job={updateJob}
+          reconnecting={updateReconnecting}
+          reloading={updateReloading}
+          starting={startingUpdate}
+          checking={checkingUpdate}
+          fromMobilePrefs={updateFromMobilePrefs}
+          onStartUpdate={(tag) => void handleStartUpdate(tag)}
+          onRecheck={() => void handleRecheckUpdate()}
+          onReloadNow={() => window.location.reload()}
+          onBack={
+            updateFromMobilePrefs
+              ? () => {
+                  setShowUpdateModal(false);
+                  setMobileSheet('more');
+                }
+              : undefined
+          }
+          onClose={() => setShowUpdateModal(false)}
+          onToast={showToast}
+        />
+      )}
+      {updateReloading && (
+        <div className="upd-reload-curtain" role="status" aria-live="polite">
+          <span className="upd-spin lg" />
+          <span>{t.update.reloading(updateJob?.targetTag || versionInfo?.latest?.tag || '')}</span>
+        </div>
       )}
       {toast && <div className="toast">{toast}</div>}
     </div>

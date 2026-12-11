@@ -46,7 +46,7 @@ npx skills add Xeonice/mac-host-monitor
 curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash
 ```
 
-安装完成后可直接使用全局 `mhm` CLI（全命令支持 `--json`，纯本机执行不冲突 Cloudflare Access；并内置 **18 工具 + 3 Prompts + 3 Resources** 的本机 `stdio` MCP 与可选远端 Streamable HTTP `/mcp`）：
+安装完成后可直接使用全局 `mhm` CLI（全命令支持 `--json`，纯本机执行不冲突 Cloudflare Access；并内置 **19 工具 + 3 Prompts + 3 Resources** 的本机 `stdio` MCP 与可选远端 Streamable HTTP `/mcp`）：
 
 ```bash
 mhm doctor --json
@@ -59,6 +59,8 @@ mhm service add --name "My API" --http "http://127.0.0.1:8080/health" --assert "
 mhm log-source add --service my-api --path "~/logs/my-api/*.log" --json
 mhm logs --service my-api --level error --since 1h --json
 mhm alerts list --json
+mhm update --check --json      # 检查最新官方 GitHub Release
+mhm update                     # 原子升级至最新 Release（或直接在 Web 面板一键更新并自动刷新）
 ```
 
 ### 方式 C：手动分步安装
@@ -129,6 +131,8 @@ chmod 600 ~/.config/macmini-monitor/access.env
 
 ```bash
 ./scripts/manage.sh install                  # 构建并部署/升级（保留已有自定义配置）
+./scripts/manage.sh build                    # 开发机本地快速构建并仅平滑重启 Web 进程
+./scripts/manage.sh update [--check]         # 检查或原子升级至最新官方 GitHub Release
 ./scripts/manage.sh install --reset-config   # 重置 ~/.config/macmini-monitor/ 下的默认模板配置
 ./scripts/manage.sh status                   # 查看服务 PID、HTTP 健康状态与入口状态
 ./scripts/manage.sh restart                  # 重启全部服务

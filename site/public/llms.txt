@@ -1,13 +1,13 @@
 # Mac Host Monitor
 
-> Open-source (GNU GPLv3) single-entry macOS monitoring suite for Apple Silicon & Intel Macs, uniting hardware telemetry (`macmon` + Beszel), 7-type composable service probes (`services.d`) with `1h/24h/7d/30d` SLA history, unified log search (VictoriaLogs + Vector `vector.d`), dual-channel Telegram/Webhook alerts, and a complete AI Agent operations surface (`mhm` CLI + `SKILL.md` + 18-tool MCP server over local `stdio` or optional Streamable HTTP `/mcp`).
+> Open-source (GNU GPLv3) single-entry macOS monitoring suite for Apple Silicon & Intel Macs, uniting hardware telemetry (`macmon` + Beszel), 7-type composable service probes (`services.d`) with `1h/24h/7d/30d` SLA history, unified log search (VictoriaLogs + Vector `vector.d`), dual-channel Telegram/Webhook alerts, atomic GitHub Releases updates (CLI + one-click Web UI), and a complete AI Agent operations surface (`mhm` CLI + `SKILL.md` + 19-tool MCP server over local `stdio` or optional Streamable HTTP `/mcp`).
 
 ## Quick Links for AI Agents
 
 - [Agent Installation & Onboarding SOP](https://hostmonitor.douglasdong.com/install.md): Step-by-step instructions for installing Mac Host Monitor, running `mhm doctor --json`, scanning local services, adding probes, and operating alerts/triage.
 - [One-Command macOS Installer](https://hostmonitor.douglasdong.com/install.sh): Idempotent shell installer (`curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash`).
 - [Agent Skill Definition](https://hostmonitor.douglasdong.com/SKILL.md): Full skill specification (`npx skills add Xeonice/mac-host-monitor`).
-- [Full Technical Reference](https://hostmonitor.douglasdong.com/llms-full.txt): Complete CLI commands, probe schemas, container auto-discovery labels, 18 MCP tools, Prompts, Resources, and Streamable HTTP `/mcp` setup.
+- [Full Technical Reference](https://hostmonitor.douglasdong.com/llms-full.txt): Complete CLI commands, probe schemas, container auto-discovery labels, 19 MCP tools, Prompts, Resources, and Streamable HTTP `/mcp` setup.
 - [GitHub Repository](https://github.com/Xeonice/mac-host-monitor): Source code, templates, and GPLv3 license.
 
 ## Core Commands (Local Deterministic CLI — All Support `--json`)
@@ -22,4 +22,5 @@
 - `mhm log-source add --service "<svc>" --path "~/logs/<svc>/*.log" --json` — Register Vector drop-in log source with `vector validate` & hot reload.
 - `mhm logs --service "<svc>" --level error --since 1h --json` — Query local VictoriaLogs for fault diagnosis.
 - `mhm alerts list | rule-set <id> | test [--direct]` — Inspect alert channels/rules/events, tune thresholds, and test delivery.
-- `mhm mcp` — Local `stdio` MCP server (18 tools + 3 Prompts + 3 Resources); optional remote Streamable HTTP `POST /mcp` with `readonly`/`admin` Bearer tokens via `~/.config/macmini-monitor/mcp.env`.
+- `mhm version --json` / `mhm update [--check] [--version vX.Y.Z] --json` — Check or atomically upgrade to official GitHub Releases (prebuilt SHA256-verified dist + automatic recovery on health failure).
+- `mhm mcp` — Local `stdio` MCP server (19 tools + 3 Prompts + 3 Resources); optional remote Streamable HTTP `POST /mcp` with `readonly`/`admin` Bearer tokens via `~/.config/macmini-monitor/mcp.env`.

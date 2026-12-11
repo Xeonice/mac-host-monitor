@@ -102,8 +102,8 @@ Docker Compose labels or Kubernetes Pod annotations scanned every 30s:
 
 Supports JSON-RPC 2.0 over **local `stdio`** (`mhm mcp`) and **optional remote Streamable HTTP** (`POST /mcp` on port `8095`, enabled via `~/.config/macmini-monitor/mcp.env` with timing-safe `MCP_API_TOKEN` [admin] and/or `MCP_READONLY_TOKEN` [readonly]).
 
-### Tools (18 total, annotated with `readOnlyHint` / `destructiveHint` / `idempotentHint`)
-Read-only tools (13 — allowed for both `readonly` and `admin` scopes):
+### Tools (19 total, annotated with `readOnlyHint` / `destructiveHint` / `idempotentHint`)
+Read-only tools (14 — allowed for both `readonly` and `admin` scopes):
 1. `get_host_overview` — Hardware telemetry & `1h/24h/7d/30d` trend summary (`host`, `range`, `include_series`).
 2. `list_workloads` — Top containers & host processes (`host`, `kind`, `sort_by`, `query`, `limit`).
 3. `get_monitor_doctor` — Installation & LaunchAgent health check (including `beszelSystems` and `mcpHttpEnabled`).
@@ -117,13 +117,14 @@ Read-only tools (13 — allowed for both `readonly` and `admin` scopes):
 11. `get_alerts` — Redacted alert channels, alert rules, and recent events (`limit`).
 12. `triage_incident` — One-shot root-cause triage bundle (`host`, `service`, `since`).
 13. `get_onboarding_info` — Hub Beszel SSH public key, return IP, and VictoriaLogs push URI.
+14. `check_for_updates` — Check official GitHub Releases (`force?: boolean`), returning current build metadata, latest tag, and release notes.
 
 Write / management tools (5 — require `admin` scope; blocked for `readonly` tokens):
-14. `upsert_service` (legacy alias `add_service`) — Verifies live by default and writes `~/.config/macmini-monitor/services.d/`.
-15. `remove_service` — Removes a drop-in service by `id`.
-16. `manage_log_source` (legacy alias `add_log_source`) — Adds or removes a `vector.d/` log source with `vector validate` & rollback.
-17. `update_alert_rule` — Modifies rule `enabled`, `threshold`, or `duration_mins`.
-18. `send_test_alert` — Sends a test alert (`mode: "webhook" | "direct"`).
+15. `upsert_service` (legacy alias `add_service`) — Verifies live by default and writes `~/.config/macmini-monitor/services.d/`.
+16. `remove_service` — Removes a drop-in service by `id`.
+17. `manage_log_source` (legacy alias `add_log_source`) — Adds or removes a `vector.d/` log source with `vector validate` & rollback.
+18. `update_alert_rule` — Modifies rule `enabled`, `threshold`, or `duration_mins`.
+19. `send_test_alert` — Sends a test alert (`mode: "webhook" | "direct"`).
 
 ### Prompts (3)
 - `daily-health-report` (`host?`, `range?`)

@@ -31,6 +31,8 @@ import {
   type JsonAssertion,
   type ServiceDef,
 } from './probes.js';
+import { checkForUpdates, runAtomicUpdate } from './updater.js';
+import { getBuildMeta } from './version.js';
 
 const CLI_VERSION = MCP_SERVER_VERSION;
 
@@ -48,7 +50,6 @@ function parseArgv(argv: string[]): ParsedArgs {
     'json',
     'help',
     'h',
-    'version',
     'v',
     'test',
     'allow-unhealthy',
@@ -59,6 +60,10 @@ function parseArgv(argv: string[]): ParsedArgs {
     'force-direct-telegram',
     'exact',
     'no-reload',
+    'check',
+    'force',
+    'run-job',
+    'skip-restart',
   ]);
 
   for (let i = 0; i < argv.length; i++) {
@@ -270,8 +275,11 @@ Usage:
   mhm alerts rule-set <id> [--enabled true|false] [--threshold <数>] [--duration <分>] [--json]
                                               修改告警规则开关、阈值或持续分钟数
   mhm alerts test [--direct] [--json]         发送测试通知（默认主通道 Webhook+兜底，--direct 强制 Telegram 直发）
+  mhm version [--json]                        查看当前运行版本、Release 标签与构建时间
+  mhm update [--check] [--version <vX.Y.Z>] [--force] [--json]
+                                              检查或升级至官方 GitHub Release（原子切换 + 失败自动恢复）
   mhm onboarding [--json]                     输出 Beszel SSH 公钥与多节点回连信息
-  mhm mcp                                     以 stdio 模式运行本地 MCP Server（18 工具 + Prompts + Resources）
+  mhm mcp                                     以 stdio 模式运行本地 MCP Server（19 工具 + Prompts + Resources）
 
 Probe Flags (可重复组合):
   --http <url>               HTTP/HTTPS 健康检查
@@ -322,7 +330,9 @@ async function main() {
   if (cmd === 'doctor') {
     const report = await runDoctor();
     out(report, asJson, () => {
-      console.log(`Host: ${report.host} (${report.platform})  Status: ${report.ok ? 'OK' : 'ISSUES FOUND'}`);
+      console.log(
+        `Host: ${report.host} (${report.platform})  Version: v${report.version.version}  Status: ${report.ok ? 'OK' : 'ISSUES FOUND'}`,
+      );
       console.log(
         `Endpoints: web=${report.endpoints.web.ok ? 'UP' : 'DOWN'}  beszel=${report.endpoints.beszel.ok ? 'UP' : 'DOWN'}  victorialogs=${report.endpoints.victorialogs.ok ? 'UP' : 'DOWN'}`,
       );
@@ -671,6 +681,81 @@ async function main() {
     }
 
     throw new Error(`未知 alerts 子命令：${sub}（支持 list | rule-set | test）`);
+  }
+
+  if (cmd === 'version') {
+    const meta = getBuildMeta();
+    out(meta, asJson, () => {
+      console.log(`Mac Host Monitor v${meta.version} (${meta.tag}, commit=${meta.commit}, source=${meta.source})`);
+      if (meta.builtAt) console.log(`Built At: ${meta.builtAt}`);
+    });
+    return;
+  }
+
+  if (cmd === 'update') {
+    const checkOnly = parsed.booleans.has('check');
+    const force = parsed.booleans.has('force');
+    const runJob = parsed.booleans.has('run-job');
+    const skipRestart = parsed.booleans.has('skip-restart');
+    const targetVersion = getFlag(parsed, 'version') || (sub && !sub.startsWith('-') ? sub : undefined);
+    const jobId = getFlag(parsed, 'job-id');
+    const localTarball = getFlag(parsed, 'local-tarball');
+
+    if (checkOnly) {
+      const res = await checkForUpdates({ force: true });
+      out(res, asJson, () => {
+        console.log(`Current: v${res.current.version} (${res.current.source}${res.current.builtAt ? `, ${res.current.builtAt}` : ''})`);
+        if (!res.ok) {
+          console.log(`Check failed: ${res.error}`);
+        } else if (!res.latest) {
+          console.log('Latest Release: none published yet');
+        } else if (res.updateAvailable) {
+          console.log(`Update Available: ${res.latest.tag} (${res.latest.publishedAt.slice(0, 10) || 'latest'})`);
+          console.log(`Release URL: ${res.latest.htmlUrl}`);
+          if (res.latest.notes.length) {
+            console.log('Highlights:');
+            for (const line of res.latest.notes) console.log(`  - ${line}`);
+          }
+          console.log('\nRun `mhm update` to upgrade.');
+        } else {
+          console.log(`Latest Release: ${res.latest.tag} — already up to date.`);
+        }
+      });
+      if (!res.ok) process.exitCode = 1;
+      return;
+    }
+
+    const result = await runAtomicUpdate({
+      targetVersion,
+      jobId,
+      force,
+      localDistTarball: localTarball,
+      skipRestart,
+      onProgress:
+        !asJson && !runJob
+          ? (st) => {
+              const lastLog = st.logs[st.logs.length - 1] || st.message;
+              console.log(`[${String(st.progress).padStart(3)}%] (${st.phase}) ${lastLog}`);
+            }
+          : undefined,
+    });
+
+    if (runJob) {
+      // Background LaunchAgent job exits 0 so launchd does not treat handled errors as crashes
+      console.log(JSON.stringify(result));
+      return;
+    }
+
+    out(result, asJson, () => {
+      if (result.phase === 'completed') {
+        console.log(`[OK] ${result.message}`);
+      } else {
+        console.error(`[FAIL] ${result.message}`);
+        if (result.error) console.error(`Detail: ${result.error}`);
+      }
+    });
+    if (result.phase !== 'completed') process.exitCode = 1;
+    return;
   }
 
   if (cmd === 'onboarding') {

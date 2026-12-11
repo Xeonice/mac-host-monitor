@@ -331,6 +331,54 @@ export interface AppMessages {
     dropinTip: (dir: string) => string;
     dropinCodeTitle: string;
   };
+  update: {
+    menuLabel: string;
+    upToDate: string;
+    updatePill: (tag: string) => string;
+    updatingPill: (pct: number) => string;
+    titleAvail: string;
+    titleUpdating: (tag: string) => string;
+    titleDone: string;
+    titleRecovered: string;
+    titleFailed: string;
+    titleLatest: string;
+    subAvail: (date: string) => string;
+    subUpdating: string;
+    subDone: string;
+    subRecovered: (ver: string) => string;
+    subFailed: string;
+    subLatest: string;
+    subNoRelease: string;
+    viewRelease: string;
+    whatsNew: string;
+    btnUpdateNow: (tag: string) => string;
+    btnStarting: string;
+    btnRetry: string;
+    btnRefreshNow: string;
+    btnBackground: string;
+    recheck: string;
+    checking: string;
+    back: string;
+    safeHint: string;
+    cliToggle: string;
+    copy: string;
+    copied: string;
+    checkedAt: (ts: string) => string;
+    reconnecting: string;
+    reloading: (tag: string) => string;
+    doneMsg: (tag: string) => string;
+    recoveredTitle: (ver: string) => string;
+    recoveredDesc: string;
+    failedTitle: string;
+    notesLatest: string[];
+    notesFallback: string[];
+    steps: [string, string, string, string, string];
+    toastUpgraded: (tag: string) => string;
+    toastChecked: string;
+    toastCheckFailed: string;
+    toastCopied: string;
+    toastStartFailed: (err: string) => string;
+  };
 }
 
 const MESSAGES: Record<Locale, AppMessages> = {
@@ -673,6 +721,63 @@ const MESSAGES: Record<Locale, AppMessages> = {
         `每个宿主机应用可独立放置一份探活文件到 ${dir}，并把日志写进（或软链至）~/logs/<服务名>/*.log，彻底与主配置解耦。`,
       dropinCodeTitle: 'services.d Drop-in 声明 + 日志目录约定',
     },
+    update: {
+      menuLabel: '版本与更新',
+      upToDate: '已是最新',
+      updatePill: (tag) => `更新 ${tag}`,
+      updatingPill: (pct) => `更新中 ${pct}%`,
+      titleAvail: '发现新版本',
+      titleUpdating: (tag) => `正在更新至 ${tag}`,
+      titleDone: '更新完成',
+      titleRecovered: '更新未完成（已自动恢复）',
+      titleFailed: '更新失败',
+      titleLatest: '已是最新版本',
+      subAvail: (date) => `GitHub Release${date ? ` · ${date}` : ''}`,
+      subUpdating: '后台原子升级中，可收起窗口继续查看监控',
+      subDone: '服务已就绪，即将自动刷新页面',
+      subRecovered: (ver) => `当前服务仍稳定运行在 v${ver}`,
+      subFailed: '本次升级未能完成，当前监控未受影响',
+      subLatest: '当前已运行最新正式 Release',
+      subNoRelease: '仓库暂未发布正式 Release',
+      viewRelease: '查看 Release ↗',
+      whatsNew: '更新内容',
+      btnUpdateNow: (tag) => `立即更新至 ${tag}`,
+      btnStarting: '正在启动更新…',
+      btnRetry: '重试更新',
+      btnRefreshNow: '立即刷新',
+      btnBackground: '后台继续',
+      recheck: '重新检查',
+      checking: '检查中…',
+      back: '返回',
+      safeHint: '仅平滑重启 Web 进程，日志采集与 Tunnel 不断流，异常自动恢复',
+      cliToggle: '或用 CLI 执行',
+      copy: '复制',
+      copied: '✓ 已复制',
+      checkedAt: (ts) => `上次检查：${ts}`,
+      reconnecting: 'Web 服务正在平滑重启，等待健康检查恢复…',
+      reloading: (tag) => `服务已切换至 ${tag}，正在刷新页面…`,
+      doneMsg: (tag) => `已升级至 ${tag}，即将自动刷新页面…`,
+      recoveredTitle: (ver) => `升级未能完成，已自动恢复至 v${ver}`,
+      recoveredDesc: '新版本验证未通过，旧版运行目录已原样恢复，监控采集与公网访问未受影响。',
+      failedTitle: '本次更新未能完成',
+      notesLatest: [
+        '当前主机已运行最新正式 Release（无需操作）',
+        '新 Release 发布后将在此静默提示并支持一键更新',
+      ],
+      notesFallback: ['包含性能优化、问题修复与最新功能改进，详情请点击右上角查看 Release。'],
+      steps: [
+        '下载官方 GitHub Release 产物并校验',
+        '准备前后端与 CLI 运行文件',
+        '原子切换运行目录并同步本地 Skill',
+        '平滑重启 Web 服务并执行健康检查',
+        '新版本就绪，自动刷新页面',
+      ],
+      toastUpgraded: (tag) => `已成功更新至 ${tag}`,
+      toastChecked: '已刷新 GitHub Releases 状态',
+      toastCheckFailed: '检查更新失败，请稍后重试',
+      toastCopied: '已复制：mhm update',
+      toastStartFailed: (err) => `启动更新失败：${err}`,
+    },
   },
 
   en: {
@@ -1014,6 +1119,63 @@ const MESSAGES: Record<Locale, AppMessages> = {
         `Drop one YAML probe per app into ${dir}, and write or symlink logs into ~/logs/<service-name>/*.log for zero-config log tagging.`,
       dropinCodeTitle: 'services.d Drop-In + Log Directory Convention',
     },
+    update: {
+      menuLabel: 'Software Update',
+      upToDate: 'Up to date',
+      updatePill: (tag) => tag,
+      updatingPill: (pct) => `Updating ${pct}%`,
+      titleAvail: 'Update Available',
+      titleUpdating: (tag) => `Updating to ${tag}`,
+      titleDone: 'Update Installed',
+      titleRecovered: 'Update Automatically Recovered',
+      titleFailed: 'Update Failed',
+      titleLatest: 'Up to Date',
+      subAvail: (date) => `GitHub Release${date ? ` · ${date}` : ''}`,
+      subUpdating: 'Running atomically in background — safe to hide',
+      subDone: 'Service healthy — reloading page automatically',
+      subRecovered: (ver) => `Monitor remains online on v${ver}`,
+      subFailed: 'Update could not complete; monitor remains online',
+      subLatest: 'Running the latest official Release',
+      subNoRelease: 'No official GitHub Releases published yet',
+      viewRelease: 'Release Notes ↗',
+      whatsNew: "What's New",
+      btnUpdateNow: (tag) => `Update to ${tag} Now`,
+      btnStarting: 'Starting…',
+      btnRetry: 'Retry Update',
+      btnRefreshNow: 'Reload Now',
+      btnBackground: 'Hide',
+      recheck: 'Check Again',
+      checking: 'Checking…',
+      back: 'Back',
+      safeHint: 'Restarts web process only — zero log/Tunnel drop, auto-recovery on failure',
+      cliToggle: 'CLI command',
+      copy: 'Copy',
+      copied: '✓ Copied',
+      checkedAt: (ts) => `Checked: ${ts}`,
+      reconnecting: 'Web process restarting — waiting for health check…',
+      reloading: (tag) => `Switched to ${tag} — reloading page…`,
+      doneMsg: (tag) => `Updated to ${tag} — reloading page…`,
+      recoveredTitle: (ver) => `Update failed — automatically restored v${ver}`,
+      recoveredDesc: 'Post-update verification did not pass; the previous runtime was restored with zero downtime.',
+      failedTitle: 'Update could not be completed',
+      notesLatest: [
+        'This host is already running the latest official Release',
+        'Future Releases will appear quietly here with one-click update',
+      ],
+      notesFallback: ['Includes improvements and fixes. Open Release Notes above for full details.'],
+      steps: [
+        'Download & verify official GitHub Release',
+        'Prepare web, server & CLI bundles',
+        'Atomically swap runtime & sync local skills',
+        'Smoothly restart web service & verify health',
+        'Ready — reload page automatically',
+      ],
+      toastUpgraded: (tag) => `Successfully updated to ${tag}`,
+      toastChecked: 'Refreshed from GitHub Releases',
+      toastCheckFailed: 'Could not reach GitHub Releases',
+      toastCopied: 'Copied: mhm update',
+      toastStartFailed: (err) => `Failed to start update: ${err}`,
+    },
   },
 
   ja: {
@@ -1354,6 +1516,63 @@ const MESSAGES: Record<Locale, AppMessages> = {
       dropinTip: (dir) =>
         `各ホストアプリごとに ${dir} へ YAML ファイルを配置し、ログを ~/logs/<サービス名>/*.log へ出力（またはシンボリックリンク）するだけで自動連携されます。`,
       dropinCodeTitle: 'services.d Drop-in 宣言 + ログディレクトリ規約',
+    },
+    update: {
+      menuLabel: 'バージョンと更新',
+      upToDate: '最新です',
+      updatePill: (tag) => `${tag} 更新`,
+      updatingPill: (pct) => `更新中 ${pct}%`,
+      titleAvail: 'アップデートが利用可能',
+      titleUpdating: (tag) => `${tag} へ更新中`,
+      titleDone: 'アップデート完了',
+      titleRecovered: '更新失敗（自動復旧済）',
+      titleFailed: '更新に失敗しました',
+      titleLatest: '最新バージョンです',
+      subAvail: (date) => `GitHub Release${date ? ` · ${date}` : ''}`,
+      subUpdating: 'バックグラウンドで安全に更新中（閉じても継続）',
+      subDone: 'ヘルスチェック通過・自動で再読み込みします',
+      subRecovered: (ver) => `v${ver} のまま正常稼働を継続中`,
+      subFailed: '更新を完了できませんでした（監視は継続中）',
+      subLatest: '最新の公式 Release を実行中',
+      subNoRelease: '公式 GitHub Release はまだ公開されていません',
+      viewRelease: 'Release ↗',
+      whatsNew: '変更点',
+      btnUpdateNow: (tag) => `今すぐ ${tag} に更新`,
+      btnStarting: '開始中…',
+      btnRetry: '再試行',
+      btnRefreshNow: '今すぐ再読込',
+      btnBackground: '閉じる',
+      recheck: '再確認',
+      checking: '確認中…',
+      back: '戻る',
+      safeHint: 'Web のみ再起動（ログ・Tunnel 維持）、失敗時は自動復旧',
+      cliToggle: 'CLI コマンド',
+      copy: 'コピー',
+      copied: '✓ 済',
+      checkedAt: (ts) => `最終確認：${ts}`,
+      reconnecting: 'Web サービスを再起動中・ヘルスチェック待機中…',
+      reloading: (tag) => `${tag} へ切替完了・ページを再読み込み中…`,
+      doneMsg: (tag) => `${tag} へ更新完了・まもなく再読み込みします…`,
+      recoveredTitle: (ver) => `更新に失敗したため v${ver} へ自動復旧しました`,
+      recoveredDesc: '新バージョンの起動確認に失敗したため、旧バージョンをそのまま復元しました。',
+      failedTitle: 'アップデートを完了できませんでした',
+      notesLatest: [
+        'このホストは最新の公式 Release で稼働中です',
+        '次回 Release 公開時にここへ通知され、ワンクリックで更新できます',
+      ],
+      notesFallback: ['機能改善と不具合修正が含まれます。詳細は右上の Release からご確認ください。'],
+      steps: [
+        '公式 GitHub Release を取得・検証',
+        'フロントエンド・サーバー・CLI を準備',
+        'アトミック切替とローカル Skill を同期',
+        'Web サービスを再起動してヘルスチェック',
+        '準備完了・ページを自動再読み込み',
+      ],
+      toastUpgraded: (tag) => `${tag} への更新が完了しました`,
+      toastChecked: 'GitHub Releases を再確認しました',
+      toastCheckFailed: 'GitHub Releases の確認に失敗しました',
+      toastCopied: 'コピーしました: mhm update',
+      toastStartFailed: (err) => `更新の開始に失敗しました: ${err}`,
     },
   },
 };

@@ -13,6 +13,8 @@ import type {
   ServiceDef,
   ServiceRange,
   ServiceStatus,
+  UpdateJobStatePayload,
+  VersionPayload,
 } from './types';
 
 async function getJson<T>(url: string): Promise<T> {
@@ -119,4 +121,15 @@ export const api = {
     });
     return res.json() as Promise<{ delivered: boolean; channel: string }>;
   },
+  getVersion: (refresh = false) =>
+    getJson<VersionPayload>(`/api/version${refresh ? '?refresh=1' : ''}`),
+  getUpdateStatus: () =>
+    getJson<{ boot: VersionPayload['current']; job: UpdateJobStatePayload | null }>('/api/update/status'),
+  startUpdate: (version?: string) =>
+    postJson<{ started: boolean; alreadyRunning?: boolean; state: UpdateJobStatePayload }>(
+      '/api/update/start',
+      version ? { version } : {},
+    ),
+  getHealth: () =>
+    getJson<{ status: string; version?: string; tag?: string; builtAt?: string }>('/api/health'),
 };

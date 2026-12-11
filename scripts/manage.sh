@@ -615,12 +615,69 @@ PY
 build_and_stage_app() {
   echo ">>> 构建一体化监控前端、服务端与 mhm CLI..."
   (cd "$REPO_DIR/app" && pnpm run build)
-  rm -rf "$APP_RUNTIME_DIR/web"
-  cp "$REPO_DIR/app/dist/server.mjs" "$APP_RUNTIME_DIR/server.mjs"
-  cp "$REPO_DIR/app/dist/mhm.mjs" "$APP_RUNTIME_DIR/mhm.mjs"
-  cp -R "$REPO_DIR/app/dist/web" "$APP_RUNTIME_DIR/web"
+
+  local pkg_ver commit_sha built_at build_src build_tag
+  pkg_ver="$("$NODE_BIN_RESOLVED" -p "require('$REPO_DIR/app/package.json').version" 2>/dev/null || echo "1.2.0")"
+  commit_sha="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo "local")"
+  built_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  build_src="${MHM_BUILD_SOURCE:-local-build}"
+  build_tag="${MHM_BUILD_TAG:-v${pkg_ver}}"
+
+  local next_dir="$DATA_ROOT/app.next"
+  local prev_dir="$DATA_ROOT/app.prev"
+  local prev_old="$DATA_ROOT/app.prev.old"
+
+  rm -rf "$next_dir" "$prev_old"
+  mkdir -p "$next_dir"
+  cp "$REPO_DIR/app/dist/server.mjs" "$next_dir/server.mjs"
+  cp "$REPO_DIR/app/dist/mhm.mjs" "$next_dir/mhm.mjs"
+  cp -R "$REPO_DIR/app/dist/web" "$next_dir/web"
+  cat > "$next_dir/build-meta.json" <<EOF
+{
+  "version": "${pkg_ver}",
+  "tag": "${build_tag}",
+  "commit": "${commit_sha}",
+  "builtAt": "${built_at}",
+  "source": "${build_src}"
+}
+EOF
+
+  if [[ -d "$prev_dir" ]]; then
+    mv "$prev_dir" "$prev_old"
+  fi
+  if [[ -d "$APP_RUNTIME_DIR" ]]; then
+    mv "$APP_RUNTIME_DIR" "$prev_dir"
+  fi
+  mv "$next_dir" "$APP_RUNTIME_DIR"
+  rm -rf "$prev_old"
+
   install_mhm_wrapper
-  echo "[OK] 已同步运行产物到 $APP_RUNTIME_DIR"
+  echo "[OK] 已原子同步运行产物到 $APP_RUNTIME_DIR (v${pkg_ver}, ${commit_sha})"
+}
+
+cmd_build() {
+  require_bins
+  ensure_dirs
+  build_and_stage_app
+  echo ">>> 平滑重启一体化监控台 (local.monitor.web)..."
+  launchctl kickstart -k "gui/${UID_NUM}/local.monitor.web" >/dev/null 2>&1 || bootstrap_label "local.monitor.web"
+  for _ in $(seq 1 20); do
+    if curl -fsS "http://127.0.0.1:${WEB_PORT}/api/health" >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.4
+  done
+  cmd_status
+}
+
+cmd_update() {
+  local mhm_bin
+  mhm_bin="$(resolve_bin mhm || echo "$HOME/.local/bin/mhm")"
+  if [[ ! -x "$mhm_bin" ]]; then
+    echo "未找到全局 mhm CLI，请先执行 ./scripts/manage.sh install" >&2
+    exit 1
+  fi
+  exec "$mhm_bin" update "$@"
 }
 
 install_mhm_wrapper() {
@@ -863,6 +920,8 @@ usage() {
   install | apply [--reset-config]
                     构建前后端、自动检测本机环境（支持 Apple Silicon 与 Intel Mac）、
                     首次自动注册 Beszel 本机节点并启动全部 LaunchAgents（默认保留已有自定义配置）
+  build             本地开发快速构建前后端与 CLI，并仅平滑重启 Web 进程（不断日志与 Tunnel）
+  update [args]     通过 mhm CLI 检查或升级至最新官方 GitHub Release（如 update --check）
   start             启动全部服务
   stop              停止全部服务
   restart           重启全部服务
@@ -880,6 +939,8 @@ EOF
 
 case "${1:-}" in
   install|apply) cmd_install "${2:-}" ;;
+  build)         cmd_build ;;
+  update)        shift; cmd_update "$@" ;;
   start)         cmd_start ;;
   stop)          cmd_stop ;;
   restart)       cmd_stop; cmd_start ;;

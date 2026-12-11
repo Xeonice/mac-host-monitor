@@ -1,6 +1,6 @@
 ---
 name: mac-host-monitor
-description: Install, monitor, triage, and manage Mac Host Monitor on macOS (Apple Silicon & Intel) via the deterministic `mhm` CLI or embedded MCP server (18 tools over local stdio or optional Streamable HTTP `/mcp`). Use whenever the user asks to install Mac Host Monitor, inspect Mac CPU/memory/GPU/power/temperature/disk metrics, find high-CPU containers or processes, check core service uptime/incidents over 1h/24h/7d/30d, triage a slow host or failing service, scan/add/remove monitored services or log sources, query VictoriaLogs, view or tune alert rules and test Telegram/Webhook notifications, or onboard multi-node hosts.
+description: Install, monitor, triage, upgrade, and manage Mac Host Monitor on macOS (Apple Silicon & Intel) via the deterministic `mhm` CLI or embedded MCP server (19 tools over local stdio or optional Streamable HTTP `/mcp`). Use whenever the user asks to install or upgrade Mac Host Monitor, check for newer official GitHub Releases, inspect Mac CPU/memory/GPU/power/temperature/disk metrics, find high-CPU containers or processes, check core service uptime/incidents over 1h/24h/7d/30d, triage a slow host or failing service, scan/add/remove monitored services or log sources, query VictoriaLogs, view or tune alert rules and test Telegram/Webhook notifications, or onboard multi-node hosts.
 ---
 
 # Mac Host Monitor — Agent Skill
@@ -10,7 +10,7 @@ Mac Host Monitor is a single-entry macOS observability suite combining Apple Sil
 ## Interface Routing (CLI vs. MCP)
 
 1. **Local Shell Agents (Claude Code, Codex, Cursor, Antigravity, local Hermes)**: prefer the local **`mhm` CLI with `--json`** (zero daemon overhead, pure JSON output, bypasses Cloudflare Access `401` on `:8095`).
-2. **MCP Hosts & Remote / AgentGateway Agents**: use the embedded MCP server (`18` tools with `readOnlyHint`/`destructiveHint` annotations, `3` Prompts, `3` Resources):
+2. **MCP Hosts & Remote / AgentGateway Agents**: use the embedded MCP server (`19` tools with `readOnlyHint`/`destructiveHint` annotations, `3` Prompts, `3` Resources):
    - **Local `stdio`**: `command: "mhm", args: ["mcp"]` (or `/opt/homebrew/bin/mhm`).
    - **Optional Remote Streamable HTTP**: `POST /mcp` on `:8095` with `Authorization: Bearer <token>` (configured in `~/.config/macmini-monitor/mcp.env`, supporting `readonly` and `admin` scopes).
 3. **Never** call `http://127.0.0.1:8095/api/*` directly—Cloudflare Access deployments enforce `401` on unauthenticated HTTP.
@@ -34,6 +34,8 @@ Mac Host Monitor is a single-entry macOS observability suite combining Apple Sil
 | List / add / remove Vector log sources | `mhm log-source list\|add\|remove --json` | `list_log_sources` / `manage_log_source` | Read/Write |
 | View / update alerts & test notify | `mhm alerts list` / `rule-set <id>` / `test [--direct]` | `get_alerts` / `update_alert_rule` / `send_test_alert` | Read/Write |
 | Multi-node Hub keys & push endpoints | `mhm onboarding --json` | `get_onboarding_info` | Read |
+| Check version & official GitHub Releases | `mhm version --json` / `mhm update --check --json` | `check_for_updates` | Read |
+| Upgrade to latest official Release | `mhm update [--version vX.Y.Z] --json` | _(CLI / Web UI)_ | Local CLI |
 
 ---
 
@@ -66,6 +68,10 @@ Mac Host Monitor is a single-entry macOS observability suite combining Apple Sil
 ### 4. Managing Alerts & Testing Channels
 - Inspect current rules and recent alert history with `mhm alerts list --json` / `get_alerts`.
 - Confirm with the user before changing thresholds, disabling rules (`update_alert_rule`), or sending test notifications (`send_test_alert`).
+
+### 5. Checking & Upgrading Official GitHub Releases
+- Check for updates via `check_for_updates` / `mhm update --check --json` and present the Release version and highlights to the user.
+- After user confirmation, run `mhm update --json` (downloads the official GitHub Release prebuilt bundle with SHA256 verification, atomically swaps the runtime, restarts only `local.monitor.web` without interrupting logs or Cloudflare Tunnel, auto-recovers on health failure, and syncs installed local skills). Users can also upgrade directly from the Web UI sidebar/mobile Preferences sheet with automatic page reload.
 
 ---
 
