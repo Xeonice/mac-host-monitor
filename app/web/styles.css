@@ -603,6 +603,20 @@ html.dark .chart-tip {
 .svc-mini.down { background: var(--w-red-soft); border-color: transparent; color: var(--w-red); }
 
 /* Services View */
+.svc-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.svc-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
 .svc-group-title {
   font-size: 12px;
   font-weight: 600;
@@ -617,6 +631,7 @@ html.dark .chart-tip {
   margin-bottom: 14px;
 }
 .svc-card {
+  position: relative;
   background: var(--w-card);
   border: 0.5px solid var(--w-border);
   border-radius: 13px;
@@ -628,16 +643,144 @@ html.dark .chart-tip {
 }
 .svc-card.warn { border-color: rgba(255, 149, 0, 0.45); }
 .svc-card.down { border-color: rgba(255, 59, 48, 0.50); }
+
+.uptime-wrap {
+  position: relative;
+  user-select: none;
+  touch-action: pan-y;
+}
 .uptime-row {
   display: grid;
-  grid-template-columns: repeat(36, 1fr);
+  grid-template-columns: repeat(48, minmax(0, 1fr));
   gap: 2px;
-  height: 11px;
+  height: 22px;
+  padding: 4px 0;
+  cursor: pointer;
 }
-.u-b { border-radius: 2px; background: var(--w-green-bar); opacity: 0.52; }
-.u-b.warn { background: var(--w-orange-bar); opacity: 1; }
-.u-b.down { background: var(--w-red-bar); opacity: 1; }
-.u-b.empty { background: var(--w-track); opacity: 1; }
+.u-b {
+  border-radius: 2.5px;
+  background: var(--w-green-bar);
+  opacity: 0.62;
+  transition: transform .12s ease, opacity .12s ease, filter .12s ease;
+  transform-origin: center bottom;
+}
+.u-b.warn { background: var(--w-orange-bar); opacity: 0.94; }
+.u-b.down { background: var(--w-red-bar); opacity: 0.96; }
+.u-b.empty { background: var(--w-track); opacity: 0.92; }
+.uptime-row.has-active .u-b { opacity: 0.28; }
+.uptime-row.has-active .u-b.warn,
+.uptime-row.has-active .u-b.down { opacity: 0.55; }
+.uptime-row.has-active .u-b.empty { opacity: 0.42; }
+.uptime-row .u-b.active {
+  opacity: 1 !important;
+  transform: scaleY(1.28);
+  filter: brightness(1.06);
+}
+.uptime-axis {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 9.5px;
+  color: var(--w-text-3);
+  margin-top: 1px;
+  line-height: 1;
+}
+.uptime-tip {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  z-index: 48;
+  pointer-events: none;
+  width: max-content;
+  min-width: 224px;
+  max-width: min(296px, 100%);
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(16px) saturate(180%);
+  -webkit-backdrop-filter: blur(16px) saturate(180%);
+  border: 0.5px solid var(--w-border-strong);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.uptime-tip .chart-tip-k,
+.uptime-tip .chart-tip-v {
+  white-space: nowrap;
+}
+html.dark .uptime-tip {
+  background: rgba(34, 34, 38, 0.94);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.56), inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+}
+.uptime-tip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 4px;
+  margin-bottom: 1px;
+  border-bottom: 0.5px solid var(--w-border);
+}
+.uptime-tip-time {
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--w-text-2);
+  white-space: nowrap;
+}
+.uptime-tip-st {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.uptime-tip-empty {
+  font-size: 11px;
+  color: var(--w-text-3);
+  padding: 2px 0;
+}
+.uptime-tip-inc {
+  margin-top: 3px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--w-orange-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.uptime-tip-inc.down {
+  background: var(--w-red-soft);
+}
+.uptime-tip-inc-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--w-orange);
+}
+.uptime-tip-inc.down .uptime-tip-inc-top {
+  color: var(--w-red);
+}
+.uptime-tip-inc-msg {
+  font-size: 11px;
+  color: var(--w-text);
+  line-height: 1.35;
+  white-space: normal;
+  word-break: break-word;
+}
+.uptime-tip-inc-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 1px;
+}
+.uptime-tip-inc-tags .pill-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+}
 
 /* Tables with physically fixed header + internal-scroll body + multi-sort bar */
 .table-card {
@@ -1520,6 +1663,39 @@ html.dark .mac-sel-menu {
     grid-template-columns: 1fr;
     gap: 10px;
     margin-bottom: 10px;
+  }
+  .svc-actions {
+    width: 100%;
+    gap: 6px;
+  }
+  .svc-actions .btn {
+    flex: 1;
+    justify-content: center;
+    padding: 5px 8px;
+  }
+  .svc-filter-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 7px;
+    margin-bottom: 11px;
+  }
+  .svc-group-seg,
+  .svc-range-seg {
+    width: 100%;
+    display: flex;
+  }
+  .svc-group-seg button,
+  .svc-range-seg button {
+    flex: 1;
+    text-align: center;
+    padding: 4px 6px;
+  }
+  .uptime-row {
+    height: 26px;
+    padding: 5px 0;
+  }
+  .uptime-tip {
+    max-width: calc(100vw - 44px);
   }
   .card {
     padding: 12px 13px;

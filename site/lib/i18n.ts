@@ -134,6 +134,18 @@ export interface SiteCopy {
       probeNow: string;
       groups: { host: string; k8s: string; monitor: string };
       statusUp: string;
+      statusWarn: string;
+      statusDown: string;
+      now: string;
+      tipUptime: string;
+      tipProbes: string;
+      tipLatency: string;
+      tipAllOk: (n: number) => string;
+      tipProbeBreakdown: (total: number, up: number, warn: number, down: number) => string;
+      tipLatencyVal: (avg: number, max: number) => string;
+      tipIncidentTitle: string;
+      sampleIncHermes: string;
+      sampleIncSandbox: string;
       viewLogs: string;
       toastProbed: string;
       toastScanned: string;
@@ -403,6 +415,23 @@ export const COPY: Record<Locale, SiteCopy> = {
         probeNow: '立即探测',
         groups: { host: '宿主机核心服务', k8s: 'Kubernetes / 容器工作负载', monitor: '监控栈自身健康' },
         statusUp: '正常',
+        statusWarn: '降级',
+        statusDown: '异常',
+        now: '现在',
+        tipUptime: '可用率',
+        tipProbes: '探测统计',
+        tipLatency: '响应延迟',
+        tipAllOk: (n) => `${n}/${n} 正常`,
+        tipProbeBreakdown: (total, up, warn, down) => {
+          const parts = [`${up} 正常`];
+          if (warn) parts.push(`${warn} 降级`);
+          if (down) parts.push(`${down} 异常`);
+          return `${total} 次 · ${parts.join(' / ')}`;
+        },
+        tipLatencyVal: (avg, max) => (max > avg ? `均 ${avg} ms · 峰 ${max} ms` : `${avg} ms`),
+        tipIncidentTitle: '最近异常',
+        sampleIncHermes: '上游 MCP 响应超时，已自动重连恢复',
+        sampleIncSandbox: 'Pod 滚动重启期间短暂未就绪',
         viewLogs: '查日志',
         toastProbed: '已完成全量分层探活（11/11 正常）',
         toastScanned: '本机发现 2 个未纳管端口（可用 mhm discover 查看）',
@@ -679,6 +708,23 @@ export const COPY: Record<Locale, SiteCopy> = {
         probeNow: 'Probe Now',
         groups: { host: 'Host Services', k8s: 'Kubernetes / Containers', monitor: 'Monitoring Stack' },
         statusUp: 'Healthy',
+        statusWarn: 'Degraded',
+        statusDown: 'Down',
+        now: 'Now',
+        tipUptime: 'Uptime',
+        tipProbes: 'Probes',
+        tipLatency: 'Latency',
+        tipAllOk: (n) => `${n}/${n} OK`,
+        tipProbeBreakdown: (total, up, warn, down) => {
+          const parts = [`${up} OK`];
+          if (warn) parts.push(`${warn} warn`);
+          if (down) parts.push(`${down} down`);
+          return `${total} total · ${parts.join(' / ')}`;
+        },
+        tipLatencyVal: (avg, max) => (max > avg ? `avg ${avg} ms · max ${max} ms` : `${avg} ms`),
+        tipIncidentTitle: 'Latest Incident',
+        sampleIncHermes: 'Upstream MCP timeout, auto-reconnected',
+        sampleIncSandbox: 'Pod briefly unready during rolling restart',
         viewLogs: 'Logs',
         toastProbed: 'Layered health probe complete (11/11 up)',
         toastScanned: 'Found 2 unmanaged local ports (inspect via mhm discover)',
@@ -955,6 +1001,23 @@ export const COPY: Record<Locale, SiteCopy> = {
         probeNow: '今すぐ確認',
         groups: { host: 'ホスト主要サービス', k8s: 'Kubernetes / コンテナ', monitor: '監視スタック稼働' },
         statusUp: '正常',
+        statusWarn: '劣化',
+        statusDown: '異常',
+        now: '現在',
+        tipUptime: '稼働率',
+        tipProbes: '検証回数',
+        tipLatency: '応答遅延',
+        tipAllOk: (n) => `${n}/${n} 正常`,
+        tipProbeBreakdown: (total, up, warn, down) => {
+          const parts = [`${up} 正常`];
+          if (warn) parts.push(`${warn} 劣化`);
+          if (down) parts.push(`${down} 異常`);
+          return `${total} 回 · ${parts.join(' / ')}`;
+        },
+        tipLatencyVal: (avg, max) => (max > avg ? `平均 ${avg} ms · 最大 ${max} ms` : `${avg} ms`),
+        tipIncidentTitle: '直近の異常',
+        sampleIncHermes: '上流 MCP 応答タイムアウト（自動復旧済）',
+        sampleIncSandbox: 'ローリング再起動中に Pod が一時未準備',
         viewLogs: 'ログ',
         toastProbed: '全サービスのヘルスチェック完了（11/11 正常）',
         toastScanned: '未管理ポート 2 件を検出（mhm discover で確認可能）',

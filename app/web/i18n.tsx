@@ -121,8 +121,18 @@ export interface AppMessages {
     statusUp: string;
     statusWarn: string;
     statusDown: string;
+    statusEmpty: string;
     autoDiscovered: string;
     uptimeTitle: (pct: number, summary: string) => string;
+    rangeStart: { '1h': string; '24h': string; '7d': string; '30d': string };
+    tipUptime: string;
+    tipProbes: string;
+    tipLatency: string;
+    tipNoData: string;
+    tipAllOk: (n: number) => string;
+    tipProbeBreakdown: (total: number, up: number, warn: number, down: number) => string;
+    tipLatencyVal: (avg: number, max: number) => string;
+    tipIncidentTitle: string;
     edit: string;
     remove: string;
     viewLogs: string;
@@ -444,8 +454,23 @@ const MESSAGES: Record<Locale, AppMessages> = {
       statusUp: '正常',
       statusWarn: '降级',
       statusDown: '异常',
+      statusEmpty: '无数据',
       autoDiscovered: '自动发现',
-      uptimeTitle: (pct, summary) => `24h 可用率 ${pct}% · ${summary}`,
+      uptimeTitle: (pct, summary) => `可用率 ${pct}% · ${summary}`,
+      rangeStart: { '1h': '-1h', '24h': '-24h', '7d': '-7d', '30d': '-30d' },
+      tipUptime: '可用率',
+      tipProbes: '探测统计',
+      tipLatency: '响应延迟',
+      tipNoData: '该时段暂无采集记录',
+      tipAllOk: (n) => `${n}/${n} 正常`,
+      tipProbeBreakdown: (total, up, warn, down) => {
+        const parts = [`${up} 正常`];
+        if (warn) parts.push(`${warn} 降级`);
+        if (down) parts.push(`${down} 异常`);
+        return `${total} 次 · ${parts.join(' / ')}`;
+      },
+      tipLatencyVal: (avg, max) => (max > avg ? `均 ${avg} ms · 峰 ${max} ms` : `${avg} ms`),
+      tipIncidentTitle: '最近异常',
       edit: '编辑',
       remove: '移除',
       viewLogs: '查日志',
@@ -770,8 +795,23 @@ const MESSAGES: Record<Locale, AppMessages> = {
       statusUp: 'Healthy',
       statusWarn: 'Degraded',
       statusDown: 'Down',
+      statusEmpty: 'No Data',
       autoDiscovered: 'Auto',
-      uptimeTitle: (pct, summary) => `24h Uptime ${pct}% · ${summary}`,
+      uptimeTitle: (pct, summary) => `Uptime ${pct}% · ${summary}`,
+      rangeStart: { '1h': '-1h', '24h': '-24h', '7d': '-7d', '30d': '-30d' },
+      tipUptime: 'Uptime',
+      tipProbes: 'Probes',
+      tipLatency: 'Latency',
+      tipNoData: 'No probes recorded in this window',
+      tipAllOk: (n) => `${n}/${n} OK`,
+      tipProbeBreakdown: (total, up, warn, down) => {
+        const parts = [`${up} OK`];
+        if (warn) parts.push(`${warn} warn`);
+        if (down) parts.push(`${down} down`);
+        return `${total} total · ${parts.join(' / ')}`;
+      },
+      tipLatencyVal: (avg, max) => (max > avg ? `avg ${avg} ms · max ${max} ms` : `${avg} ms`),
+      tipIncidentTitle: 'Latest Incident',
       edit: 'Edit',
       remove: 'Remove',
       viewLogs: 'Logs',
@@ -1096,8 +1136,23 @@ const MESSAGES: Record<Locale, AppMessages> = {
       statusUp: '正常',
       statusWarn: '劣化',
       statusDown: '異常',
+      statusEmpty: 'データなし',
       autoDiscovered: '自動検出',
-      uptimeTitle: (pct, summary) => `24h 稼働率 ${pct}% · ${summary}`,
+      uptimeTitle: (pct, summary) => `稼働率 ${pct}% · ${summary}`,
+      rangeStart: { '1h': '-1h', '24h': '-24h', '7d': '-7d', '30d': '-30d' },
+      tipUptime: '稼働率',
+      tipProbes: '検証回数',
+      tipLatency: '応答遅延',
+      tipNoData: 'この期間の計測データなし',
+      tipAllOk: (n) => `${n}/${n} 正常`,
+      tipProbeBreakdown: (total, up, warn, down) => {
+        const parts = [`${up} 正常`];
+        if (warn) parts.push(`${warn} 劣化`);
+        if (down) parts.push(`${down} 異常`);
+        return `${total} 回 · ${parts.join(' / ')}`;
+      },
+      tipLatencyVal: (avg, max) => (max > avg ? `平均 ${avg} ms · 最大 ${max} ms` : `${avg} ms`),
+      tipIncidentTitle: '直近の異常',
       edit: '編集',
       remove: '削除',
       viewLogs: 'ログ',
@@ -1326,6 +1381,9 @@ export function translateDynamic(text: string, locale: Locale): string {
     'Vector 运行中': { en: 'Vector Running', ja: 'Vector 稼働中' },
     'Vector 离线': { en: 'Vector Offline', ja: 'Vector 停止中' },
     'TCP 不可达': { en: 'TCP Unreachable', ja: 'TCP 到達不可' },
+    'HTTP 探测失败': { en: 'HTTP Probe Failed', ja: 'HTTP 検証失敗' },
+    'Pod 未就绪': { en: 'Pod Not Ready', ja: 'Pod 未準備' },
+    '存在未就绪 Pod': { en: 'Unready Pod Detected', ja: '未準備の Pod あり' },
     '正常': { en: 'Healthy', ja: '正常' },
   };
   if (exactMap[text]) return exactMap[text][locale];

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from './api';
 import { useI18n, type Locale } from './i18n';
-import type { HostSummary, OverviewPayload, ServiceStatus } from './types';
+import type { HostSummary, OverviewPayload, ServiceRange, ServiceStatus } from './types';
 import { PerfView } from './components/PerfView';
 import { ServicesView } from './components/ServicesView';
 import { ContainersView } from './components/ContainersView';
@@ -28,8 +28,10 @@ export const App: React.FC = () => {
   const [hosts, setHosts] = useState<HostSummary[]>([]);
   const [selectedHost, setSelectedHost] = useState('');
   const [range, setRange] = useState<'1h' | '24h' | '7d' | '30d'>('1h');
+  const [svcRange, setSvcRange] = useState<ServiceRange>('24h');
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
   const [services, setServices] = useState<ServiceStatus[]>([]);
+  const [detailedServices, setDetailedServices] = useState<ServiceStatus[] | null>(null);
   const [checkedAt, setCheckedAt] = useState(0);
   const [refreshingSvc, setRefreshingSvc] = useState(false);
   const [logTargetService, setLogTargetService] = useState('all');
@@ -87,11 +89,35 @@ export const App: React.FC = () => {
     return () => es.close();
   }, [selectedHost, range]);
 
+  const lastProbeCycleTs = services[0]?.checkedAt || 0;
+
+  // Fetch detailed service buckets for the active time range when viewing Services tab
+  useEffect(() => {
+    if (tab !== 'services' || !selectedHost) return;
+    let cancelled = false;
+    void api
+      .getServices(selectedHost, svcRange)
+      .then((res) => {
+        if (cancelled) return;
+        setDetailedServices(res.services);
+        if (res.checkedAt) {
+          setCheckedAt((cur) => (res.checkedAt > cur ? res.checkedAt : cur));
+        }
+      })
+      .catch(() => {
+        // fallback to lightweight SSE services list
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, selectedHost, svcRange, lastProbeCycleTs]);
+
   const handleRefreshServices = async () => {
     setRefreshingSvc(true);
     try {
-      const res = await api.refreshServices();
+      const res = await api.refreshServices(selectedHost || undefined, svcRange);
       setServices(res.services);
+      setDetailedServices(res.services);
       setCheckedAt(res.checkedAt);
       showToast(t.sidebar.toastRefreshed);
     } finally {
@@ -339,14 +365,18 @@ export const App: React.FC = () => {
 
           {tab === 'services' && (
             <ServicesView
-              services={services}
+              services={detailedServices ?? services}
               hosts={hosts}
+              hostName={selectedHost}
+              range={svcRange}
+              onRangeChange={setSvcRange}
               checkedAt={checkedAt}
               refreshing={refreshingSvc}
               onRefresh={() => void handleRefreshServices()}
               onServicesUpdated={(items) => {
                 const filtered = selectedHost ? items.filter((s) => s.host === selectedHost) : items;
                 setServices(filtered);
+                setDetailedServices(filtered);
                 setCheckedAt(Date.now());
               }}
               onJumpLogs={jumpToLogs}

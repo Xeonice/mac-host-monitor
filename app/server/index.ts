@@ -22,6 +22,7 @@ import { localCollector } from './macmon.js';
 import {
   deleteDropinService,
   loadServicesConfig,
+  normalizeServiceRange,
   probeScheduler,
   saveDropinService,
   testServiceDefinition,
@@ -348,18 +349,21 @@ app.get('/api/stream', (c) => {
 
 app.get('/api/services', (c) => {
   const host = c.req.query('host');
-  const items = host
-    ? probeScheduler.snapshots.filter((s) => s.host === host)
-    : probeScheduler.snapshots;
+  const range = normalizeServiceRange(c.req.query('range'));
+  const items = probeScheduler.getSnapshotsForRange(range, host);
   return c.json({
     checkedAt: probeScheduler.lastCycleAt,
+    range,
     services: items,
   });
 });
 
 app.post('/api/services/refresh', async (c) => {
-  const items = await probeScheduler.runCycle();
-  return c.json({ checkedAt: probeScheduler.lastCycleAt, services: items });
+  const host = c.req.query('host');
+  const range = normalizeServiceRange(c.req.query('range'));
+  await probeScheduler.runCycle();
+  const items = probeScheduler.getSnapshotsForRange(range, host);
+  return c.json({ checkedAt: probeScheduler.lastCycleAt, range, services: items });
 });
 
 app.get('/api/services/definitions', (c) => {
@@ -388,10 +392,13 @@ app.post('/api/services/test', async (c) => {
 app.post('/api/services', async (c) => {
   const body = (await c.req.json().catch(() => null)) as Partial<ServiceDef> | null;
   if (!body) return c.json({ error: '无效请求体' }, 400);
+  const host = c.req.query('host');
+  const range = normalizeServiceRange(c.req.query('range'));
   try {
     const saved = saveDropinService(body);
-    const items = await probeScheduler.runCycle();
-    return c.json({ saved: { ...saved, _sourceFile: undefined }, services: items });
+    await probeScheduler.runCycle();
+    const items = probeScheduler.getSnapshotsForRange(range, host);
+    return c.json({ saved: { ...saved, _sourceFile: undefined }, range, services: items });
   } catch (err: any) {
     return c.json({ error: err?.message || '保存服务失败' }, 400);
   }
@@ -399,12 +406,15 @@ app.post('/api/services', async (c) => {
 
 app.delete('/api/services/:id', async (c) => {
   const id = c.req.param('id');
+  const host = c.req.query('host');
+  const range = normalizeServiceRange(c.req.query('range'));
   const res = deleteDropinService(id);
   if (!res.deleted) {
     return c.json({ error: '仅支持删除通过页面或 services.d/ 添加的服务（主配置请在 services.yaml 中修改）' }, 404);
   }
-  const items = await probeScheduler.runCycle();
-  return c.json({ deleted: true, services: items });
+  await probeScheduler.runCycle();
+  const items = probeScheduler.getSnapshotsForRange(range, host);
+  return c.json({ deleted: true, range, services: items });
 });
 
 app.get('/api/nodes/onboarding', async (c) => {

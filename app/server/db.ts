@@ -43,6 +43,25 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_svc_checks_lookup ON service_checks (host_id, service_id, ts);
 
+  CREATE TABLE IF NOT EXISTS service_checks_hourly (
+    hour_ts INTEGER NOT NULL,
+    host_id TEXT NOT NULL,
+    service_id TEXT NOT NULL,
+    total_count INTEGER NOT NULL DEFAULT 0,
+    up_count INTEGER NOT NULL DEFAULT 0,
+    warn_count INTEGER NOT NULL DEFAULT 0,
+    down_count INTEGER NOT NULL DEFAULT 0,
+    latency_sum INTEGER NOT NULL DEFAULT 0,
+    latency_count INTEGER NOT NULL DEFAULT 0,
+    latency_max INTEGER NOT NULL DEFAULT 0,
+    last_incident_ts INTEGER,
+    last_incident_status TEXT,
+    last_incident_summary TEXT,
+    last_incident_layers_json TEXT,
+    PRIMARY KEY (host_id, service_id, hour_ts)
+  );
+  CREATE INDEX IF NOT EXISTS idx_svc_hourly_lookup ON service_checks_hourly (host_id, service_id, hour_ts);
+
   CREATE TABLE IF NOT EXISTS alert_rules (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -216,10 +235,128 @@ export function getRecentAlertEvents(limit = 40) {
     }>;
 }
 
+const upsertServiceHourlyStmt = db.prepare(`
+  INSERT INTO service_checks_hourly (
+    hour_ts, host_id, service_id,
+    total_count, up_count, warn_count, down_count,
+    latency_sum, latency_count, latency_max,
+    last_incident_ts, last_incident_status, last_incident_summary, last_incident_layers_json
+  ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(host_id, service_id, hour_ts) DO UPDATE SET
+    total_count = service_checks_hourly.total_count + 1,
+    up_count = service_checks_hourly.up_count + excluded.up_count,
+    warn_count = service_checks_hourly.warn_count + excluded.warn_count,
+    down_count = service_checks_hourly.down_count + excluded.down_count,
+    latency_sum = service_checks_hourly.latency_sum + excluded.latency_sum,
+    latency_count = service_checks_hourly.latency_count + excluded.latency_count,
+    latency_max = MAX(service_checks_hourly.latency_max, excluded.latency_max),
+    last_incident_ts = CASE
+      WHEN excluded.last_incident_ts IS NOT NULL AND (
+        service_checks_hourly.last_incident_status IS NULL
+        OR excluded.last_incident_status = 'down'
+        OR service_checks_hourly.last_incident_status != 'down'
+      ) THEN excluded.last_incident_ts
+      ELSE service_checks_hourly.last_incident_ts
+    END,
+    last_incident_status = CASE
+      WHEN excluded.last_incident_ts IS NOT NULL AND (
+        service_checks_hourly.last_incident_status IS NULL
+        OR excluded.last_incident_status = 'down'
+        OR service_checks_hourly.last_incident_status != 'down'
+      ) THEN excluded.last_incident_status
+      ELSE service_checks_hourly.last_incident_status
+    END,
+    last_incident_summary = CASE
+      WHEN excluded.last_incident_ts IS NOT NULL AND (
+        service_checks_hourly.last_incident_status IS NULL
+        OR excluded.last_incident_status = 'down'
+        OR service_checks_hourly.last_incident_status != 'down'
+      ) THEN excluded.last_incident_summary
+      ELSE service_checks_hourly.last_incident_summary
+    END,
+    last_incident_layers_json = CASE
+      WHEN excluded.last_incident_ts IS NOT NULL AND (
+        service_checks_hourly.last_incident_status IS NULL
+        OR excluded.last_incident_status = 'down'
+        OR service_checks_hourly.last_incident_status != 'down'
+      ) THEN excluded.last_incident_layers_json
+      ELSE service_checks_hourly.last_incident_layers_json
+    END
+`);
+
+export function recordServiceCheckHourly(row: {
+  ts: number;
+  hostId: string;
+  serviceId: string;
+  status: string;
+  latencyMs: number;
+  summary: string;
+  layersJson: string;
+}) {
+  const hourTs = Math.floor(row.ts / 3600_000) * 3600_000;
+  const isUp = row.status === 'up' ? 1 : 0;
+  const isWarn = row.status === 'warn' ? 1 : 0;
+  const isDown = row.status === 'down' ? 1 : 0;
+  const hasLat = row.latencyMs > 0;
+  const isIncident = row.status === 'warn' || row.status === 'down';
+  upsertServiceHourlyStmt.run(
+    hourTs,
+    row.hostId,
+    row.serviceId,
+    isUp,
+    isWarn,
+    isDown,
+    hasLat ? row.latencyMs : 0,
+    hasLat ? 1 : 0,
+    hasLat ? row.latencyMs : 0,
+    isIncident ? row.ts : null,
+    isIncident ? row.status : null,
+    isIncident ? row.summary : null,
+    isIncident ? row.layersJson : null,
+  );
+}
+
+// One-time startup backfill so 30d view immediately inherits existing service_checks history
+(function backfillServiceChecksHourly() {
+  const existing = db.prepare('SELECT COUNT(*) AS c FROM service_checks_hourly').get() as { c: number } | undefined;
+  if (existing && existing.c > 0) return;
+  const rows = db
+    .prepare('SELECT ts, host_id, service_id, status, latency_ms, summary, layers_json FROM service_checks ORDER BY ts ASC')
+    .all() as Array<{
+      ts: number;
+      host_id: string;
+      service_id: string;
+      status: string;
+      latency_ms: number;
+      summary: string;
+      layers_json: string;
+    }>;
+  if (!rows.length) return;
+  db.exec('BEGIN');
+  try {
+    for (const r of rows) {
+      recordServiceCheckHourly({
+        ts: r.ts,
+        hostId: r.host_id,
+        serviceId: r.service_id,
+        status: r.status,
+        latencyMs: r.latency_ms,
+        summary: r.summary,
+        layersJson: r.layers_json,
+      });
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+})();
+
 export function pruneOldData() {
   const cutoff7d = Date.now() - 7 * 24 * 3600 * 1000;
   const cutoff30d = Date.now() - 30 * 24 * 3600 * 1000;
   db.prepare('DELETE FROM macmon_samples WHERE ts < ?').run(cutoff7d);
   db.prepare('DELETE FROM service_checks WHERE ts < ?').run(cutoff7d);
+  db.prepare('DELETE FROM service_checks_hourly WHERE hour_ts < ?').run(cutoff30d);
   db.prepare('DELETE FROM alert_events WHERE ts < ?').run(cutoff30d);
 }

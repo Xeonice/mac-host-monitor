@@ -13,6 +13,29 @@ export interface ProbeLayer {
   state: 'ok' | 'warn' | 'down';
 }
 
+export type ServiceRange = '1h' | '24h' | '7d' | '30d';
+
+export interface ServiceBucketIncident {
+  ts: number;
+  status: 'warn' | 'down';
+  summary: string;
+  failedLayers: string[];
+}
+
+export interface ServiceBucket {
+  startTs: number;
+  endTs: number;
+  status: 'up' | 'warn' | 'down' | 'empty';
+  total: number;
+  upCount: number;
+  warnCount: number;
+  downCount: number;
+  uptimePct: number | null;
+  avgLatencyMs: number;
+  maxLatencyMs: number;
+  incident?: ServiceBucketIncident;
+}
+
 export interface ServiceStatus {
   id: string;
   badge: string;
@@ -28,7 +51,10 @@ export interface ServiceStatus {
   editable?: boolean;
   checkedAt: number;
   uptime24h: number;
+  range?: ServiceRange;
+  uptimePct?: number;
   strip: Array<'up' | 'warn' | 'down' | 'empty'>;
+  buckets?: ServiceBucket[];
 }
 
 export interface JsonAssertion {

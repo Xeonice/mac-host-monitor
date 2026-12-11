@@ -11,6 +11,7 @@ import type {
   OverviewPayload,
   ProbeLayer,
   ServiceDef,
+  ServiceRange,
   ServiceStatus,
 } from './types';
 
@@ -35,13 +36,20 @@ export const api = {
   getHosts: () => getJson<{ hosts: HostSummary[] }>('/api/hosts'),
   getOverview: (host: string, range: string) =>
     getJson<OverviewPayload>(`/api/overview?host=${encodeURIComponent(host)}&range=${encodeURIComponent(range)}`),
-  getServices: (host?: string) =>
-    getJson<{ checkedAt: number; services: ServiceStatus[] }>(
-      host ? `/api/services?host=${encodeURIComponent(host)}` : '/api/services',
-    ),
-  refreshServices: async () => {
-    const res = await fetch('/api/services/refresh', { method: 'POST' });
-    return res.json() as Promise<{ checkedAt: number; services: ServiceStatus[] }>;
+  getServices: (host?: string, range: ServiceRange = '24h') => {
+    const qs = new URLSearchParams();
+    if (host) qs.set('host', host);
+    qs.set('range', range);
+    return getJson<{ checkedAt: number; range: ServiceRange; services: ServiceStatus[] }>(
+      `/api/services?${qs.toString()}`,
+    );
+  },
+  refreshServices: async (host?: string, range: ServiceRange = '24h') => {
+    const qs = new URLSearchParams();
+    if (host) qs.set('host', host);
+    qs.set('range', range);
+    const res = await fetch(`/api/services/refresh?${qs.toString()}`, { method: 'POST' });
+    return res.json() as Promise<{ checkedAt: number; range: ServiceRange; services: ServiceStatus[] }>;
   },
   getServiceDefinitions: () => getJson<{ definitions: ServiceDef[] }>('/api/services/definitions'),
   discoverServices: () => getJson<{ scannedAt: number; candidates: DiscoveredCandidate[] }>('/api/services/discover'),
@@ -50,13 +58,23 @@ export const api = {
       '/api/services/test',
       def,
     ),
-  saveService: (def: Partial<ServiceDef>) =>
-    postJson<{ saved: ServiceDef; services: ServiceStatus[] }>('/api/services', def),
-  deleteService: async (id: string) => {
-    const res = await fetch(`/api/services/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  saveService: (def: Partial<ServiceDef>, host?: string, range: ServiceRange = '24h') => {
+    const qs = new URLSearchParams();
+    if (host) qs.set('host', host);
+    qs.set('range', range);
+    return postJson<{ saved: ServiceDef; range: ServiceRange; services: ServiceStatus[] }>(
+      `/api/services?${qs.toString()}`,
+      def,
+    );
+  },
+  deleteService: async (id: string, host?: string, range: ServiceRange = '24h') => {
+    const qs = new URLSearchParams();
+    if (host) qs.set('host', host);
+    qs.set('range', range);
+    const res = await fetch(`/api/services/${encodeURIComponent(id)}?${qs.toString()}`, { method: 'DELETE' });
     const data = (await res.json().catch(() => ({}))) as any;
     if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
-    return data as { deleted: boolean; services: ServiceStatus[] };
+    return data as { deleted: boolean; range: ServiceRange; services: ServiceStatus[] };
   },
   getNodeOnboarding: () => getJson<NodeOnboardingInfo>('/api/nodes/onboarding'),
   getContainers: (host: string) =>

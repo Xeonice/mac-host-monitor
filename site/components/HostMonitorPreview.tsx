@@ -146,6 +146,308 @@ const INITIAL_LOGS = [
 
 const CORE_BARS = [44, 39, 34, 28, 25, 21, 31, 27, 24, 22, 19, 18, 16, 15, 14, 13, 12, 11];
 
+interface PreviewBucket {
+  timeLabel: string;
+  status: 'up' | 'warn' | 'down';
+  total: number;
+  upCount: number;
+  warnCount: number;
+  downCount: number;
+  uptimePct: number;
+  avgMs: number;
+  maxMs: number;
+  incident?: {
+    ts: string;
+    status: 'warn' | 'down';
+    summary: string;
+    failedLayers: string[];
+  };
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+function formatSlotLabel(range: RangeKey, idx: number, count: number): string {
+  // Deterministic anchor: 2026-12-11 17:00
+  const baseDay = 11;
+  const baseMonth = 12;
+  const stepBack = count - 1 - idx;
+  if (range === '1h') {
+    const endMinTotal = 17 * 60 - stepBack * 2;
+    const startMinTotal = endMinTotal - 2;
+    const sh = Math.floor((startMinTotal + 1440) / 60) % 24;
+    const sm = (startMinTotal + 1440) % 60;
+    const eh = Math.floor((endMinTotal + 1440) / 60) % 24;
+    const em = (endMinTotal + 1440) % 60;
+    return `${pad2(baseMonth)}-${pad2(baseDay)} ${pad2(sh)}:${pad2(sm)} – ${pad2(eh)}:${pad2(em)}`;
+  }
+  if (range === '24h') {
+    const endMinTotal = 17 * 60 - stepBack * 30;
+    const startMinTotal = endMinTotal - 30;
+    const dayShift = startMinTotal < 0 ? -1 : 0;
+    const sh = Math.floor((startMinTotal + 1440) / 60) % 24;
+    const sm = (startMinTotal + 1440) % 60;
+    const eh = Math.floor((endMinTotal + 1440) / 60) % 24;
+    const em = (endMinTotal + 1440) % 60;
+    return `${pad2(baseMonth)}-${pad2(baseDay + dayShift)} ${pad2(sh)}:${pad2(sm)} – ${pad2(eh)}:${pad2(em)}`;
+  }
+  if (range === '7d') {
+    const endHourTotal = 16 - stepBack * 4;
+    const startHourTotal = endHourTotal - 4;
+    const dayOffset = Math.floor(startHourTotal / 24);
+    const d = baseDay + dayOffset;
+    const sh = ((startHourTotal % 24) + 24) % 24;
+    const eh = ((endHourTotal % 24) + 24) % 24;
+    return `${pad2(baseMonth)}-${pad2(d)} ${pad2(sh)}:00 – ${pad2(eh)}:00`;
+  }
+  // 30d: daily buckets ending Dec 11
+  const d = new Date(Date.UTC(2026, 11, 11 - stepBack));
+  return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
+function buildPreviewBuckets(
+  svcId: string,
+  baseMs: number,
+  range: RangeKey,
+  incHermes: string,
+  incSandbox: string,
+): { buckets: PreviewBucket[]; uptimePct: number } {
+  const spec: Record<RangeKey, { count: number; probesPerBucket: number }> = {
+    '1h': { count: 30, probesPerBucket: 4 },
+    '24h': { count: 48, probesPerBucket: 60 },
+    '7d': { count: 42, probesPerBucket: 480 },
+    '30d': { count: 30, probesPerBucket: 2880 },
+  };
+  const { count, probesPerBucket } = spec[range];
+  const hermesWarnIdx = range === '1h' ? 19 : range === '24h' ? 32 : range === '7d' ? 35 : 27;
+  const sandboxDownIdx = range === '1h' ? -1 : range === '24h' ? 14 : range === '7d' ? 24 : 22;
+
+  let totalAll = 0;
+  let upAll = 0;
+
+  const buckets: PreviewBucket[] = Array.from({ length: count }, (_, idx) => {
+    const jitter = ((idx * 7 + baseMs) % 5) - 2;
+    const avgMs = Math.max(2, baseMs + jitter);
+    let maxMs = avgMs + 3 + (idx % 4);
+    let warnCount = 0;
+    let downCount = 0;
+    let incident: PreviewBucket['incident'];
+
+    if (svcId === 'hermes-gateway' && idx === hermesWarnIdx) {
+      warnCount = range === '1h' ? 1 : 2;
+      maxMs = 184;
+      const incTs = range === '1h' ? '16:39:12' : range === '24h' ? '09:14:30' : '14:11:30';
+      incident = {
+        ts: incTs,
+        status: 'warn',
+        summary: incHermes,
+        failedLayers: ['HTTP 504 Timeout'],
+      };
+    } else if (svcId === 'sandbox-mgr' && idx === sandboxDownIdx) {
+      downCount = 1;
+      maxMs = 148;
+      const incTs = range === '24h' ? '00:18:12' : '09:42:12';
+      incident = {
+        ts: incTs,
+        status: 'down',
+        summary: incSandbox,
+        failedLayers: ['K8s Pod 1/2 Ready'],
+      };
+    }
+
+    const upCount = Math.max(0, probesPerBucket - warnCount - downCount);
+    totalAll += probesPerBucket;
+    upAll += upCount;
+    const status: PreviewBucket['status'] = downCount > 0 ? 'down' : warnCount > 0 ? 'warn' : 'up';
+    return {
+      timeLabel: formatSlotLabel(range, idx, count),
+      status,
+      total: probesPerBucket,
+      upCount,
+      warnCount,
+      downCount,
+      uptimePct: Number(((upCount / probesPerBucket) * 100).toFixed(2)),
+      avgMs,
+      maxMs,
+      ...(incident ? { incident } : {}),
+    };
+  });
+
+  const uptimePct = totalAll > 0 ? Number(((upAll / totalAll) * 100).toFixed(2)) : 100;
+  return { buckets, uptimePct };
+}
+
+const PreviewUptimeStrip: React.FC<{
+  buckets: PreviewBucket[];
+  range: RangeKey;
+  copy: (typeof COPY)['zh']['app']['services'];
+  onInspectIncident: () => void;
+}> = ({ buckets, range, copy, onInspectIncident }) => {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [pinnedIdx, setPinnedIdx] = useState<number | null>(null);
+  const touchMetaRef = useRef<{ startedSame: boolean; moved: boolean; lastAt: number }>({
+    startedSame: false,
+    moved: false,
+    lastAt: 0,
+  });
+
+  useEffect(() => {
+    setPinnedIdx(null);
+    setHoverIdx(null);
+  }, [range]);
+
+  useEffect(() => {
+    if (pinnedIdx === null) return;
+    const onOutside = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setPinnedIdx(null);
+      }
+    };
+    document.addEventListener('pointerdown', onOutside);
+    return () => document.removeEventListener('pointerdown', onOutside);
+  }, [pinnedIdx]);
+
+  const idxFromClientX = (clientX: number): number | null => {
+    const el = rowRef.current;
+    if (!el || buckets.length === 0) return null;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return null;
+    const ratio = Math.max(0, Math.min(0.9999, (clientX - rect.left) / rect.width));
+    return Math.floor(ratio * buckets.length);
+  };
+
+  const activeIdx = pinnedIdx !== null ? pinnedIdx : hoverIdx;
+  const safeIdx = activeIdx !== null ? Math.min(Math.max(0, activeIdx), buckets.length - 1) : null;
+  const active = safeIdx !== null ? buckets[safeIdx] : null;
+  const ratioPct = safeIdx !== null ? ((safeIdx + 0.5) / buckets.length) * 100 : 50;
+
+  const stMeta = (st: PreviewBucket['status']) => {
+    if (st === 'down') return { label: copy.statusDown, color: 'var(--w-red)', dot: 'down' };
+    if (st === 'warn') return { label: copy.statusWarn, color: 'var(--w-orange)', dot: 'warn' };
+    return { label: copy.statusUp, color: 'var(--w-green)', dot: 'up' };
+  };
+
+  return (
+    <div ref={wrapRef} className="uptime-wrap">
+      <div
+        ref={rowRef}
+        className={`uptime-row ${safeIdx !== null ? 'has-active' : ''}`}
+        style={{ gridTemplateColumns: `repeat(${buckets.length}, minmax(0, 1fr))` }}
+        onMouseMove={(e) => {
+          const idx = idxFromClientX(e.clientX);
+          if (idx !== null) setHoverIdx(idx);
+        }}
+        onMouseLeave={() => setHoverIdx(null)}
+        onTouchStart={(e) => {
+          if (!e.touches[0]) return;
+          const idx = idxFromClientX(e.touches[0].clientX);
+          if (idx === null) return;
+          touchMetaRef.current = { startedSame: pinnedIdx === idx, moved: false, lastAt: Date.now() };
+          setPinnedIdx(idx);
+        }}
+        onTouchMove={(e) => {
+          if (!e.touches[0]) return;
+          const idx = idxFromClientX(e.touches[0].clientX);
+          if (idx === null) return;
+          touchMetaRef.current.moved = true;
+          touchMetaRef.current.lastAt = Date.now();
+          setPinnedIdx(idx);
+        }}
+        onTouchEnd={() => {
+          touchMetaRef.current.lastAt = Date.now();
+          if (touchMetaRef.current.startedSame && !touchMetaRef.current.moved) {
+            setPinnedIdx(null);
+          }
+        }}
+        onClick={(e) => {
+          if (Date.now() - touchMetaRef.current.lastAt < 500) return;
+          const idx = idxFromClientX(e.clientX);
+          if (idx === null) return;
+          if (buckets[idx]?.incident) onInspectIncident();
+        }}
+      >
+        {buckets.map((b, idx) => (
+          <span
+            key={idx}
+            className={`u-b ${b.status === 'up' ? '' : b.status} ${safeIdx === idx ? 'active' : ''}`}
+          />
+        ))}
+      </div>
+
+      <div className="uptime-axis tnum" aria-hidden="true">
+        <span>-{range}</span>
+        <span>{copy.now}</span>
+      </div>
+
+      {active && (
+        <div
+          className="uptime-tip tnum"
+          role="tooltip"
+          style={{
+            left: `${ratioPct.toFixed(2)}%`,
+            transform: `translateX(-${ratioPct.toFixed(2)}%)`,
+          }}
+        >
+          <div className="uptime-tip-head">
+            <span className="uptime-tip-time">{active.timeLabel}</span>
+            <span className="uptime-tip-st" style={{ color: stMeta(active.status).color }}>
+              <span className={`sdot ${stMeta(active.status).dot}`} />
+              {stMeta(active.status).label}
+            </span>
+          </div>
+          <div className="uptime-tip-row">
+            <span className="uptime-tip-k">{copy.tipUptime}</span>
+            <strong
+              className="uptime-tip-v"
+              style={{
+                color:
+                  active.status === 'down'
+                    ? 'var(--w-red)'
+                    : active.status === 'warn'
+                      ? 'var(--w-orange)'
+                      : 'var(--w-green)',
+              }}
+            >
+              {active.uptimePct.toFixed(1)}%
+            </strong>
+          </div>
+          <div className="uptime-tip-row">
+            <span className="uptime-tip-k">{copy.tipProbes}</span>
+            <strong className="uptime-tip-v">
+              {active.warnCount === 0 && active.downCount === 0
+                ? copy.tipAllOk(active.total)
+                : copy.tipProbeBreakdown(active.total, active.upCount, active.warnCount, active.downCount)}
+            </strong>
+          </div>
+          <div className="uptime-tip-row">
+            <span className="uptime-tip-k">{copy.tipLatency}</span>
+            <strong className="uptime-tip-v">{copy.tipLatencyVal(active.avgMs, active.maxMs)}</strong>
+          </div>
+          {active.incident && (
+            <div className={`uptime-tip-inc ${active.incident.status}`}>
+              <div className="uptime-tip-inc-top">
+                <span>{copy.tipIncidentTitle}</span>
+                <span>{active.incident.ts}</span>
+              </div>
+              <div className="uptime-tip-inc-msg">{active.incident.summary}</div>
+              <div className="uptime-tip-inc-tags">
+                {active.incident.failedLayers.map((fl) => (
+                  <span key={fl} className={`pill-tag ${active.incident!.status}`}>
+                    {fl}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
 const HoverAreaChart: React.FC<{
   id: string;
   values: number[];
@@ -231,6 +533,7 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
   const [services, setServices] = useState(INITIAL_SERVICES);
   const [checkedTs, setCheckedTs] = useState('16:59:30');
   const [svcGroup, setSvcGroup] = useState<'all' | 'host' | 'k8s' | 'monitor'>('all');
+  const [svcRange, setSvcRange] = useState<RangeKey>('24h');
 
   const [ctTab, setCtTab] = useState<'containers' | 'processes'>('containers');
   const [ctSearch, setCtSearch] = useState('');
@@ -794,21 +1097,7 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
                   <div className="w-page-title">{c.services.title}</div>
                   <div className="w-page-sub tnum">{c.services.sub(checkedTs)}</div>
                 </div>
-                <div className="w-toolbar-right">
-                  <div className="w-seg">
-                    {(
-                      [
-                        ['all', c.services.all],
-                        ['host', c.services.host],
-                        ['k8s', c.services.k8s],
-                        ['monitor', c.services.monitor],
-                      ] as const
-                    ).map(([k, lbl]) => (
-                      <button key={k} type="button" className={svcGroup === k ? 'active' : ''} onClick={() => setSvcGroup(k)}>
-                        {lbl}
-                      </button>
-                    ))}
-                  </div>
+                <div className="w-toolbar-right svc-actions">
                   <button type="button" className="w-btn" onClick={() => showToast(c.services.toastScanned)}>
                     {c.services.scan}
                   </button>
@@ -831,6 +1120,30 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
                 </div>
               </div>
 
+              <div className="svc-filter-bar">
+                <div className="w-seg svc-group-seg">
+                  {(
+                    [
+                      ['all', c.services.all],
+                      ['host', c.services.host],
+                      ['k8s', c.services.k8s],
+                      ['monitor', c.services.monitor],
+                    ] as const
+                  ).map(([k, lbl]) => (
+                    <button key={k} type="button" className={svcGroup === k ? 'active' : ''} onClick={() => setSvcGroup(k)}>
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+                <div className="w-seg svc-range-seg">
+                  {(['1h', '24h', '7d', '30d'] as RangeKey[]).map((k) => (
+                    <button key={k} type="button" className={svcRange === k ? 'active' : ''} onClick={() => setSvcRange(k)}>
+                      {c.perf.ranges[k]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               {(['host', 'k8s', 'monitor'] as const)
                 .filter((g) => svcGroup === 'all' || svcGroup === g)
                 .map((g) => (
@@ -839,37 +1152,47 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
                     <div className="svc-grid">
                       {services
                         .filter((s) => s.group === g)
-                        .map((s) => (
-                          <div key={s.id} className="svc-card">
-                            <div className="svc-card-top">
-                              <strong className="svc-card-name">
-                                <span className="sdot up" />
-                                {s.name}
-                              </strong>
-                              <span className="svc-card-st">{c.services.statusUp}</span>
-                            </div>
-                            <div className="svc-layers">
-                              {s.layers.map((l) => (
-                                <span key={l} className="pill-tag">
-                                  {l}
+                        .map((s) => {
+                          const { buckets, uptimePct } = buildPreviewBuckets(
+                            s.id,
+                            s.ms,
+                            svcRange,
+                            c.services.sampleIncHermes,
+                            c.services.sampleIncSandbox,
+                          );
+                          return (
+                            <div key={s.id} className="svc-card">
+                              <div className="svc-card-top">
+                                <strong className="svc-card-name">
+                                  <span className="sdot up" />
+                                  {s.name}
+                                </strong>
+                                <span className="svc-card-st">{c.services.statusUp}</span>
+                              </div>
+                              <div className="svc-layers">
+                                {s.layers.map((l) => (
+                                  <span key={l} className="pill-tag">
+                                    {l}
+                                  </span>
+                                ))}
+                              </div>
+                              <PreviewUptimeStrip
+                                buckets={buckets}
+                                range={svcRange}
+                                copy={c.services}
+                                onInspectIncident={() => jumpToLogs(s.logSvc)}
+                              />
+                              <div className="svc-card-foot tnum">
+                                <span>
+                                  {svcRange} {uptimePct.toFixed(2)}% · {s.ms} ms
                                 </span>
-                              ))}
+                                <button type="button" className="w-btn link" onClick={() => jumpToLogs(s.logSvc)}>
+                                  {c.services.viewLogs}
+                                </button>
+                              </div>
                             </div>
-                            <div className="uptime-row">
-                              {Array.from({ length: 24 }, (_, idx) => (
-                                <span key={idx} className={`u-b ${s.id === 'hermes-gateway' && idx === 16 ? 'warn' : ''}`} />
-                              ))}
-                            </div>
-                            <div className="svc-card-foot tnum">
-                              <span>
-                                24h {s.uptime.toFixed(2)}% · {s.ms} ms
-                              </span>
-                              <button type="button" className="w-btn link" onClick={() => jumpToLogs(s.logSvc)}>
-                                {c.services.viewLogs}
-                              </button>
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                     </div>
                   </div>
                 ))}

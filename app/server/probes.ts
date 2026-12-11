@@ -5,7 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import yaml from 'js-yaml';
-import { db } from './db.js';
+import { db, recordServiceCheckHourly } from './db.js';
 import { evaluateServiceAlerts } from './alerts.js';
 import { getLocalHostName } from './beszel.js';
 import {
@@ -68,6 +68,29 @@ export interface ServiceDef {
   [key: string]: any;
 }
 
+export type ServiceRange = '1h' | '24h' | '7d' | '30d';
+
+export interface ServiceBucketIncident {
+  ts: number;
+  status: 'warn' | 'down';
+  summary: string;
+  failedLayers: string[];
+}
+
+export interface ServiceBucket {
+  startTs: number;
+  endTs: number;
+  status: 'up' | 'warn' | 'down' | 'empty';
+  total: number;
+  upCount: number;
+  warnCount: number;
+  downCount: number;
+  uptimePct: number | null;
+  avgLatencyMs: number;
+  maxLatencyMs: number;
+  incident?: ServiceBucketIncident;
+}
+
 export interface ServiceStatusSnapshot {
   id: string;
   badge: string;
@@ -84,7 +107,10 @@ export interface ServiceStatusSnapshot {
   editable: boolean;
   checkedAt: number;
   uptime24h: number;
+  range?: ServiceRange;
+  uptimePct?: number;
   strip: Array<'up' | 'warn' | 'down' | 'empty'>;
+  buckets?: ServiceBucket[];
 }
 
 interface ServicesConfig {
@@ -1090,43 +1116,213 @@ async function runSingleProbe(
   return { status: 'warn', latencyMs: 0, summary: `未知探针类型: ${type}`, layers: [] };
 }
 
+export function normalizeServiceRange(raw?: string | null): ServiceRange {
+  if (raw === '1h' || raw === '24h' || raw === '7d' || raw === '30d') return raw;
+  return '24h';
+}
+
+const SERVICE_RANGE_SPEC: Record<ServiceRange, { bucketCount: number; bucketMs: number }> = {
+  '1h': { bucketCount: 30, bucketMs: 2 * 60_000 },
+  '24h': { bucketCount: 48, bucketMs: 30 * 60_000 },
+  '7d': { bucketCount: 42, bucketMs: 4 * 3600_000 },
+  '30d': { bucketCount: 30, bucketMs: 24 * 3600_000 },
+};
+
+function extractFailedLayers(layersJson: string | null | undefined): string[] {
+  if (!layersJson) return [];
+  try {
+    const arr = JSON.parse(layersJson) as ProbeLayer[];
+    if (!Array.isArray(arr)) return [];
+    return arr.filter((l) => l && l.state !== 'ok' && l.text).map((l) => l.text);
+  } catch {
+    return [];
+  }
+}
+
+function getAlignedWindow(now: number, range: ServiceRange): { windowStart: number; windowEnd: number; bucketCount: number; bucketMs: number } {
+  const { bucketCount, bucketMs } = SERVICE_RANGE_SPEC[range];
+  if (range === '30d') {
+    const endDay = new Date(now);
+    endDay.setHours(24, 0, 0, 0);
+    const windowEnd = endDay.getTime();
+    return { windowStart: windowEnd - bucketCount * bucketMs, windowEnd, bucketCount, bucketMs };
+  }
+  const tzOffsetMs = new Date(now).getTimezoneOffset() * 60_000;
+  const localNow = now - tzOffsetMs;
+  const localEnd = (Math.floor(localNow / bucketMs) + 1) * bucketMs;
+  const windowEnd = localEnd + tzOffsetMs;
+  return { windowStart: windowEnd - bucketCount * bucketMs, windowEnd, bucketCount, bucketMs };
+}
+
+function shouldReplaceIncident(
+  cur: ServiceBucketIncident | undefined,
+  candStatus: 'warn' | 'down',
+  candTs: number,
+): boolean {
+  if (!cur) return true;
+  if (cur.status !== 'down' && candStatus === 'down') return true;
+  if (cur.status === 'down' && candStatus !== 'down') return false;
+  return candTs >= cur.ts;
+}
+
+export function computeServiceHistory(
+  hostId: string,
+  serviceId: string,
+  range: ServiceRange = '24h',
+): {
+  uptimePct: number;
+  strip: Array<'up' | 'warn' | 'down' | 'empty'>;
+  buckets: ServiceBucket[];
+} {
+  const now = Date.now();
+  const { windowStart, windowEnd, bucketCount, bucketMs } = getAlignedWindow(now, range);
+
+  interface Acc {
+    startTs: number;
+    endTs: number;
+    total: number;
+    upCount: number;
+    warnCount: number;
+    downCount: number;
+    latSum: number;
+    latCnt: number;
+    latMax: number;
+    incident?: ServiceBucketIncident;
+  }
+
+  const accs: Acc[] = Array.from({ length: bucketCount }, (_, i) => ({
+    startTs: windowStart + i * bucketMs,
+    endTs: windowStart + (i + 1) * bucketMs,
+    total: 0,
+    upCount: 0,
+    warnCount: 0,
+    downCount: 0,
+    latSum: 0,
+    latCnt: 0,
+    latMax: 0,
+  }));
+
+  if (range === '30d') {
+    const rows = db
+      .prepare(
+        `SELECT hour_ts, total_count, up_count, warn_count, down_count,
+                latency_sum, latency_count, latency_max,
+                last_incident_ts, last_incident_status, last_incident_summary, last_incident_layers_json
+         FROM service_checks_hourly
+         WHERE host_id = ? AND service_id = ? AND hour_ts >= ? AND hour_ts < ?
+         ORDER BY hour_ts ASC`,
+      )
+      .all(hostId, serviceId, windowStart - 3600_000, windowEnd) as Array<{
+        hour_ts: number;
+        total_count: number;
+        up_count: number;
+        warn_count: number;
+        down_count: number;
+        latency_sum: number;
+        latency_count: number;
+        latency_max: number;
+        last_incident_ts: number | null;
+        last_incident_status: string | null;
+        last_incident_summary: string | null;
+        last_incident_layers_json: string | null;
+      }>;
+
+    for (const r of rows) {
+      if (r.hour_ts + 3600_000 <= windowStart || r.hour_ts >= windowEnd) continue;
+      const idx = Math.min(bucketCount - 1, Math.max(0, Math.floor((r.hour_ts - windowStart) / bucketMs)));
+      const a = accs[idx];
+      a.total += r.total_count;
+      a.upCount += r.up_count;
+      a.warnCount += r.warn_count;
+      a.downCount += r.down_count;
+      a.latSum += r.latency_sum;
+      a.latCnt += r.latency_count;
+      if (r.latency_max > a.latMax) a.latMax = r.latency_max;
+      if (r.last_incident_ts && (r.last_incident_status === 'warn' || r.last_incident_status === 'down')) {
+        if (shouldReplaceIncident(a.incident, r.last_incident_status, r.last_incident_ts)) {
+          a.incident = {
+            ts: r.last_incident_ts,
+            status: r.last_incident_status,
+            summary: r.last_incident_summary || '',
+            failedLayers: extractFailedLayers(r.last_incident_layers_json),
+          };
+        }
+      }
+    }
+  } else {
+    const rows = db
+      .prepare(
+        `SELECT ts, status, latency_ms, summary, layers_json
+         FROM service_checks
+         WHERE host_id = ? AND service_id = ? AND ts >= ? AND ts < ?
+         ORDER BY ts ASC`,
+      )
+      .all(hostId, serviceId, windowStart, windowEnd) as Array<{
+        ts: number;
+        status: string;
+        latency_ms: number;
+        summary: string;
+        layers_json: string;
+      }>;
+
+    for (const r of rows) {
+      const idx = Math.min(bucketCount - 1, Math.max(0, Math.floor((r.ts - windowStart) / bucketMs)));
+      const a = accs[idx];
+      a.total += 1;
+      if (r.status === 'down') a.downCount += 1;
+      else if (r.status === 'warn') a.warnCount += 1;
+      else a.upCount += 1;
+      if (r.latency_ms > 0) {
+        a.latSum += r.latency_ms;
+        a.latCnt += 1;
+        if (r.latency_ms > a.latMax) a.latMax = r.latency_ms;
+      }
+      if (r.status === 'warn' || r.status === 'down') {
+        if (shouldReplaceIncident(a.incident, r.status, r.ts)) {
+          a.incident = {
+            ts: r.ts,
+            status: r.status,
+            summary: r.summary || '',
+            failedLayers: extractFailedLayers(r.layers_json),
+          };
+        }
+      }
+    }
+  }
+
+  let grandTotal = 0;
+  let grandUp = 0;
+  const buckets: ServiceBucket[] = accs.map((a) => {
+    grandTotal += a.total;
+    grandUp += a.upCount;
+    const status: ServiceBucket['status'] =
+      a.total === 0 ? 'empty' : a.downCount > 0 ? 'down' : a.warnCount > 0 ? 'warn' : 'up';
+    return {
+      startTs: a.startTs,
+      endTs: a.endTs,
+      status,
+      total: a.total,
+      upCount: a.upCount,
+      warnCount: a.warnCount,
+      downCount: a.downCount,
+      uptimePct: a.total === 0 ? null : Number(((a.upCount / a.total) * 100).toFixed(2)),
+      avgLatencyMs: a.latCnt > 0 ? Math.round(a.latSum / a.latCnt) : 0,
+      maxLatencyMs: a.latMax,
+      ...(a.incident ? { incident: a.incident } : {}),
+    };
+  });
+
+  const uptimePct = grandTotal > 0 ? Number(((grandUp / grandTotal) * 100).toFixed(2)) : 100;
+  const strip = buckets.map((b) => b.status);
+  return { uptimePct, strip, buckets };
+}
+
 function computeUptimeAndStrip(hostId: string, serviceId: string): {
   uptime24h: number;
   strip: Array<'up' | 'warn' | 'down' | 'empty'>;
 } {
-  const now = Date.now();
-  const windowMs = 24 * 3600 * 1000;
-  const since = now - windowMs;
-  const rows = db
-    .prepare('SELECT ts, status FROM service_checks WHERE host_id = ? AND service_id = ? AND ts >= ? ORDER BY ts ASC')
-    .all(hostId, serviceId, since) as Array<{ ts: number; status: string }>;
-
-  if (!rows.length) {
-    return { uptime24h: 100, strip: Array(36).fill('empty') };
-  }
-
-  const okCount = rows.filter((r) => r.status === 'up').length;
-  const uptime24h = Number(((okCount / rows.length) * 100).toFixed(2));
-
-  const strip: Array<'up' | 'warn' | 'down' | 'empty'> = Array(36).fill('empty');
-  const span = rows[rows.length - 1].ts - rows[0].ts;
-  if (span < 36 * 60_000) {
-    const tail = rows.slice(-36);
-    const offset = 36 - tail.length;
-    tail.forEach((r, idx) => {
-      strip[offset + idx] = (r.status as any) || 'up';
-    });
-  } else {
-    const bucketMs = windowMs / 36;
-    for (const r of rows) {
-      const idx = Math.min(35, Math.max(0, Math.floor((r.ts - since) / bucketMs)));
-      const cur = strip[idx];
-      if (r.status === 'down') strip[idx] = 'down';
-      else if (r.status === 'warn' && cur !== 'down') strip[idx] = 'warn';
-      else if (cur === 'empty') strip[idx] = 'up';
-    }
-  }
-  return { uptime24h, strip };
+  const { uptimePct, strip } = computeServiceHistory(hostId, serviceId, '24h');
+  return { uptime24h: uptimePct, strip };
 }
 
 export async function testServiceDefinition(def: ServiceDef) {
@@ -1192,6 +1388,20 @@ class ProbeScheduler {
     if (this.timer) clearInterval(this.timer);
   }
 
+  getSnapshotsForRange(range: ServiceRange, host?: string): ServiceStatusSnapshot[] {
+    const base = host ? this.snapshots.filter((s) => s.host === host) : this.snapshots;
+    return base.map((s) => {
+      const { uptimePct, strip, buckets } = computeServiceHistory(s.host, s.id, range);
+      return {
+        ...s,
+        range,
+        uptimePct,
+        strip,
+        buckets,
+      };
+    });
+  }
+
   async runCycle(): Promise<ServiceStatusSnapshot[]> {
     if (this.running) return this.snapshots;
     this.running = true;
@@ -1210,10 +1420,20 @@ class ProbeScheduler {
         allDefs.map(async (def) => {
           const res = await runSingleProbe(def, ctx);
           const hostId = !def.host || def.host === 'local' ? localHost : def.host;
+          const layersJson = JSON.stringify(res.layers);
           db.prepare(`
             INSERT INTO service_checks (ts, host_id, service_id, status, latency_ms, summary, layers_json)
             VALUES (?, ?, ?, ?, ?, ?, ?)
-          `).run(now, hostId, def.id, res.status, res.latencyMs, res.summary, JSON.stringify(res.layers));
+          `).run(now, hostId, def.id, res.status, res.latencyMs, res.summary, layersJson);
+          recordServiceCheckHourly({
+            ts: now,
+            hostId,
+            serviceId: def.id,
+            status: res.status,
+            latencyMs: res.latencyMs,
+            summary: res.summary,
+            layersJson,
+          });
 
           const { uptime24h, strip } = computeUptimeAndStrip(hostId, def.id);
           const source = def._source || 'config';
