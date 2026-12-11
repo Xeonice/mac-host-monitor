@@ -96,8 +96,15 @@ export const UpdateModal: React.FC<UpdateModalProps> = ({
   const updateAvailable = Boolean(versionInfo?.updateAvailable && latest);
 
   const isRunning = isUpdateActivePhase(job?.phase) || reconnecting;
-  const isCompleted = job?.phase === 'completed' || reloading;
+  const alreadyOnTarget = Boolean(
+    job?.targetVersion &&
+      versionInfo?.current.version &&
+      job.targetVersion.replace(/^v/i, '') === versionInfo.current.version.replace(/^v/i, '') &&
+      (!job.newBuiltAt || !versionInfo.current.builtAt || job.newBuiltAt === versionInfo.current.builtAt),
+  );
+  const isCompleted = reloading || (job?.phase === 'completed' && !alreadyOnTarget);
   const isRecentError =
+    !alreadyOnTarget &&
     (job?.phase === 'rolled_back' || job?.phase === 'failed') &&
     Date.now() - Date.parse(job.updatedAt || job.startedAt || '') < 10 * 60_000;
 

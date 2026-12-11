@@ -109,7 +109,16 @@ export const App: React.FC = () => {
             bootBuiltAtRef.current = res.current.builtAt;
           }
           if (res.job) {
-            setUpdateJob(res.job);
+            const jobIsActive = isUpdateActivePhase(res.job.phase);
+            const jobIsRecentError =
+              (res.job.phase === 'rolled_back' || res.job.phase === 'failed') &&
+              res.updateAvailable &&
+              Date.now() - Date.parse(res.job.updatedAt || res.job.startedAt || '') < 10 * 60_000;
+            if (jobIsActive || jobIsRecentError) {
+              setUpdateJob(res.job);
+            } else {
+              setUpdateJob(null);
+            }
           }
         })
         .catch(() => {
