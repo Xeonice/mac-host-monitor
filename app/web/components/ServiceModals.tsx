@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
+import { useI18n } from '../i18n';
 import type {
   AtomicCheckDef,
   DiscoveredCandidate,
@@ -11,39 +12,18 @@ import type {
 } from '../types';
 import { MacSelect, type MacSelectOption } from './MacSelect';
 
-const CHECK_TYPE_OPTIONS: MacSelectOption[] = [
-  { value: 'http', label: 'HTTP / JSON 接口' },
-  { value: 'tcp', label: 'TCP 端口连通' },
-  { value: 'process', label: '进程存活 (pgrep)' },
-  { value: 'launchd', label: 'macOS LaunchAgent' },
-  { value: 'docker', label: 'Docker 容器' },
-  { value: 'k8s_pod', label: 'Kubernetes Pod' },
-  { value: 'unix_socket', label: 'Unix Socket' },
-];
-
-const SEVERITY_OPTIONS: MacSelectOption[] = [
-  { value: 'critical', label: '异常 (故障)', dotColor: 'var(--w-red-bar)' },
-  { value: 'warn', label: '异常 (降级)', dotColor: 'var(--w-orange-bar)' },
-];
-
-const GROUP_OPTIONS: MacSelectOption[] = [
-  { value: 'host', label: '宿主机核心服务' },
-  { value: 'k8s', label: '容器 / Kubernetes' },
-  { value: 'monitor', label: '监控与日志底座' },
-];
-
 function createEmptyCheck(type: AtomicCheckDef['type'] = 'http'): AtomicCheckDef {
   switch (type) {
     case 'http':
-      return { type: 'http', url: 'http://127.0.0.1:8080/health', label: 'HTTP 健康', severity: 'critical' };
+      return { type: 'http', url: 'http://127.0.0.1:8080/health', label: 'HTTP Health', severity: 'critical' };
     case 'tcp':
       return { type: 'tcp', host: '127.0.0.1', port: 5432, label: 'TCP :5432', severity: 'critical' };
     case 'process':
-      return { type: 'process', match: '', exact: false, label: '进程存活', severity: 'critical' };
+      return { type: 'process', match: '', exact: false, label: 'Process', severity: 'critical' };
     case 'launchd':
       return { type: 'launchd', launchd_label: '', label: 'LaunchAgent', severity: 'critical' };
     case 'docker':
-      return { type: 'docker', container: '', label: 'Docker 容器', severity: 'critical' };
+      return { type: 'docker', container: '', label: 'Docker', severity: 'critical' };
     case 'k8s_pod':
       return { type: 'k8s_pod', namespace: 'default', prefix: '', label: 'Pod', severity: 'critical' };
     case 'unix_socket':
@@ -64,6 +44,10 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   onClose,
   onSaved,
 }) => {
+  const { t, td } = useI18n();
+  const sm = t.serviceModal;
+  const sv = t.services;
+
   const isEdit = Boolean(initial && initial._source === 'dropin');
   const [name, setName] = useState(initial?.name || '');
   const [id, setId] = useState(initial?.id || '');
@@ -94,18 +78,48 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
     return () => document.removeEventListener('keydown', onKey);
   }, [onClose]);
 
+  const checkTypeOptions = useMemo<MacSelectOption[]>(
+    () => [
+      { value: 'http', label: sm.checkTypes.http },
+      { value: 'tcp', label: sm.checkTypes.tcp },
+      { value: 'process', label: sm.checkTypes.process },
+      { value: 'launchd', label: sm.checkTypes.launchd },
+      { value: 'docker', label: sm.checkTypes.docker },
+      { value: 'k8s_pod', label: sm.checkTypes.k8s_pod },
+      { value: 'unix_socket', label: sm.checkTypes.unix_socket },
+    ],
+    [sm],
+  );
+
+  const severityOptions = useMemo<MacSelectOption[]>(
+    () => [
+      { value: 'critical', label: sm.severityCritical, dotColor: 'var(--w-red-bar)' },
+      { value: 'warn', label: sm.severityWarn, dotColor: 'var(--w-orange-bar)' },
+    ],
+    [sm],
+  );
+
+  const groupOptions = useMemo<MacSelectOption[]>(
+    () => [
+      { value: 'host', label: sm.groups.host },
+      { value: 'k8s', label: sm.groups.k8s },
+      { value: 'monitor', label: sm.groups.monitor },
+    ],
+    [sm],
+  );
+
   const hostOptions: MacSelectOption[] = [
-    { value: 'local', label: '本机 (local · 自动绑定)' },
-    ...hosts.map((h) => ({ value: h.name, label: h.name, meta: h.isLocal ? '本机' : h.host })),
+    { value: 'local', label: sm.hostLocal },
+    ...hosts.map((h) => ({ value: h.name, label: h.name, meta: h.isLocal ? sm.hostLocalTag : h.host })),
   ];
 
   const logOptions: MacSelectOption[] = [
-    { value: 'all', label: '不限 / 全部日志' },
+    { value: 'all', label: sm.logAll },
     ...logServices.map((s) => ({
       value: s.service,
       label: s.service,
       meta: s.count.toLocaleString(),
-      group: s.source_type === 'k8s' ? 'K8s / 容器' : '宿主机服务',
+      group: s.source_type === 'k8s' ? t.logs.groupK8s : t.logs.groupHost,
     })),
   ];
   if (logService !== 'all' && !logOptions.some((o) => o.value === logService)) {
@@ -141,7 +155,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
       const res = await api.testService(buildPayload());
       setTestResult(res);
     } catch (e: any) {
-      setError(e?.message || '测试探测失败');
+      setError(e?.message || sm.errTestFailed);
     } finally {
       setTesting(false);
     }
@@ -150,20 +164,20 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const handleSave = async () => {
     setError('');
     if (!name.trim()) {
-      setError('请填写服务名称');
+      setError(sm.errNameRequired);
       return;
     }
     if (!checks.length) {
-      setError('请至少保留一项探测检查');
+      setError(sm.errCheckRequired);
       return;
     }
     setSaving(true);
     try {
       const res = await api.saveService(buildPayload());
-      onSaved(res.services, isEdit ? `已更新服务：${name.trim()}` : `已纳管服务：${name.trim()}`);
+      onSaved(res.services, isEdit ? sm.toastUpdated(name.trim()) : sm.toastAdded(name.trim()));
       onClose();
     } catch (e: any) {
-      setError(e?.message || '保存失败');
+      setError(e?.message || sm.errSaveFailed);
     } finally {
       setSaving(false);
     }
@@ -171,13 +185,13 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal-sheet" role="dialog" aria-modal="true" aria-label={isEdit ? '编辑监控服务' : '添加监控服务'}>
+      <div className="modal-sheet" role="dialog" aria-modal="true" aria-label={isEdit ? sm.editTitle : sm.addTitle}>
         <div className="modal-head">
           <div>
-            <div className="modal-title">{isEdit ? '编辑监控服务' : '添加监控服务'}</div>
-            <div className="modal-sub">将保存为独立声明文件 ~/.config/macmini-monitor/services.d/ui-*.yaml，30 秒热生效</div>
+            <div className="modal-title">{isEdit ? sm.editTitle : sm.addTitle}</div>
+            <div className="modal-sub">{sm.sub}</div>
           </div>
-          <button type="button" className="modal-close" onClick={onClose} aria-label="关闭">
+          <button type="button" className="modal-close" onClick={onClose} aria-label={sm.close}>
             ×
           </button>
         </div>
@@ -185,34 +199,34 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
         <div className="modal-body">
           <div className="form-grid">
             <label className="field">
-              <span>服务名称</span>
+              <span>{sm.nameLabel}</span>
               <input
                 className="inp"
-                placeholder="例如：Redis 缓存 / My API"
+                placeholder={sm.namePlaceholder}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
               />
             </label>
             <label className="field">
-              <span>服务标识 ID（可选）</span>
+              <span>{sm.idLabel}</span>
               <input
                 className="inp mono"
-                placeholder="自动生成，如 my-api"
+                placeholder={sm.idPlaceholder}
                 value={id}
                 disabled={isEdit}
                 onChange={(e) => setId(e.target.value)}
               />
             </label>
             <div className="field">
-              <span>服务分组</span>
-              <MacSelect value={group} options={GROUP_OPTIONS} onChange={(v) => setGroup(v as any)} minWidth={140} />
+              <span>{sm.groupLabel}</span>
+              <MacSelect value={group} options={groupOptions} onChange={(v) => setGroup(v as any)} minWidth={140} />
             </div>
             <div className="field">
-              <span>归属主机</span>
+              <span>{sm.hostLabel}</span>
               <MacSelect value={host} options={hostOptions} onChange={setHost} minWidth={140} />
             </div>
             <div className="field">
-              <span>关联日志服务（查日志 & 告警附带报错）</span>
+              <span>{sm.logLabel}</span>
               <MacSelect
                 value={logService}
                 options={logOptions}
@@ -222,29 +236,29 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
               />
             </div>
             <div className="field">
-              <span>强制 Telegram 直发告警</span>
+              <span>{sm.forceDirectLabel}</span>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, height: 31 }}>
                 <button
                   type="button"
                   className={`sw ${forceDirect ? 'on' : ''}`}
                   onClick={() => setForceDirect((v) => !v)}
-                  aria-label="强制 Telegram 直发"
+                  aria-label={sm.forceDirectLabel}
                 />
                 <span style={{ fontSize: 11.5, color: 'var(--w-text-2)' }}>
-                  {forceDirect ? '绕过 Webhook 直接发 Telegram' : '遵循默认通道策略（Webhook + 降级）'}
+                  {forceDirect ? sm.forceDirectOn : sm.forceDirectOff}
                 </span>
               </div>
             </div>
           </div>
 
           <div className="modal-sec-head">
-            <span>组合探测检查（{checks.length} 项）</span>
+            <span>{sm.checksSection(checks.length)}</span>
             <button
               type="button"
               className="btn link"
               onClick={() => setChecks((prev) => [...prev, createEmptyCheck('tcp')])}
             >
-              + 添加检查项
+              {sm.addCheck}
             </button>
           </div>
 
@@ -254,19 +268,19 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                 <div className="check-card-top">
                   <MacSelect
                     value={chk.type}
-                    options={CHECK_TYPE_OPTIONS}
+                    options={checkTypeOptions}
                     onChange={(v) => changeCheckType(idx, v as AtomicCheckDef['type'])}
                     minWidth={160}
                   />
                   <MacSelect
                     value={chk.severity || 'critical'}
-                    options={SEVERITY_OPTIONS}
+                    options={severityOptions}
                     onChange={(v) => updateCheck(idx, { severity: v as 'critical' | 'warn' })}
                     minWidth={128}
                   />
                   <input
                     className="inp"
-                    placeholder="展示标签（可选）"
+                    placeholder={sm.labelPlaceholder}
                     value={chk.label || ''}
                     onChange={(e) => updateCheck(idx, { label: e.target.value })}
                     style={{ flex: 1, minWidth: 110 }}
@@ -278,7 +292,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                       style={{ color: 'var(--w-red)' }}
                       onClick={() => setChecks((prev) => prev.filter((_, i) => i !== idx))}
                     >
-                      删除
+                      {sm.deleteCheck}
                     </button>
                   )}
                 </div>
@@ -293,10 +307,10 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                       style={{ flex: 1 }}
                     />
                     <div className="json-assert-row">
-                      <span style={{ fontSize: 11, color: 'var(--w-text-3)' }}>JSON 断言（可选）：</span>
+                      <span style={{ fontSize: 11, color: 'var(--w-text-3)' }}>{sm.jsonAssertLabel}</span>
                       <input
                         className="inp mono"
-                        placeholder="路径如 gateway_state"
+                        placeholder={sm.jsonPathPlaceholder}
                         value={chk.assert_json?.[0]?.path || ''}
                         onChange={(e) => {
                           const p = e.target.value;
@@ -312,7 +326,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                       <span style={{ fontSize: 11, color: 'var(--w-text-3)' }}>=</span>
                       <input
                         className="inp mono"
-                        placeholder="期望值（留空仅判存在）"
+                        placeholder={sm.jsonValPlaceholder}
                         value={chk.assert_json?.[0]?.equals ?? ''}
                         onChange={(e) => {
                           const eq = e.target.value;
@@ -332,7 +346,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                   <div className="check-fields inline">
                     <input
                       className="inp mono"
-                      placeholder="主机（默认 127.0.0.1）"
+                      placeholder={sm.tcpHostPlaceholder}
                       value={chk.host || '127.0.0.1'}
                       onChange={(e) => updateCheck(idx, { host: e.target.value })}
                       style={{ flex: 1 }}
@@ -340,7 +354,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                     <input
                       className="inp mono"
                       type="number"
-                      placeholder="端口"
+                      placeholder={sm.tcpPortPlaceholder}
                       value={chk.port || ''}
                       onChange={(e) => updateCheck(idx, { port: Number(e.target.value) })}
                       style={{ width: 110 }}
@@ -352,7 +366,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                   <div className="check-fields inline">
                     <input
                       className="inp mono"
-                      placeholder="进程名或命令行关键字（pgrep 匹配）"
+                      placeholder={sm.procPlaceholder}
                       value={chk.match || ''}
                       onChange={(e) => updateCheck(idx, { match: e.target.value })}
                       style={{ flex: 1 }}
@@ -364,7 +378,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                   <div className="check-fields inline">
                     <input
                       className="inp mono"
-                      placeholder="LaunchAgent Label，如 ai.hermes.gateway"
+                      placeholder={sm.launchdPlaceholder}
                       value={chk.launchd_label || ''}
                       onChange={(e) => updateCheck(idx, { launchd_label: e.target.value })}
                       style={{ flex: 1 }}
@@ -376,7 +390,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                   <div className="check-fields inline">
                     <input
                       className="inp mono"
-                      placeholder="Docker 容器名或关键字"
+                      placeholder={sm.dockerPlaceholder}
                       value={chk.container || ''}
                       onChange={(e) => updateCheck(idx, { container: e.target.value })}
                       style={{ flex: 1 }}
@@ -388,14 +402,14 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                   <div className="check-fields inline">
                     <input
                       className="inp mono"
-                      placeholder="Namespace（默认 default）"
+                      placeholder={sm.k8sNsPlaceholder}
                       value={chk.namespace || 'default'}
                       onChange={(e) => updateCheck(idx, { namespace: e.target.value })}
                       style={{ width: 150 }}
                     />
                     <input
                       className="inp mono"
-                      placeholder="Pod 名称前缀，如 agent-platform-hub"
+                      placeholder={sm.k8sPrefixPlaceholder}
                       value={chk.prefix || ''}
                       onChange={(e) => updateCheck(idx, { prefix: e.target.value })}
                       style={{ flex: 1 }}
@@ -407,14 +421,14 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                   <div className="check-fields inline">
                     <input
                       className="inp mono"
-                      placeholder="Socket 路径，如 ~/.colima/default/docker.sock"
+                      placeholder={sm.sockPathPlaceholder}
                       value={chk.path || ''}
                       onChange={(e) => updateCheck(idx, { path: e.target.value })}
                       style={{ flex: 1 }}
                     />
                     <input
                       className="inp mono"
-                      placeholder="HTTP 路径（可选如 /_ping）"
+                      placeholder={sm.sockHttpPlaceholder}
                       value={chk.http_path || ''}
                       onChange={(e) => updateCheck(idx, { http_path: e.target.value })}
                       style={{ width: 165 }}
@@ -430,14 +444,15 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600 }}>
                 <span className={`sdot ${testResult.status}`} />
                 <span>
-                  探测结果：{testResult.status === 'up' ? '正常' : testResult.status === 'warn' ? '降级' : '异常'} ·{' '}
-                  {testResult.summary}
+                  {sm.probeResultPrefix}
+                  {testResult.status === 'up' ? sv.statusUp : testResult.status === 'warn' ? sv.statusWarn : sv.statusDown} ·{' '}
+                  {td(testResult.summary)}
                 </span>
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginTop: 6 }}>
                 {testResult.layers.map((l, i) => (
                   <span key={i} className={`pill-tag ${l.state === 'ok' ? 'up' : l.state}`}>
-                    {l.text}
+                    {td(l.text)}
                   </span>
                 ))}
               </div>
@@ -449,14 +464,14 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
 
         <div className="modal-foot">
           <button type="button" className="btn" disabled={testing} onClick={() => void handleTest()}>
-            {testing ? '测试中…' : '测试探测'}
+            {testing ? sm.testing : sm.testProbe}
           </button>
           <div style={{ display: 'flex', gap: 8 }}>
             <button type="button" className="btn" onClick={onClose}>
-              取消
+              {sm.cancel}
             </button>
             <button type="button" className="btn primary" disabled={saving} onClick={() => void handleSave()}>
-              {saving ? '保存中…' : '保存并启用'}
+              {saving ? sm.saving : sm.saveEnable}
             </button>
           </div>
         </div>
@@ -476,6 +491,9 @@ export const ServiceDiscoveryModal: React.FC<ServiceDiscoveryModalProps> = ({
   onQuickAdd,
   onCustomize,
 }) => {
+  const { t, td } = useI18n();
+  const dm = t.discoverModal;
+
   const [loading, setLoading] = useState(true);
   const [candidates, setCandidates] = useState<DiscoveredCandidate[]>([]);
   const [filter, setFilter] = useState<'all' | 'port' | 'container' | 'launchagent'>('all');
@@ -504,13 +522,13 @@ export const ServiceDiscoveryModal: React.FC<ServiceDiscoveryModalProps> = ({
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal-sheet wide" role="dialog" aria-modal="true" aria-label="扫描本机服务">
+      <div className="modal-sheet wide" role="dialog" aria-modal="true" aria-label={dm.title}>
         <div className="modal-head">
           <div>
-            <div className="modal-title">扫描本机可监控服务</div>
-            <div className="modal-sub">自动发现本机监听端口、Docker / K8s 容器与用户 LaunchAgents，一键生成探针</div>
+            <div className="modal-title">{dm.title}</div>
+            <div className="modal-sub">{dm.sub}</div>
           </div>
-          <button type="button" className="modal-close" onClick={onClose} aria-label="关闭">
+          <button type="button" className="modal-close" onClick={onClose} aria-label={t.serviceModal.close}>
             ×
           </button>
         </div>
@@ -519,10 +537,10 @@ export const ServiceDiscoveryModal: React.FC<ServiceDiscoveryModalProps> = ({
           <div className="seg sm">
             {(
               [
-                ['all', `全部 (${candidates.length})`],
-                ['port', `监听端口 (${candidates.filter((c) => c.kind === 'port').length})`],
-                ['container', `容器与 K8s (${candidates.filter((c) => c.kind === 'container').length})`],
-                ['launchagent', `LaunchAgents (${candidates.filter((c) => c.kind === 'launchagent').length})`],
+                ['all', dm.filterAll(candidates.length)],
+                ['port', dm.filterPort(candidates.filter((c) => c.kind === 'port').length)],
+                ['container', dm.filterContainer(candidates.filter((c) => c.kind === 'container').length)],
+                ['launchagent', dm.filterLaunchAgent(candidates.filter((c) => c.kind === 'launchagent').length)],
               ] as const
             ).map(([k, lbl]) => (
               <button key={k} className={filter === k ? 'active' : ''} onClick={() => setFilter(k)}>
@@ -531,15 +549,15 @@ export const ServiceDiscoveryModal: React.FC<ServiceDiscoveryModalProps> = ({
             ))}
           </div>
           <button type="button" className="btn" disabled={loading} onClick={() => void scan()}>
-            {loading ? '扫描中…' : '重新扫描'}
+            {loading ? dm.scanning : dm.rescan}
           </button>
         </div>
 
         <div className="modal-body" style={{ paddingTop: 8 }}>
           {loading ? (
-            <div style={{ padding: 36, textAlign: 'center', color: 'var(--w-text-3)' }}>正在扫描本机端口、容器与 LaunchAgents…</div>
+            <div style={{ padding: 36, textAlign: 'center', color: 'var(--w-text-3)' }}>{dm.scanningBody}</div>
           ) : visible.length === 0 ? (
-            <div style={{ padding: 36, textAlign: 'center', color: 'var(--w-text-3)' }}>当前分类下未发现候选项</div>
+            <div style={{ padding: 36, textAlign: 'center', color: 'var(--w-text-3)' }}>{dm.empty}</div>
           ) : (
             <div className="discover-list">
               {visible.map((c) => (
@@ -548,17 +566,17 @@ export const ServiceDiscoveryModal: React.FC<ServiceDiscoveryModalProps> = ({
                     <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
                       <strong style={{ fontSize: 13 }}>{c.title}</strong>
                       <span className="pill-tag">
-                        {c.kind === 'port' ? '端口' : c.kind === 'container' ? '容器' : 'LaunchAgent'}
+                        {c.kind === 'port' ? dm.kindPort : c.kind === 'container' ? dm.kindContainer : 'LaunchAgent'}
                       </span>
-                      {c.alreadyMonitored && <span className="pill-tag up">疑似已纳管</span>}
+                      {c.alreadyMonitored && <span className="pill-tag up">{dm.alreadyMonitored}</span>}
                     </div>
                     <div className="mono" style={{ fontSize: 11, color: 'var(--w-text-2)', marginTop: 2 }}>
-                      {c.subtitle}
+                      {td(c.subtitle)}
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
                     <button type="button" className="btn" onClick={() => onCustomize(c.draft)}>
-                      自定义
+                      {dm.customize}
                     </button>
                     <button
                       type="button"
@@ -576,7 +594,7 @@ export const ServiceDiscoveryModal: React.FC<ServiceDiscoveryModalProps> = ({
                         }
                       }}
                     >
-                      {addingKey === c.key ? '添加中…' : '+ 纳管'}
+                      {addingKey === c.key ? dm.adding : dm.quickAdd}
                     </button>
                   </div>
                 </div>

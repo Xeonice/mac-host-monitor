@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
+import { useI18n } from '../i18n';
 import type { ContainerRow, HostProcessRow } from '../types';
 
 interface ContainersViewProps {
@@ -15,21 +16,6 @@ interface SortRule<K extends string> {
   key: K;
   dir: SortDir;
 }
-
-const CONTAINER_COLS: Array<{ key: ContainerSortKey; label: string; defaultDir: SortDir }> = [
-  { key: 'name', label: '容器', defaultDir: 'asc' },
-  { key: 'category', label: '分类', defaultDir: 'asc' },
-  { key: 'status', label: '状态', defaultDir: 'asc' },
-  { key: 'cpu', label: 'CPU', defaultDir: 'desc' },
-  { key: 'memory', label: '内存', defaultDir: 'desc' },
-];
-
-const PROCESS_COLS: Array<{ key: ProcessSortKey; label: string; defaultDir: SortDir }> = [
-  { key: 'pid', label: 'PID', defaultDir: 'asc' },
-  { key: 'name', label: '进程名', defaultDir: 'asc' },
-  { key: 'cpu', label: 'CPU', defaultDir: 'desc' },
-  { key: 'rssMb', label: '内存', defaultDir: 'desc' },
-];
 
 function parseK8sContainerName(name: string): { display: string; category: string; logSvc: string } {
   const m = name.match(/^k8s_([^_]+)_([^_]+)_([^_]+)_/);
@@ -52,11 +38,13 @@ function SortHeadCell<K extends string>({
   label,
   colKey,
   rules,
+  title,
   onClick,
 }: {
   label: string;
   colKey: K;
   rules: SortRule<K>[];
+  title: string;
   onClick: (k: K, multi: boolean) => void;
 }) {
   const idx = rules.findIndex((r) => r.key === colKey);
@@ -68,7 +56,7 @@ function SortHeadCell<K extends string>({
       <button
         type="button"
         className="th-sort-btn"
-        title="点击循环：降序 → 升序 → 清除 · Shift/⌘+点击叠加多列"
+        title={title}
         onClick={(e) => onClick(colKey, e.shiftKey || e.metaKey || e.ctrlKey)}
       >
         <span>{label}</span>
@@ -93,10 +81,16 @@ function SortHeadCell<K extends string>({
 function AddSortMenu<K extends string>({
   cols,
   activeKeys,
+  addLabel,
+  ascLabel,
+  descLabel,
   onAdd,
 }: {
   cols: Array<{ key: K; label: string; defaultDir: SortDir }>;
   activeKeys: K[];
+  addLabel: string;
+  ascLabel: string;
+  descLabel: string;
   onAdd: (key: K) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -127,7 +121,7 @@ function AddSortMenu<K extends string>({
         <svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
           <path d="M6 2.2v7.6M2.2 6h7.6" />
         </svg>
-        添加排序
+        {addLabel}
       </button>
       {open && (
         <div className="mac-sel-menu" style={{ minWidth: 148 }}>
@@ -142,7 +136,7 @@ function AddSortMenu<K extends string>({
               }}
             >
               <span className="mac-sel-opt-lbl">{col.label}</span>
-              <span className="mac-sel-opt-meta">{col.defaultDir === 'desc' ? '降序' : '升序'}</span>
+              <span className="mac-sel-opt-meta">{col.defaultDir === 'desc' ? descLabel : ascLabel}</span>
             </button>
           ))}
         </div>
@@ -152,6 +146,30 @@ function AddSortMenu<K extends string>({
 }
 
 export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs }) => {
+  const { t } = useI18n();
+  const cv = t.containers;
+
+  const containerCols = useMemo<Array<{ key: ContainerSortKey; label: string; defaultDir: SortDir }>>(
+    () => [
+      { key: 'name', label: cv.colContainer, defaultDir: 'asc' },
+      { key: 'category', label: cv.colCategory, defaultDir: 'asc' },
+      { key: 'status', label: cv.colStatus, defaultDir: 'asc' },
+      { key: 'cpu', label: cv.colCpu, defaultDir: 'desc' },
+      { key: 'memory', label: cv.colMemory, defaultDir: 'desc' },
+    ],
+    [cv],
+  );
+
+  const processCols = useMemo<Array<{ key: ProcessSortKey; label: string; defaultDir: SortDir }>>(
+    () => [
+      { key: 'pid', label: cv.colPid, defaultDir: 'asc' },
+      { key: 'name', label: cv.colProcName, defaultDir: 'asc' },
+      { key: 'cpu', label: cv.colCpu, defaultDir: 'desc' },
+      { key: 'rssMb', label: cv.colMemory, defaultDir: 'desc' },
+    ],
+    [cv],
+  );
+
   const [tab, setTab] = useState<'containers' | 'processes'>('containers');
   const [search, setSearch] = useState('');
   const [containers, setContainers] = useState<ContainerRow[]>([]);
@@ -179,8 +197,8 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
   useEffect(() => {
     setLoading(true);
     void load();
-    const t = setInterval(() => void load(), 10_000);
-    return () => clearInterval(t);
+    const timer = setInterval(() => void load(), 10_000);
+    return () => clearInterval(timer);
   }, [host]);
 
   function applySortClick<K extends string>(
@@ -193,7 +211,6 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
     setter((cur) => {
       const idx = cur.findIndex((r) => r.key === key);
       if (idx >= 0) {
-        // 3-state cycle: defaultDir -> opposite -> remove (clear)
         if (cur[idx].dir === defaultDir) {
           const next = [...cur];
           next[idx] = { key, dir: defaultDir === 'desc' ? 'asc' : 'desc' };
@@ -201,9 +218,7 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
         }
         return cur.filter((_, i) => i !== idx);
       }
-      if (multi) {
-        return [...cur, { key, dir: defaultDir }];
-      }
+      if (multi) return [...cur, { key, dir: defaultDir }];
       return [{ key, dir: defaultDir }];
     });
   }
@@ -308,18 +323,16 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
     <div className="pane-page">
       <div className="toolbar">
         <div>
-          <div className="page-title">容器与高占用进程</div>
-          <div className="page-sub tnum">
-            运行中容器 {containers.length} 个 · 宿主机高占用进程 {processes.length} 个（每 10 秒刷新）
-          </div>
+          <div className="page-title">{cv.title}</div>
+          <div className="page-sub tnum">{cv.sub(containers.length, processes.length)}</div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           <div className="seg sm">
             <button className={isContainers ? 'active' : ''} onClick={() => setTab('containers')}>
-              容器 ({containers.length})
+              {cv.tabContainers(containers.length)}
             </button>
             <button className={!isContainers ? 'active' : ''} onClick={() => setTab('processes')}>
-              宿主机进程 ({processes.length})
+              {cv.tabProcesses(processes.length)}
             </button>
           </div>
           <div className="search-wrap" style={{ width: 184 }}>
@@ -340,7 +353,7 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
             </svg>
             <input
               className="inp search-inp"
-              placeholder="过滤名称 / PID…"
+              placeholder={cv.searchPlaceholder}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -348,21 +361,20 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
         </div>
       </div>
 
-      {/* Pinned multi-sort bar + physically fixed header + internal-scroll body */}
       <div className="card table-card">
         <div className="sort-bar">
           <div className="sort-bar-left">
-            <span className="sort-bar-lbl">排序</span>
-            {activeCount === 0 && <span className="sort-empty">未排序</span>}
+            <span className="sort-bar-lbl">{cv.sortLabel}</span>
+            {activeCount === 0 && <span className="sort-empty">{cv.unsorted}</span>}
             {isContainers
               ? cSorts.map((r, i) => {
-                  const lbl = CONTAINER_COLS.find((c) => c.key === r.key)?.label || r.key;
+                  const lbl = containerCols.find((c) => c.key === r.key)?.label || r.key;
                   return (
                     <span key={r.key} className="sort-pill">
                       <button
                         type="button"
                         className="sort-pill-main"
-                        title="点击切换升序 / 降序"
+                        title={cv.sortFlipTitle}
                         onClick={() => flipSortRule(setCSorts, r.key)}
                       >
                         {activeCount > 1 && <span className="sort-badge tnum">{i + 1}</span>}
@@ -372,8 +384,8 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
                       <button
                         type="button"
                         className="sort-pill-x"
-                        aria-label={`移除 ${lbl} 排序`}
-                        title={`清除 ${lbl} 排序`}
+                        aria-label={cv.sortRemoveTitle(lbl)}
+                        title={cv.sortRemoveTitle(lbl)}
                         onClick={() => removeSortRule(setCSorts, r.key)}
                       >
                         ×
@@ -382,13 +394,13 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
                   );
                 })
               : pSorts.map((r, i) => {
-                  const lbl = PROCESS_COLS.find((c) => c.key === r.key)?.label || r.key;
+                  const lbl = processCols.find((c) => c.key === r.key)?.label || r.key;
                   return (
                     <span key={r.key} className="sort-pill">
                       <button
                         type="button"
                         className="sort-pill-main"
-                        title="点击切换升序 / 降序"
+                        title={cv.sortFlipTitle}
                         onClick={() => flipSortRule(setPSorts, r.key)}
                       >
                         {activeCount > 1 && <span className="sort-badge tnum">{i + 1}</span>}
@@ -398,8 +410,8 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
                       <button
                         type="button"
                         className="sort-pill-x"
-                        aria-label={`移除 ${lbl} 排序`}
-                        title={`清除 ${lbl} 排序`}
+                        aria-label={cv.sortRemoveTitle(lbl)}
+                        title={cv.sortRemoveTitle(lbl)}
                         onClick={() => removeSortRule(setPSorts, r.key)}
                       >
                         ×
@@ -410,15 +422,21 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
 
             {isContainers ? (
               <AddSortMenu
-                cols={CONTAINER_COLS}
+                cols={containerCols}
                 activeKeys={cSorts.map((r) => r.key)}
-                onAdd={(k) => addSortRule(setCSorts, CONTAINER_COLS, k)}
+                addLabel={cv.addSort}
+                ascLabel={cv.asc}
+                descLabel={cv.desc}
+                onAdd={(k) => addSortRule(setCSorts, containerCols, k)}
               />
             ) : (
               <AddSortMenu
-                cols={PROCESS_COLS}
+                cols={processCols}
                 activeKeys={pSorts.map((r) => r.key)}
-                onAdd={(k) => addSortRule(setPSorts, PROCESS_COLS, k)}
+                addLabel={cv.addSort}
+                ascLabel={cv.asc}
+                descLabel={cv.desc}
+                onAdd={(k) => addSortRule(setPSorts, processCols, k)}
               />
             )}
 
@@ -429,37 +447,35 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
                 style={{ fontSize: 11.5 }}
                 onClick={() => (isContainers ? setCSorts([]) : setPSorts([]))}
               >
-                清空
+                {cv.clearSort}
               </button>
             )}
           </div>
-          <span className="sort-bar-hint">Shift / ⌘ + 点击列头可叠加排序</span>
+          <span className="sort-bar-hint">{cv.sortHint}</span>
         </div>
 
-        {/* Fixed Header — physically outside the scroll container so it NEVER scrolls */}
         {isContainers ? (
           <div className="tbl-head tbl-grid-containers">
-            <SortHeadCell label="容器" colKey="name" rules={cSorts} onClick={(k, m) => applySortClick(setCSorts, CONTAINER_COLS, k, m)} />
-            <SortHeadCell label="分类" colKey="category" rules={cSorts} onClick={(k, m) => applySortClick(setCSorts, CONTAINER_COLS, k, m)} />
-            <SortHeadCell label="状态" colKey="status" rules={cSorts} onClick={(k, m) => applySortClick(setCSorts, CONTAINER_COLS, k, m)} />
-            <SortHeadCell label="CPU" colKey="cpu" rules={cSorts} onClick={(k, m) => applySortClick(setCSorts, CONTAINER_COLS, k, m)} />
-            <SortHeadCell label="内存" colKey="memory" rules={cSorts} onClick={(k, m) => applySortClick(setCSorts, CONTAINER_COLS, k, m)} />
-            <div className="tbl-hcell right">日志</div>
+            <SortHeadCell label={cv.colContainer} colKey="name" rules={cSorts} title={cv.sortBtnTitle} onClick={(k, m) => applySortClick(setCSorts, containerCols, k, m)} />
+            <SortHeadCell label={cv.colCategory} colKey="category" rules={cSorts} title={cv.sortBtnTitle} onClick={(k, m) => applySortClick(setCSorts, containerCols, k, m)} />
+            <SortHeadCell label={cv.colStatus} colKey="status" rules={cSorts} title={cv.sortBtnTitle} onClick={(k, m) => applySortClick(setCSorts, containerCols, k, m)} />
+            <SortHeadCell label={cv.colCpu} colKey="cpu" rules={cSorts} title={cv.sortBtnTitle} onClick={(k, m) => applySortClick(setCSorts, containerCols, k, m)} />
+            <SortHeadCell label={cv.colMemory} colKey="memory" rules={cSorts} title={cv.sortBtnTitle} onClick={(k, m) => applySortClick(setCSorts, containerCols, k, m)} />
+            <div className="tbl-hcell right">{cv.colLogs}</div>
           </div>
         ) : (
           <div className="tbl-head tbl-grid-processes">
-            <SortHeadCell label="PID" colKey="pid" rules={pSorts} onClick={(k, m) => applySortClick(setPSorts, PROCESS_COLS, k, m)} />
-            <SortHeadCell label="进程名" colKey="name" rules={pSorts} onClick={(k, m) => applySortClick(setPSorts, PROCESS_COLS, k, m)} />
-            <SortHeadCell label="CPU" colKey="cpu" rules={pSorts} onClick={(k, m) => applySortClick(setPSorts, PROCESS_COLS, k, m)} />
-            <SortHeadCell label="内存" colKey="rssMb" rules={pSorts} onClick={(k, m) => applySortClick(setPSorts, PROCESS_COLS, k, m)} />
-            <div className="tbl-hcell">命令行</div>
+            <SortHeadCell label={cv.colPid} colKey="pid" rules={pSorts} title={cv.sortBtnTitle} onClick={(k, m) => applySortClick(setPSorts, processCols, k, m)} />
+            <SortHeadCell label={cv.colProcName} colKey="name" rules={pSorts} title={cv.sortBtnTitle} onClick={(k, m) => applySortClick(setPSorts, processCols, k, m)} />
+            <SortHeadCell label={cv.colCpu} colKey="cpu" rules={pSorts} title={cv.sortBtnTitle} onClick={(k, m) => applySortClick(setPSorts, processCols, k, m)} />
+            <SortHeadCell label={cv.colMemory} colKey="rssMb" rules={pSorts} title={cv.sortBtnTitle} onClick={(k, m) => applySortClick(setPSorts, processCols, k, m)} />
+            <div className="tbl-hcell">{cv.colCommand}</div>
           </div>
         )}
 
-        {/* Independently scrollable table body */}
         <div ref={bodyRef} className="tbl-body tnum">
           {loading ? (
-            <div style={{ padding: 28, textAlign: 'center', color: 'var(--w-text-3)' }}>加载中…</div>
+            <div style={{ padding: 28, textAlign: 'center', color: 'var(--w-text-3)' }}>{cv.loading}</div>
           ) : isContainers ? (
             sortedContainers.length > 0 ? (
               sortedContainers.map(({ row: c, meta: info }) => {
@@ -482,14 +498,14 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
                     <div className="tbl-cell">{fmtMemMb(c.memory)}</div>
                     <div className="tbl-cell right">
                       <button className="btn link flush-r" onClick={() => onJumpLogs(info.logSvc)}>
-                        查看
+                        {cv.view}
                       </button>
                     </div>
                   </div>
                 );
               })
             ) : (
-              <div style={{ textAlign: 'center', color: 'var(--w-text-3)', padding: 24 }}>暂无匹配容器</div>
+              <div style={{ textAlign: 'center', color: 'var(--w-text-3)', padding: 24 }}>{cv.emptyContainers}</div>
             )
           ) : sortedProcesses.length > 0 ? (
             sortedProcesses.map((p) => (
@@ -510,7 +526,7 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
               </div>
             ))
           ) : (
-            <div style={{ textAlign: 'center', color: 'var(--w-text-3)', padding: 24 }}>暂无匹配进程</div>
+            <div style={{ textAlign: 'center', color: 'var(--w-text-3)', padding: 24 }}>{cv.emptyProcesses}</div>
           )}
         </div>
       </div>

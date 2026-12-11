@@ -1,4 +1,5 @@
 import React from 'react';
+import { useI18n } from '../i18n';
 import type { OverviewPayload } from '../types';
 import { AreaChart } from './AreaChart';
 
@@ -7,16 +8,6 @@ interface PerfViewProps {
   range: '1h' | '24h' | '7d' | '30d';
   onRangeChange: (r: '1h' | '24h' | '7d' | '30d') => void;
   onGoServices: () => void;
-}
-
-function fmtUptime(sec: number): string {
-  if (!sec || sec <= 0) return '—';
-  const d = Math.floor(sec / 86400);
-  const h = Math.floor((sec % 86400) / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  if (d > 0) return `${d} 天 ${h} 小时`;
-  if (h > 0) return `${h} 小时 ${m} 分钟`;
-  return `${m} 分钟`;
 }
 
 function fmtRate(mb: number): string {
@@ -31,21 +22,34 @@ function fmtBytesGb(gb: number): string {
 }
 
 export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, onGoServices }) => {
+  const { t, td } = useI18n();
+  const p = t.perf;
+
+  const fmtUptime = (sec: number): string => {
+    if (!sec || sec <= 0) return '—';
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    if (d > 0) return p.uptimeDayHour(d, h);
+    if (h > 0) return p.uptimeHourMin(h, m);
+    return p.uptimeMin(m);
+  };
+
   const hist = data.history;
-  const tsSeries = hist.map((p) => p.ts);
-  const cpuSeries = hist.map((p) => p.cpu);
-  const memPressureSeries = hist.map((p) => p.memPressure ?? p.mem);
-  const memUsedSeries = hist.map((p) => p.mem);
-  const gpuSeries = hist.map((p) => p.gpu);
-  const sysPowerSeries = hist.map((p) => p.sysPower);
-  const tempSeries = hist.map((p) => p.temp);
-  const cpuTempSeries = hist.map((p) => p.cpuTemp);
-  const gpuTempSeries = hist.map((p) => p.gpuTemp);
-  const diskSeries = hist.map((p) => p.diskMb);
-  const diskReadSeries = hist.map((p) => p.diskReadMb);
-  const diskWriteSeries = hist.map((p) => p.diskWriteMb);
-  const netInSeries = hist.map((p) => p.netInMb);
-  const netOutSeries = hist.map((p) => p.netOutMb);
+  const tsSeries = hist.map((x) => x.ts);
+  const cpuSeries = hist.map((x) => x.cpu);
+  const memPressureSeries = hist.map((x) => x.memPressure ?? x.mem);
+  const memUsedSeries = hist.map((x) => x.mem);
+  const gpuSeries = hist.map((x) => x.gpu);
+  const sysPowerSeries = hist.map((x) => x.sysPower);
+  const tempSeries = hist.map((x) => x.temp);
+  const cpuTempSeries = hist.map((x) => x.cpuTemp);
+  const gpuTempSeries = hist.map((x) => x.gpuTemp);
+  const diskSeries = hist.map((x) => x.diskMb);
+  const diskReadSeries = hist.map((x) => x.diskReadMb);
+  const diskWriteSeries = hist.map((x) => x.diskWriteMb);
+  const netInSeries = hist.map((x) => x.netInMb);
+  const netOutSeries = hist.map((x) => x.netOutMb);
 
   const b = data.memory.breakdown;
   const totalRam = data.memory.totalGb || 64;
@@ -55,7 +59,11 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
   const cachePct = b ? Math.min(100 - appPct - wiredPct - compPct, (b.cachedGb / totalRam) * 100) : 0;
 
   const pressureLabel =
-    data.memory.pressurePct >= 75 ? '高压' : data.memory.pressurePct >= 50 ? '偏高' : '正常';
+    data.memory.pressurePct >= 75
+      ? p.pressureHigh
+      : data.memory.pressurePct >= 50
+        ? p.pressureElevated
+        : p.pressureNormal;
   const pressureColor =
     data.memory.pressurePct >= 75
       ? 'var(--w-red)'
@@ -77,35 +85,28 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
     const sCount = data.cpu.cores.filter((c) => c.tier === 'S').length;
     const pCount = data.cpu.cores.filter((c) => c.tier === 'P').length;
     if (sCount && pCount) return `${sCount} S-Core + ${pCount} P-Core`;
-    return `${data.host.meta.coreCount || data.cpu.cores.length} 核`;
+    return p.coresUnit(data.host.meta.coreCount || data.cpu.cores.length);
   })();
 
   return (
     <div>
       <div className="toolbar">
         <div>
-          <div className="page-title">性能概览</div>
+          <div className="page-title">{p.title}</div>
           <div className="page-sub tnum">
-            {data.host.meta.chip}（{coreTiersSummary}）· {data.memory.totalGb} GB 统一内存 · {data.host.meta.osVersion} · 运行{' '}
-            {fmtUptime(data.host.uptimeSec)}
+            {data.host.meta.chip} ({coreTiersSummary}) · {data.memory.totalGb} GB {p.unifiedMemory} · {data.host.meta.osVersion} ·{' '}
+            {p.uptimePrefix} {fmtUptime(data.host.uptimeSec)}
           </div>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <span style={{ fontSize: 11.5, color: 'var(--w-text-2)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
             <span className="sdot up" />
-            实时 2s
+            {p.live2s}
           </span>
           <div className="seg sm">
-            {(
-              [
-                ['1h', '1 小时'],
-                ['24h', '24 小时'],
-                ['7d', '7 天'],
-                ['30d', '30 天'],
-              ] as const
-            ).map(([k, lbl]) => (
+            {(['1h', '24h', '7d', '30d'] as const).map((k) => (
               <button key={k} className={range === k ? 'active' : ''} onClick={() => onRangeChange(k)}>
-                {lbl}
+                {p.ranges[k]}
               </button>
             ))}
           </div>
@@ -117,7 +118,7 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
         <div className="card">
           <div className="card-top">
             <div>
-              <div className="card-kicker">处理器 · CPU</div>
+              <div className="card-kicker">{p.cpuKicker}</div>
               <div className="big-val tnum">
                 {data.cpu.pct.toFixed(1)}
                 <span>%</span>
@@ -125,12 +126,12 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
             </div>
             <div className="top-right-stat tnum">
               <div>
-                用户 <strong>{data.cpu.breakdown.user.toFixed(1)}%</strong> · 系统{' '}
+                {p.cpuUser} <strong>{data.cpu.breakdown.user.toFixed(1)}%</strong> · {p.cpuSystem}{' '}
                 <strong>{data.cpu.breakdown.system.toFixed(1)}%</strong>
               </div>
               {data.cpu.sFreqMhz > 0 && (
                 <div>
-                  S 核 <strong>{(data.cpu.sFreqMhz / 1000).toFixed(2)} GHz</strong> · P 核{' '}
+                  {p.sCore} <strong>{(data.cpu.sFreqMhz / 1000).toFixed(2)} GHz</strong> · {p.pCore}{' '}
                   <strong>{(data.cpu.pFreqMhz / 1000).toFixed(2)} GHz</strong>
                 </div>
               )}
@@ -138,7 +139,7 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
           </div>
           <AreaChart
             id="cpu"
-            label="CPU 使用率"
+            label={p.cpuUsage}
             values={cpuSeries}
             timestamps={tsSeries}
             minVal={0}
@@ -150,7 +151,7 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
             formatValue={(v) => `${v.toFixed(1)}%`}
           />
           {data.cpu.cores.length > 0 && (
-            <div className="cores-mini" title="逐核实时负载：灰色 P-Core，蓝色 S-Core">
+            <div className="cores-mini" title={p.coresTitle}>
               {data.cpu.cores.map((c) => (
                 <div className="c-bar" key={c.label} title={`${c.label}: ${c.pct}%`}>
                   <div
@@ -167,21 +168,21 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
           )}
           <div className="kv-strip tnum">
             <div className="kv-item">
-              <span className="kv-k">平均负载</span>
+              <span className="kv-k">{p.loadAvg}</span>
               <span className="kv-v">
                 {data.cpu.loadAvg.map((v) => Number(v || 0).toFixed(2)).join(' / ')}
               </span>
             </div>
             <div className="kv-item">
-              <span className="kv-k">CPU 功耗</span>
+              <span className="kv-k">{p.cpuPower}</span>
               <span className="kv-v">{data.cpu.powerW.toFixed(2)} W</span>
             </div>
             <div className="kv-item">
-              <span className="kv-k">活跃比率</span>
+              <span className="kv-k">{p.activeRatio}</span>
               <span className="kv-v">{data.cpu.activeRatioPct.toFixed(1)}%</span>
             </div>
             <div className="kv-item">
-              <span className="kv-k">空闲率</span>
+              <span className="kv-k">{p.idlePct}</span>
               <span className="kv-v">{data.cpu.breakdown.idle.toFixed(1)}%</span>
             </div>
           </div>
@@ -190,7 +191,7 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
         <div className="card">
           <div className="card-top">
             <div>
-              <div className="card-kicker">统一内存 · Memory</div>
+              <div className="card-kicker">{p.memKicker}</div>
               <div className="big-val tnum">
                 {data.memory.usedGb.toFixed(1)}
                 <span>/ {data.memory.totalGb.toFixed(0)} GB</span>
@@ -198,9 +199,9 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
             </div>
             <div className="top-right-stat tnum">
               <div>
-                内存压力{' '}
+                {p.memPressure}{' '}
                 <strong style={{ color: pressureColor }}>
-                  {data.memory.pressurePct}%（{pressureLabel}）
+                  {data.memory.pressurePct}% ({pressureLabel})
                 </strong>
               </div>
               <div>
@@ -209,7 +210,7 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
             </div>
           </div>
 
-          <div className="seg-bar" title="应用 / 联动 / 压缩 / 文件缓存">
+          <div className="seg-bar" title={p.memBarTitle}>
             <span style={{ width: `${appPct}%`, background: 'var(--w-blue)' }} />
             <span style={{ width: `${wiredPct}%`, background: 'var(--w-graphite)' }} />
             <span style={{ width: `${compPct}%`, background: 'var(--w-slate)', opacity: 0.65 }} />
@@ -217,16 +218,16 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
           </div>
           {b && (
             <div className="seg-legend tnum">
-              <span className="leg"><i style={{ background: 'var(--w-blue)' }} />应用 {b.appGb.toFixed(1)} GB</span>
-              <span className="leg"><i style={{ background: 'var(--w-graphite)' }} />联动 {b.wiredGb.toFixed(1)} GB</span>
-              <span className="leg"><i style={{ background: 'var(--w-slate)', opacity: 0.65 }} />压缩 {b.compressedGb.toFixed(1)} GB</span>
-              <span className="leg"><i style={{ background: 'var(--w-text-3)', opacity: 0.35 }} />缓存 {b.cachedGb.toFixed(1)} GB</span>
+              <span className="leg"><i style={{ background: 'var(--w-blue)' }} />{p.memApp} {b.appGb.toFixed(1)} GB</span>
+              <span className="leg"><i style={{ background: 'var(--w-graphite)' }} />{p.memWired} {b.wiredGb.toFixed(1)} GB</span>
+              <span className="leg"><i style={{ background: 'var(--w-slate)', opacity: 0.65 }} />{p.memCompressed} {b.compressedGb.toFixed(1)} GB</span>
+              <span className="leg"><i style={{ background: 'var(--w-text-3)', opacity: 0.35 }} />{p.memCached} {b.cachedGb.toFixed(1)} GB</span>
             </div>
           )}
 
           <AreaChart
             id="mem"
-            label="内存压力"
+            label={p.memPressure}
             values={memPressureSeries}
             timestamps={tsSeries}
             minVal={0}
@@ -238,7 +239,7 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
             formatValue={(v) => `${Math.round(v)}%`}
             extras={[
               {
-                label: '已用占比',
+                label: p.memUsedPct,
                 color: 'var(--w-blue)',
                 values: memUsedSeries,
                 format: (v) => `${v.toFixed(1)}%`,
@@ -247,40 +248,40 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
           />
           <div className="kv-strip c3 tnum">
             <div className="kv-item">
-              <span className="kv-k">已用占比</span>
+              <span className="kv-k">{p.memUsedPct}</span>
               <span className="kv-v">{data.memory.pct.toFixed(1)}%</span>
             </div>
             <div className="kv-item">
-              <span className="kv-k">可用内存</span>
+              <span className="kv-k">{p.memAvail}</span>
               <span className="kv-v">{Math.max(0, data.memory.totalGb - data.memory.usedGb).toFixed(1)} GB</span>
             </div>
             <div className="kv-item">
-              <span className="kv-k">内存功耗</span>
+              <span className="kv-k">{p.memPower}</span>
               <span className="kv-v">{data.memory.powerW.toFixed(2)} W</span>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Row 2: GPU & Power + Thermal & 19 Sensors */}
+      {/* Row 2: GPU & Power + Thermal & Sensors */}
       <div className="bento-2">
         <div className="card">
           <div className="card-top">
             <div>
-              <div className="card-kicker">{data.gpu.name} 与整机功耗</div>
+              <div className="card-kicker">{p.gpuAndPower(data.gpu.name)}</div>
               <div className="big-val tnum">
                 {data.gpu.pct.toFixed(1)}
                 <span>% {data.gpu.freqMhz > 0 ? `· ${data.gpu.freqMhz} MHz` : ''}</span>
               </div>
             </div>
             <div className="top-right-stat tnum">
-              <div>整机功耗 <strong>{data.power.sysW.toFixed(1)} W</strong></div>
-              <div>显存活跃 <strong>{data.gpu.memUsedGb.toFixed(1)} / {data.gpu.memAllocGb.toFixed(1)} GB</strong></div>
+              <div>{p.sysPower} <strong>{data.power.sysW.toFixed(1)} W</strong></div>
+              <div>{p.vramActive} <strong>{data.gpu.memUsedGb.toFixed(1)} / {data.gpu.memAllocGb.toFixed(1)} GB</strong></div>
             </div>
           </div>
           <AreaChart
             id="gpu"
-            label="GPU 负载"
+            label={p.gpuLoad}
             values={gpuSeries}
             timestamps={tsSeries}
             minVal={0}
@@ -292,7 +293,7 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
             formatValue={(v) => `${v.toFixed(1)}%`}
             extras={[
               {
-                label: '整机功耗',
+                label: p.sysPower,
                 color: 'var(--w-slate)',
                 values: sysPowerSeries,
                 format: (v) => `${v.toFixed(1)} W`,
@@ -300,19 +301,19 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
             ]}
           />
           <div className="pwr-list tnum">
-            <div className="pwr-row"><span>芯片总功耗 (SoC)</span><b>{data.power.chipW.toFixed(2)} W</b></div>
-            <div className="pwr-row"><span>电源输入 (DC-In)</span><b>{data.power.dcInW.toFixed(2)} W</b></div>
-            <div className="pwr-row"><span>CPU 功耗</span><b>{data.power.cpuW.toFixed(2)} W</b></div>
-            <div className="pwr-row"><span>GPU 功耗</span><b>{data.power.gpuW.toFixed(2)} W</b></div>
-            <div className="pwr-row"><span>神经网络引擎 (ANE)</span><b>{data.power.aneW.toFixed(2)} W</b></div>
-            <div className="pwr-row"><span>DCS / RAM 功耗</span><b>{data.power.ramDcsW.toFixed(2)} W</b></div>
+            <div className="pwr-row"><span>{p.socPower}</span><b>{data.power.chipW.toFixed(2)} W</b></div>
+            <div className="pwr-row"><span>{p.dcInPower}</span><b>{data.power.dcInW.toFixed(2)} W</b></div>
+            <div className="pwr-row"><span>{p.cpuPower}</span><b>{data.power.cpuW.toFixed(2)} W</b></div>
+            <div className="pwr-row"><span>{p.gpuPower}</span><b>{data.power.gpuW.toFixed(2)} W</b></div>
+            <div className="pwr-row"><span>{p.anePower}</span><b>{data.power.aneW.toFixed(2)} W</b></div>
+            <div className="pwr-row"><span>{p.ramDcsPower}</span><b>{data.power.ramDcsW.toFixed(2)} W</b></div>
           </div>
         </div>
 
         <div className="card">
           <div className="card-top">
             <div>
-              <div className="card-kicker">温度与散热 · {data.thermal.sensors.length} 路传感器</div>
+              <div className="card-kicker">{p.thermalKicker(data.thermal.sensors.length)}</div>
               <div className="big-val tnum">
                 {(data.thermal.gpuAvg || data.thermal.maxTemp).toFixed(1)}
                 <span>°C GPU</span>
@@ -320,17 +321,17 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
             </div>
             <div className="top-right-stat tnum">
               <div>
-                CPU 平均 <strong>{data.thermal.cpuAvg.toFixed(1)}°C</strong> · 峰值{' '}
+                {p.cpuAvg} <strong>{data.thermal.cpuAvg.toFixed(1)}°C</strong> · {p.peak}{' '}
                 <strong>{data.thermal.maxTemp.toFixed(1)}°C</strong>
               </div>
               <div>
-                风扇 fan0 <strong>{data.thermal.fanRpm} / {data.thermal.fanMaxRpm} RPM</strong> ({fanPct}%)
+                {p.fan} fan0 <strong>{data.thermal.fanRpm} / {data.thermal.fanMaxRpm} RPM</strong> ({fanPct}%)
               </div>
             </div>
           </div>
           <AreaChart
             id="temp"
-            label="峰值温度"
+            label={p.peakTemp}
             values={tempSeries}
             timestamps={tsSeries}
             minVal={45}
@@ -342,13 +343,13 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
             formatValue={(v) => `${v.toFixed(1)}°C`}
             extras={[
               {
-                label: 'CPU 均温',
+                label: p.cpuAvgTemp,
                 color: 'var(--w-red-bar)',
                 values: cpuTempSeries,
                 format: (v) => `${v.toFixed(1)}°C`,
               },
               {
-                label: 'GPU 均温',
+                label: p.gpuAvgTemp,
                 color: 'var(--w-slate)',
                 values: gpuTempSeries,
                 format: (v) => `${v.toFixed(1)}°C`,
@@ -375,7 +376,7 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
         <div className="card">
           <div className="card-top">
             <div>
-              <div className="card-kicker">存储与磁盘 I/O · disk0 (NVMe)</div>
+              <div className="card-kicker">{p.diskKicker}</div>
               <div className="big-val tnum">
                 {data.disk.usedGb.toFixed(1)}
                 <span>/ {data.disk.totalGb.toFixed(1)} GB</span>
@@ -383,10 +384,10 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
             </div>
             <div className="top-right-stat tnum">
               <div>
-                读取 <strong>{fmtRate(data.disk.readMb)}</strong> · 写入 <strong>{fmtRate(data.disk.writeMb)}</strong>
+                {p.read} <strong>{fmtRate(data.disk.readMb)}</strong> · {p.write} <strong>{fmtRate(data.disk.writeMb)}</strong>
               </div>
               {data.disk.nandTemp > 0 && (
-                <div>NAND 温度 <strong>{data.disk.nandTemp.toFixed(1)}°C</strong></div>
+                <div>{p.nandTemp} <strong>{data.disk.nandTemp.toFixed(1)}°C</strong></div>
               )}
             </div>
           </div>
@@ -395,7 +396,7 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
           </div>
           <AreaChart
             id="disk"
-            label="总吞吐"
+            label={p.totalThroughput}
             values={diskSeries}
             timestamps={tsSeries}
             minVal={0}
@@ -407,13 +408,13 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
             formatValue={fmtRate}
             extras={[
               {
-                label: '读取',
+                label: p.read,
                 color: 'var(--w-blue)',
                 values: diskReadSeries,
                 format: fmtRate,
               },
               {
-                label: '写入',
+                label: p.write,
                 color: 'var(--w-orange-bar)',
                 values: diskWriteSeries,
                 format: fmtRate,
@@ -421,30 +422,30 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
             ]}
           />
           <div className="kv-strip c3 tnum">
-            <div className="kv-item"><span className="kv-k">已用空间</span><span className="kv-v">{data.disk.pct.toFixed(1)}%</span></div>
-            <div className="kv-item"><span className="kv-k">累计读取</span><span className="kv-v">{data.disk.totalReadTb.toFixed(2)} TB</span></div>
-            <div className="kv-item"><span className="kv-k">累计写入</span><span className="kv-v">{data.disk.totalWriteTb.toFixed(2)} TB</span></div>
+            <div className="kv-item"><span className="kv-k">{p.usedSpace}</span><span className="kv-v">{data.disk.pct.toFixed(1)}%</span></div>
+            <div className="kv-item"><span className="kv-k">{p.totalRead}</span><span className="kv-v">{data.disk.totalReadTb.toFixed(2)} TB</span></div>
+            <div className="kv-item"><span className="kv-k">{p.totalWrite}</span><span className="kv-v">{data.disk.totalWriteTb.toFixed(2)} TB</span></div>
           </div>
         </div>
 
         <div className="card">
           <div className="card-top">
             <div>
-              <div className="card-kicker">网络吞吐与接口</div>
+              <div className="card-kicker">{p.netKicker}</div>
               <div className="big-val tnum">
                 {fmtRate(data.network.inMb)}
-                <span>下行</span>
+                <span>{p.downlink}</span>
               </div>
             </div>
             <div className="top-right-stat tnum">
-              <div>上行 <strong>{fmtRate(data.network.outMb)}</strong></div>
+              <div>{p.uplink} <strong>{fmtRate(data.network.outMb)}</strong></div>
               <div>Tailscale IP <strong>{data.host.meta.tailscaleIp || data.host.meta.lanIp}</strong></div>
             </div>
           </div>
           <AreaChart
             id="net"
-            label="下行"
-            secondaryLabel="上行"
+            label={p.downlink}
+            secondaryLabel={p.uplink}
             values={netInSeries}
             timestamps={tsSeries}
             secondary={netOutSeries}
@@ -464,10 +465,10 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
                   {iface.name === 'en0'
                     ? data.host.meta.lanIp
                     : iface.name.startsWith('utun')
-                      ? 'Tailscale / 隧道'
+                      ? p.ifaceTunnel
                       : iface.name.startsWith('bridge')
-                        ? 'Colima 网桥'
-                        : '本地接口'}
+                        ? p.ifaceBridge
+                        : p.ifaceLocal}
                 </span>
                 <span>↑{fmtBytesGb(iface.txTotalGb)} · ↓{fmtBytesGb(iface.rxTotalGb)}</span>
               </div>
@@ -483,15 +484,13 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <span className={`sdot ${svcDown ? 'down' : svcWarn ? 'warn' : 'up'}`} />
               <strong style={{ fontSize: 13 }}>
-                {svcDown || svcWarn
-                  ? `${svcUp} 项正常 · ${svcWarn} 项降级 · ${svcDown} 项故障`
-                  : `${svcTotal} 项核心服务全部运行正常`}
+                {svcDown || svcWarn ? p.svcSummary(svcUp, svcWarn, svcDown) : p.svcAllUp(svcTotal)}
               </strong>
               <span className="tnum" style={{ fontSize: 12, color: 'var(--w-text-2)' }}>
-                · 24h 可用率 {avgUptime}%
+                · {p.uptime24h(avgUptime)}
               </span>
             </div>
-            <button className="btn link" onClick={onGoServices}>查看全部服务详情 →</button>
+            <button className="btn link" onClick={onGoServices}>{p.viewAllServices}</button>
           </div>
           <div className="svc-pills">
             {data.services.map((s) => (
@@ -499,7 +498,7 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
                 key={s.id}
                 className={`svc-mini ${s.status === 'up' ? '' : s.status}`}
                 onClick={onGoServices}
-                title={s.summary}
+                title={td(s.summary)}
               >
                 <span className={`sdot ${s.status}`} />
                 {s.name}

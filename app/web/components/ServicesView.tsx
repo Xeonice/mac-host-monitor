@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { api } from '../api';
+import { useI18n } from '../i18n';
 import type { HostSummary, ServiceDef, ServiceStatus } from '../types';
 import { ServiceDiscoveryModal, ServiceEditorModal } from './ServiceModals';
 
@@ -24,6 +25,8 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
   onJumpLogs,
   onToast,
 }) => {
+  const { t, td } = useI18n();
+  const sv = t.services;
   const [groupFilter, setGroupFilter] = useState<'all' | 'host' | 'k8s' | 'monitor'>('all');
   const [showEditor, setShowEditor] = useState(false);
   const [editingDef, setEditingDef] = useState<ServiceDef | null>(null);
@@ -32,12 +35,12 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
   const up = services.filter((s) => s.status === 'up').length;
   const warn = services.filter((s) => s.status === 'warn').length;
   const down = services.filter((s) => s.status === 'down').length;
-  const checkedStr = checkedAt ? new Date(checkedAt).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
+  const checkedStr = checkedAt ? new Date(checkedAt).toLocaleTimeString(t.langTag, { hour12: false }) : '—';
 
   const groups: Array<{ key: 'host' | 'k8s' | 'monitor'; title: string }> = [
-    { key: 'host', title: '宿主机核心服务' },
-    { key: 'k8s', title: '容器 / Kubernetes 业务与端口转发' },
-    { key: 'monitor', title: '监控与日志底座（独立自监控）' },
+    { key: 'host', title: sv.groups.host },
+    { key: 'k8s', title: sv.groups.k8s },
+    { key: 'monitor', title: sv.groups.monitor },
   ];
 
   const handleOpenEdit = async (svcId: string) => {
@@ -49,7 +52,7 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
         setShowEditor(true);
       }
     } catch {
-      onToast('读取服务定义失败');
+      onToast(sv.toastLoadDefFailed);
     }
   };
 
@@ -57,9 +60,9 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
     try {
       const res = await api.deleteService(s.id);
       onServicesUpdated(res.services);
-      onToast(`已移除监控服务：${s.name}`);
+      onToast(sv.toastRemoved(s.name));
     } catch (e: any) {
-      onToast(e?.message || '移除失败');
+      onToast(e?.message || sv.toastRemoveFailed);
     }
   };
 
@@ -67,22 +70,19 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
     <div>
       <div className="toolbar">
         <div>
-          <div className="page-title">核心服务状态</div>
+          <div className="page-title">{sv.title}</div>
           <div className="page-sub tnum">
-            {down || warn
-              ? `${up} 正常 · ${warn} 降级 · ${down} 故障`
-              : `全部 ${services.length} 项核心服务运行正常`}{' '}
-            · 最近巡检 {checkedStr}（每 30 秒自动探测）
+            {down || warn ? sv.mixedSummary(up, warn, down) : sv.allHealthy(services.length)} · {sv.lastChecked(checkedStr)}
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           <div className="seg sm">
             {(
               [
-                ['all', '全部'],
-                ['host', '宿主机'],
-                ['k8s', 'K8s'],
-                ['monitor', '监控'],
+                ['all', sv.filterAll],
+                ['host', sv.filterHost],
+                ['k8s', sv.filterK8s],
+                ['monitor', sv.filterMonitor],
               ] as const
             ).map(([k, lbl]) => (
               <button key={k} className={groupFilter === k ? 'active' : ''} onClick={() => setGroupFilter(k)}>
@@ -91,7 +91,7 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
             ))}
           </div>
           <button className="btn" onClick={() => setShowDiscover(true)}>
-            扫描本机
+            {sv.scanLocal}
           </button>
           <button
             className="btn primary"
@@ -100,10 +100,10 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
               setShowEditor(true);
             }}
           >
-            + 添加服务
+            {sv.addService}
           </button>
           <button className="btn" disabled={refreshing} onClick={onRefresh}>
-            {refreshing ? '探测中…' : '立即探测'}
+            {refreshing ? sv.probing : sv.probeNow}
           </button>
         </div>
       </div>
@@ -118,7 +118,7 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
               <div className="svc-group-title">{g.title}</div>
               <div className="svc-grid">
                 {items.map((s) => {
-                  const stLabel = s.status === 'up' ? '正常' : s.status === 'warn' ? '降级' : '异常';
+                  const stLabel = s.status === 'up' ? sv.statusUp : s.status === 'warn' ? sv.statusWarn : sv.statusDown;
                   const stColor =
                     s.status === 'up'
                       ? 'var(--w-text-2)'
@@ -136,7 +136,7 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
                               {s.badge}
                             </span>
                           )}
-                          {s.source === 'discovered' && <span className="pill-tag">自动发现</span>}
+                          {s.source === 'discovered' && <span className="pill-tag">{sv.autoDiscovered}</span>}
                         </strong>
                         <span style={{ fontSize: 11.5, fontWeight: 500, color: stColor }}>{stLabel}</span>
                       </div>
@@ -144,12 +144,12 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
                         {s.layers.map((l, idx) => (
                           <span key={idx} className={`pill-tag ${l.state === 'ok' ? '' : l.state}`}>
-                            {l.text}
+                            {td(l.text)}
                           </span>
                         ))}
                       </div>
 
-                      <div className="uptime-row" title={`24h 可用率 ${s.uptime24h}% · ${s.summary}`}>
+                      <div className="uptime-row" title={sv.uptimeTitle(s.uptime24h, td(s.summary))}>
                         {s.strip.map((st, idx) => (
                           <span key={idx} className={`u-b ${st === 'up' ? '' : st}`} />
                         ))}
@@ -166,25 +166,25 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
                         }}
                       >
                         <span>
-                          24h {s.uptime24h.toFixed(1)}% · {s.latencyMs > 0 ? `${s.latencyMs} ms` : s.summary}
+                          24h {s.uptime24h.toFixed(1)}% · {s.latencyMs > 0 ? `${s.latencyMs} ms` : td(s.summary)}
                         </span>
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
                           {s.editable && (
                             <>
                               <button className="btn link" onClick={() => void handleOpenEdit(s.id)}>
-                                编辑
+                                {sv.edit}
                               </button>
                               <button
                                 className="btn link"
                                 style={{ color: 'var(--w-text-3)' }}
                                 onClick={() => void handleDelete(s)}
                               >
-                                移除
+                                {sv.remove}
                               </button>
                             </>
                           )}
                           <button className="btn link" onClick={() => onJumpLogs(s.logService)}>
-                            查日志
+                            {sv.viewLogs}
                           </button>
                         </div>
                       </div>
@@ -217,7 +217,7 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
           onQuickAdd={async (draft) => {
             const res = await api.saveService(draft);
             onServicesUpdated(res.services);
-            onToast(`已纳管服务：${draft.name}`);
+            onToast(sv.toastAdded(draft.name));
           }}
           onCustomize={(draft) => {
             setShowDiscover(false);

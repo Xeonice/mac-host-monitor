@@ -1,4 +1,5 @@
 import React, { useRef, useState } from 'react';
+import { useI18n } from '../i18n';
 
 export interface TooltipExtraRow {
   label: string;
@@ -25,12 +26,12 @@ interface AreaChartProps {
   extras?: TooltipExtraRow[];
 }
 
-const RANGE_TICKS: Record<'1h' | '24h' | '7d' | '30d', [string, string, string]> = {
-  '1h': ['-60m', '-30m', '现在'],
-  '24h': ['-24h', '-12h', '现在'],
-  '7d': ['-7d', '-3d', '现在'],
-  '30d': ['-30d', '-15d', '现在'],
-};
+function getRangeTicks(range: '1h' | '24h' | '7d' | '30d', nowLabel: string): [string, string, string] {
+  if (range === '1h') return ['-60m', '-30m', nowLabel];
+  if (range === '24h') return ['-24h', '-12h', nowLabel];
+  if (range === '7d') return ['-7d', '-3d', nowLabel];
+  return ['-30d', '-15d', nowLabel];
+}
 
 function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
@@ -82,6 +83,7 @@ export const AreaChart: React.FC<AreaChartProps> = ({
   formatValue,
   extras,
 }) => {
+  const { t } = useI18n();
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -134,7 +136,7 @@ export const AreaChart: React.FC<AreaChartProps> = ({
           formatAxisTick(safeTs[Math.floor((safeTs.length - 1) / 2)], range),
           formatAxisTick(safeTs[safeTs.length - 1], range),
         ]
-      : RANGE_TICKS[range];
+      : getRangeTicks(range, t.chart.now);
 
   const updateHoverFromClientX = (clientX: number) => {
     const svg = svgRef.current;

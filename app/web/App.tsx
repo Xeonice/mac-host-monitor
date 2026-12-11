@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from './api';
+import { useI18n, type Locale } from './i18n';
 import type { HostSummary, OverviewPayload, ServiceStatus } from './types';
 import { PerfView } from './components/PerfView';
 import { ServicesView } from './components/ServicesView';
@@ -11,6 +12,7 @@ import { NodeWizardModal } from './components/NodeWizardModal';
 type TabKey = 'perf' | 'services' | 'containers' | 'logs' | 'alerts';
 
 export const App: React.FC = () => {
+  const { locale, setLocale, t } = useI18n();
   const initParams = new URLSearchParams(window.location.search);
   const initTab = (['perf', 'services', 'containers', 'logs', 'alerts'].includes(initParams.get('tab') || '')
     ? initParams.get('tab')
@@ -90,7 +92,7 @@ export const App: React.FC = () => {
       const res = await api.refreshServices();
       setServices(res.services);
       setCheckedAt(res.checkedAt);
-      showToast('服务探活已刷新');
+      showToast(t.sidebar.toastRefreshed);
     } finally {
       setRefreshingSvc(false);
     }
@@ -122,14 +124,14 @@ export const App: React.FC = () => {
           </div>
 
           <div className="sb-section sb-sec-row">
-            <span>已纳管主机</span>
+            <span>{t.sidebar.managedHosts}</span>
             <button
               type="button"
               className="sb-add-btn"
-              title="接入新主机 / 容器自动发现指南"
+              title={t.sidebar.addNodeTitle}
               onClick={() => setShowNodeWizard(true)}
             >
-              + 接入
+              {t.sidebar.addNode}
             </button>
           </div>
           {(hosts.length
@@ -170,13 +172,13 @@ export const App: React.FC = () => {
             </button>
           ))}
 
-          <div className="sb-section">监控视图</div>
+          <div className="sb-section">{t.sidebar.views}</div>
           <button className={`nav-item ${tab === 'perf' ? 'active' : ''}`} onClick={() => setTab('perf')}>
             <span className="nav-left">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
                 <path d="M3 12h4l3-7 4 14 3-7h4" />
               </svg>
-              性能概览
+              {t.sidebar.perf}
             </span>
           </button>
 
@@ -186,7 +188,7 @@ export const App: React.FC = () => {
                 <circle cx="12" cy="12" r="9" />
                 <path d="m9 12 2 2 4-4" />
               </svg>
-              服务状态
+              {t.sidebar.services}
             </span>
             {services.length > 0 && (
               <span className={`nav-badge ${badgeCls}`}>
@@ -201,7 +203,7 @@ export const App: React.FC = () => {
                 <rect x="3" y="4" width="18" height="7" rx="2" />
                 <rect x="3" y="13" width="18" height="7" rx="2" />
               </svg>
-              容器与进程
+              {t.sidebar.containers}
             </span>
           </button>
 
@@ -210,7 +212,7 @@ export const App: React.FC = () => {
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
                 <path d="M4 6h16M4 12h12M4 18h8" />
               </svg>
-              日志检索
+              {t.sidebar.logs}
             </span>
           </button>
 
@@ -220,21 +222,40 @@ export const App: React.FC = () => {
                 <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
                 <path d="M13.73 21a2 2 0 0 1-3.46 0" />
               </svg>
-              告警中心
+              {t.sidebar.alerts}
             </span>
           </button>
         </div>
 
         <div className="sb-footer">
+          <div className="seg sm" style={{ width: '100%' }} role="group" aria-label="Language">
+            {(
+              [
+                ['zh', '中文'],
+                ['en', 'EN'],
+                ['ja', '日本語'],
+              ] as Array<[Locale, string]>
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                className={locale === k ? 'active' : ''}
+                style={{ flex: 1, padding: '3px 4px' }}
+                onClick={() => setLocale(k)}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
           <div className="seg sm" style={{ width: '100%' }}>
             <button className={!dark ? 'active' : ''} style={{ flex: 1 }} onClick={() => setDark(false)}>
-              浅色
+              {t.sidebar.light}
             </button>
             <button className={dark ? 'active' : ''} style={{ flex: 1 }} onClick={() => setDark(true)}>
-              深色
+              {t.sidebar.dark}
             </button>
           </div>
-          <div className="ts-line" title="Tailscale 唯一 HTTPS 入口">
+          <div className="ts-line" title={t.sidebar.entryTooltip}>
             <span className="sdot up" />
             <span className="mono" style={{ fontSize: 10.5 }}>
               {window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost'
@@ -257,7 +278,7 @@ export const App: React.FC = () => {
               />
             ) : (
               <div className="card" style={{ padding: 36, textAlign: 'center', color: 'var(--w-text-3)' }}>
-                正在连接本机监控流…
+                {t.sidebar.connectingStream}
               </div>
             ))}
 

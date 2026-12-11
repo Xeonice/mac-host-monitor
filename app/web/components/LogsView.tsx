@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
+import { useI18n } from '../i18n';
 import type { LogEntry, LogHostStat, LogServiceStat } from '../types';
 import { MacSelect, type MacSelectOption } from './MacSelect';
 
@@ -7,13 +8,10 @@ interface LogsViewProps {
   initialService: string;
 }
 
-function fmtLogTs(ts: string): string {
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return ts.slice(11, 19);
-  return d.toLocaleTimeString('zh-CN', { hour12: false });
-}
-
 export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
+  const { t } = useI18n();
+  const lv = t.logs;
+
   const [hosts, setHosts] = useState<LogHostStat[]>([]);
   const [host, setHost] = useState('all');
   const [services, setServices] = useState<LogServiceStat[]>([]);
@@ -26,6 +24,12 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
   const [error, setError] = useState('');
   const [liveTail, setLiveTail] = useState(false);
   const esRef = useRef<EventSource | null>(null);
+
+  const fmtLogTs = (ts: string): string => {
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return ts.slice(11, 19);
+    return d.toLocaleTimeString(t.langTag, { hour12: false });
+  };
 
   useEffect(() => {
     setService(initialService || 'all');
@@ -43,7 +47,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
       const res = await api.queryLogs({ host, service, level, q, since, limit: 150 });
       setEntries(res.entries);
     } catch (e: any) {
-      setError(e?.message || '日志查询失败');
+      setError(e?.message || lv.queryFailed);
     } finally {
       setLoading(false);
     }
@@ -84,7 +88,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
 
   const serviceOptions = useMemo<MacSelectOption[]>(() => {
     const opts: MacSelectOption[] = [
-      { value: 'all', label: `全部服务 (${services.length})`, meta: totalCount ? totalCount.toLocaleString() : undefined },
+      { value: 'all', label: lv.allServices(services.length), meta: totalCount ? totalCount.toLocaleString() : undefined },
     ];
     const k8sSvcs = services.filter((s) => s.source_type === 'k8s');
     const hostSvcs = services.filter((s) => s.source_type !== 'k8s');
@@ -93,7 +97,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
         value: s.service,
         label: s.service,
         meta: s.count.toLocaleString(),
-        group: '宿主机服务',
+        group: lv.groupHost,
       });
     }
     for (const s of k8sSvcs) {
@@ -101,45 +105,49 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
         value: s.service,
         label: s.service,
         meta: s.count.toLocaleString(),
-        group: 'K8s / 容器',
+        group: lv.groupK8s,
       });
     }
     if (service !== 'all' && !opts.some((o) => o.value === service)) {
       opts.splice(1, 0, { value: service, label: service });
     }
     return opts;
-  }, [services, totalCount, service]);
+  }, [services, totalCount, service, lv]);
 
   const hostOptions = useMemo<MacSelectOption[]>(() => {
     return [
-      { value: 'all', label: `全部主机 (${hosts.length})` },
+      { value: 'all', label: lv.allHosts(hosts.length) },
       ...hosts.map((h) => ({ value: h.host, label: h.host, meta: h.count.toLocaleString() })),
     ];
-  }, [hosts]);
+  }, [hosts, lv]);
 
-  const levelOptions: MacSelectOption[] = [
-    { value: 'all', label: '全部级别' },
-    { value: 'error', label: 'ERROR / FATAL', dotColor: 'var(--w-red-bar)' },
-    { value: 'warn', label: 'WARN', dotColor: 'var(--w-orange-bar)' },
-    { value: 'info', label: 'INFO', dotColor: 'var(--w-text-3)' },
-  ];
+  const levelOptions = useMemo<MacSelectOption[]>(
+    () => [
+      { value: 'all', label: lv.allLevels },
+      { value: 'error', label: 'ERROR / FATAL', dotColor: 'var(--w-red-bar)' },
+      { value: 'warn', label: 'WARN', dotColor: 'var(--w-orange-bar)' },
+      { value: 'info', label: 'INFO', dotColor: 'var(--w-text-3)' },
+    ],
+    [lv],
+  );
 
-  const sinceOptions: MacSelectOption[] = [
-    { value: '15m', label: '最近 15 分钟' },
-    { value: '1h', label: '最近 1 小时' },
-    { value: '6h', label: '最近 6 小时' },
-    { value: '24h', label: '最近 24 小时' },
-    { value: '7d', label: '最近 7 天' },
-  ];
+  const sinceOptions = useMemo<MacSelectOption[]>(
+    () => [
+      { value: '15m', label: lv.since15m },
+      { value: '1h', label: lv.since1h },
+      { value: '6h', label: lv.since6h },
+      { value: '24h', label: lv.since24h },
+      { value: '7d', label: lv.since7d },
+    ],
+    [lv],
+  );
 
   return (
     <div className="pane-page">
       <div className="toolbar">
         <div>
-          <div className="page-title">统一日志检索</div>
-          <div className="page-sub tnum">
-            直连本机 VictoriaLogs（24h 已采集 {totalCount.toLocaleString()} 条 · 覆盖 {services.length} 个服务 · 保留 14 天）
-          </div>
+          <div className="page-title">{lv.title}</div>
+          <div className="page-sub tnum">{lv.sub(totalCount.toLocaleString(), services.length)}</div>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <button
@@ -148,10 +156,10 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
             onClick={() => setLiveTail((v) => !v)}
           >
             <span className={`sdot ${liveTail ? 'up' : 'off'}`} />
-            {liveTail ? 'Live Tail：开' : 'Live Tail：关'}
+            {liveTail ? lv.liveTailOn : lv.liveTailOff}
           </button>
           <a className="btn" href="/select/vmui/" target="_blank" rel="noreferrer">
-            原版 vmui ↗
+            {lv.openVmui}
           </a>
         </div>
       </div>
@@ -165,7 +173,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
       >
         {hosts.length > 1 && (
           <MacSelect
-            ariaLabel="选择主机"
+            ariaLabel={lv.ariaHost}
             value={host}
             options={hostOptions}
             onChange={setHost}
@@ -175,7 +183,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
         )}
 
         <MacSelect
-          ariaLabel="选择服务"
+          ariaLabel={lv.ariaService}
           value={service}
           options={serviceOptions}
           onChange={setService}
@@ -184,7 +192,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
         />
 
         <MacSelect
-          ariaLabel="选择日志级别"
+          ariaLabel={lv.ariaLevel}
           value={level}
           options={levelOptions}
           onChange={setLevel}
@@ -193,7 +201,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
         />
 
         <MacSelect
-          ariaLabel="选择时间范围"
+          ariaLabel={lv.ariaSince}
           value={since}
           options={sinceOptions}
           onChange={setSince}
@@ -219,13 +227,13 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
           </svg>
           <input
             className="inp search-inp"
-            placeholder="输入关键词或 LogsQL 表达式，回车检索…"
+            placeholder={lv.searchPlaceholder}
             value={q}
             onChange={(e) => setQ(e.target.value)}
           />
         </div>
         <button className="btn" type="submit" disabled={loading}>
-          {loading ? '查询中…' : '检索'}
+          {loading ? lv.searching : lv.search}
         </button>
       </form>
 
@@ -238,7 +246,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
       <div className="log-list">
         {entries.length === 0 ? (
           <div style={{ padding: 28, textAlign: 'center', color: 'var(--w-text-3)' }}>
-            {loading ? '检索中…' : '当前时间范围与条件下无匹配日志'}
+            {loading ? lv.searching : lv.empty}
           </div>
         ) : (
           entries.map((r, i) => {
