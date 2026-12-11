@@ -24,9 +24,76 @@ export interface ServiceStatus {
   summary: string;
   layers: ProbeLayer[];
   logService: string;
+  source?: 'config' | 'dropin' | 'discovered';
+  editable?: boolean;
   checkedAt: number;
   uptime24h: number;
   strip: Array<'up' | 'warn' | 'down' | 'empty'>;
+}
+
+export interface JsonAssertion {
+  path: string;
+  equals?: string;
+  exists?: boolean;
+  not_empty?: boolean;
+}
+
+export interface AtomicCheckDef {
+  type: 'http' | 'tcp' | 'unix_socket' | 'process' | 'launchd' | 'docker' | 'k8s_pod';
+  label?: string;
+  severity?: 'critical' | 'warn';
+  url?: string;
+  expect_status?: number;
+  assert_json?: JsonAssertion[];
+  host?: string;
+  port?: number;
+  path?: string;
+  http_path?: string;
+  match?: string;
+  exact?: boolean;
+  launchd_label?: string;
+  container?: string;
+  namespace?: string;
+  prefix?: string;
+}
+
+export interface ServiceDef {
+  id: string;
+  badge?: string;
+  host?: string;
+  group?: 'host' | 'k8s' | 'monitor';
+  name: string;
+  type?: string;
+  checks?: AtomicCheckDef[];
+  log_service?: string;
+  force_direct_telegram?: boolean;
+  _source?: 'config' | 'dropin' | 'discovered';
+}
+
+export interface DiscoveredCandidate {
+  key: string;
+  kind: 'port' | 'container' | 'launchagent';
+  title: string;
+  subtitle: string;
+  alreadyMonitored: boolean;
+  draft: ServiceDef;
+}
+
+export interface NodeOnboardingInfo {
+  localHostName: string;
+  hubIp: string;
+  tailscaleIp: string;
+  lanIp: string;
+  beszelPublicKey: string;
+  beszelAgentPort: number;
+  victorialogsEndpoint: string;
+  servicesDDir: string;
+  hostLogDirConvention: string;
+}
+
+export interface LogHostStat {
+  host: string;
+  count: number;
 }
 
 export interface HistoryPoint {

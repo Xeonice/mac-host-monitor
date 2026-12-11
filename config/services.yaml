@@ -1,9 +1,9 @@
 # 多机核心服务探活清单（任意 Mac 开箱即用）
 #
-# - `host: local` 会自动绑定到当前 Mac 主机名（无需手写固定主机名）
-# - 运行态配置位于 ~/.config/macmini-monitor/services.yaml；
-#   修改运行态文件后会在下一轮探测（30s）自动生效，无需改仓库代码。
-# - 支持后续按目标 `host` 扩展监控其他机器（Linux / NAS / 其他 Mac）。
+# - `host: local` 自动绑定当前 Mac 主机名
+# - 推荐使用独立 Drop-in 目录 ~/.config/macmini-monitor/services.d/*.yaml（或在页面点「+ 添加服务 / 扫描本机」），
+#   无需修改本主文件，30 秒内热加载生效。
+# - 也支持 Docker Label / K8s Annotation 零配置发现：添加 `monitor.enable=true` 即可自动纳管。
 
 interval_seconds: 30
 failure_threshold: 2
@@ -21,71 +21,52 @@ services:
     beszel_agent_port: 45876
     log_service: beszel-agent
 
-  # ============== 以下为常见本机服务探针示例（按需取消注释） ==============
+  # ============== 通用组合探针示例（支持 http+JSON断言 / tcp / process / launchd / docker / k8s_pod / unix_socket） ==============
 
-  # --- Docker / Colima / OrbStack + Kubernetes ---
-  # - id: colima
-  #   badge: "#2"
+  # --- HTTP + JSON 字段断言 + 端口组合示例 ---
+  # - id: my-gateway
   #   host: local
   #   group: host
-  #   name: Colima (Docker + k3s)
-  #   type: colima
-  #   docker_socket: ~/.colima/default/docker.sock
-  #   log_service: all
+  #   name: My AI Gateway
+  #   log_service: my-gateway
+  #   checks:
+  #     - type: http
+  #       url: http://127.0.0.1:8642/health/detailed
+  #       label: 健康接口
+  #       severity: critical
+  #       assert_json:
+  #         - { path: gateway_state, equals: running }
+  #         - { path: platforms.telegram.state, equals: connected }
+  #     - type: tcp
+  #       host: 127.0.0.1
+  #       port: 8088
+  #       label: API :8088
+  #       severity: warn
 
-  # --- Tailscale 组网状态 ---
-  # - id: tailscale
-  #   badge: "#3"
-  #   host: local
-  #   group: host
-  #   name: Tailscale
-  #   type: tailscale
-  #   log_service: all
-
-  # --- 通用 HTTP JSON 接口探活 ---
-  # - id: local-api
-  #   badge: "#4"
-  #   host: local
-  #   group: host
-  #   name: Local API Gateway
-  #   type: http_json
-  #   url: http://127.0.0.1:8080/healthz
-  #   log_service: all
-
-  # --- LM Studio 本地大模型服务 ---
-  # - id: lm-studio
-  #   badge: "#5"
-  #   host: local
-  #   group: host
-  #   name: LM Studio
-  #   type: http_plus_tcp
-  #   url: http://127.0.0.1:1234/v1/models
-  #   tcp_host: 127.0.0.1
-  #   tcp_port: 62225
-  #   tcp_label: lmlink :62225
-  #   log_service: all
-
-  # --- Kubernetes Pod + 本地 port-forward 双层探测 ---
+  # --- K8s Pod + 本地 port-forward 双层探测（区分 Pod 故障 vs 转发降级） ---
   # - id: web-app
-  #   badge: "#6"
   #   host: local
   #   group: k8s
-  #   name: My K8s App
-  #   type: k8s_dual
-  #   namespace: default
-  #   pod_prefixes:
-  #     - my-app
-  #   local_port: 3000
-  #   local_label: port-forward :3000
-  #   log_service: default/my-app
+  #   name: My Web App
+  #   log_service: default/web-app
+  #   checks:
+  #     - { type: k8s_pod, namespace: default, prefix: web-app, label: Pod, severity: critical }
+  #     - { type: tcp, host: 127.0.0.1, port: 3100, label: "port-forward :3100", severity: warn }
+
+  # --- 无端口守护进程 / macOS LaunchAgent ---
+  # - id: sync-worker
+  #   host: local
+  #   group: host
+  #   name: Background Sync
+  #   log_service: sync-worker
+  #   checks:
+  #     - { type: launchd, launchd_label: com.example.sync-worker, label: LaunchAgent, severity: critical }
 
   # --- 远端主机（例如内网 NAS / Linux 服务器）TCP 探活 ---
   # - id: nas-web
-  #   badge: "#R1"
   #   host: my-nas
   #   group: host
   #   name: NAS Web UI
-  #   type: tcp
-  #   tcp_host: 100.64.0.10
-  #   tcp_port: 5000
   #   log_service: all
+  #   checks:
+  #     - { type: tcp, host: 100.64.0.10, port: 5000, label: DSM :5000, severity: critical }

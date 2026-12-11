@@ -128,6 +128,8 @@ require_bins() {
 ensure_dirs() {
   mkdir -p \
     "$CONFIG_DIR" \
+    "$CONFIG_DIR/services.d" \
+    "$CONFIG_DIR/vector.d" \
     "$DATA_ROOT/beszel" \
     "$DATA_ROOT/beszel-agent" \
     "$DATA_ROOT/victorialogs" \
@@ -239,6 +241,8 @@ EOF
     <string>${VECTOR_BIN}</string>
     <string>--config-yaml</string>
     <string>${CONFIG_DIR}/vector.yaml</string>
+    <string>--config-dir</string>
+    <string>${CONFIG_DIR}/vector.d</string>
     <string>--watch-config</string>
   </array>
   <key>RunAtLoad</key>
@@ -621,7 +625,7 @@ cmd_install() {
   fi
 
   echo ">>> 校验 Vector 配置..."
-  "$VECTOR_BIN" validate --no-environment --config-yaml "$CONFIG_DIR/vector.yaml"
+  "$VECTOR_BIN" validate --no-environment --config-yaml "$CONFIG_DIR/vector.yaml" --config-dir "$CONFIG_DIR/vector.d"
 
   build_and_stage_app
 

@@ -91,7 +91,13 @@ transforms:
       .source_type = "host"
       filepath = string(.file) ?? "unknown"
       fname = replace(filepath, r'^.*/', "")
-      .service = replace(fname, r'\.log$', "")
+      # 约定目录 ~/logs/<service-name>/*.log 自动按子目录名打 service 标签
+      parsed_dir, dir_err = parse_regex(filepath, r'/logs/(?P<svc>[^/]+)/[^/]+\.log$')
+      if dir_err == null && exists(parsed_dir.svc) && string!(parsed_dir.svc) != "" {
+        .service = string!(parsed_dir.svc)
+      } else {
+        .service = replace(fname, r'\.log$', "")
+      }
 
       msg = string(.message) ?? ""
       if match(msg, r'(?i)\b(fatal|panic|crit|critical)\b') {

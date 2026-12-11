@@ -19,8 +19,16 @@ import {
   listBeszelHosts,
 } from './beszel.js';
 import { localCollector } from './macmon.js';
-import { probeScheduler } from './probes.js';
-import { getVictoriaLogsTailUrl, listLogServices, normalizeLevel, queryLogs } from './logs.js';
+import {
+  deleteDropinService,
+  loadServicesConfig,
+  probeScheduler,
+  saveDropinService,
+  testServiceDefinition,
+  type ServiceDef,
+} from './probes.js';
+import { discoverLocalServices, getNodeOnboardingInfo } from './discovery.js';
+import { getVictoriaLogsTailUrl, listLogHosts, listLogServices, normalizeLevel, queryLogs } from './logs.js';
 import {
   dispatchNotification,
   evaluateHardwareAlerts,
@@ -354,6 +362,56 @@ app.post('/api/services/refresh', async (c) => {
   return c.json({ checkedAt: probeScheduler.lastCycleAt, services: items });
 });
 
+app.get('/api/services/definitions', (c) => {
+  const defs = probeScheduler.definitions.length
+    ? probeScheduler.definitions
+    : loadServicesConfig().services;
+  return c.json({
+    definitions: defs.map(({ _sourceFile, ...rest }) => rest),
+  });
+});
+
+app.get('/api/services/discover', async (c) => {
+  const res = await discoverLocalServices();
+  return c.json(res);
+});
+
+app.post('/api/services/test', async (c) => {
+  const body = (await c.req.json().catch(() => null)) as ServiceDef | null;
+  if (!body || (!body.checks?.length && !body.type)) {
+    return c.json({ error: '请提供有效的探测配置' }, 400);
+  }
+  const result = await testServiceDefinition(body);
+  return c.json(result);
+});
+
+app.post('/api/services', async (c) => {
+  const body = (await c.req.json().catch(() => null)) as Partial<ServiceDef> | null;
+  if (!body) return c.json({ error: '无效请求体' }, 400);
+  try {
+    const saved = saveDropinService(body);
+    const items = await probeScheduler.runCycle();
+    return c.json({ saved: { ...saved, _sourceFile: undefined }, services: items });
+  } catch (err: any) {
+    return c.json({ error: err?.message || '保存服务失败' }, 400);
+  }
+});
+
+app.delete('/api/services/:id', async (c) => {
+  const id = c.req.param('id');
+  const res = deleteDropinService(id);
+  if (!res.deleted) {
+    return c.json({ error: '仅支持删除通过页面或 services.d/ 添加的服务（主配置请在 services.yaml 中修改）' }, 404);
+  }
+  const items = await probeScheduler.runCycle();
+  return c.json({ deleted: true, services: items });
+});
+
+app.get('/api/nodes/onboarding', async (c) => {
+  const info = await getNodeOnboardingInfo();
+  return c.json(info);
+});
+
 app.get('/api/containers', (c) => {
   const hostParam = c.req.query('host');
   const hosts = listBeszelHosts();
@@ -376,6 +434,12 @@ app.get('/api/logs/services', async (c) => {
   return c.json({ services });
 });
 
+app.get('/api/logs/hosts', async (c) => {
+  const since = c.req.query('since') || '24h';
+  const hosts = await listLogHosts(since);
+  return c.json({ hosts });
+});
+
 app.get('/api/logs/query', async (c) => {
   try {
     const data = await queryLogs({
@@ -395,6 +459,7 @@ app.get('/api/logs/query', async (c) => {
 
 app.get('/api/logs/tail', (c) => {
   const tailUrl = getVictoriaLogsTailUrl({
+    host: c.req.query('host'),
     service: c.req.query('service'),
     level: c.req.query('level'),
     q: c.req.query('q'),

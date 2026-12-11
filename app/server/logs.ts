@@ -130,12 +130,42 @@ export async function listLogServices(since = '24h'): Promise<Array<{ service: s
   return out;
 }
 
+export async function listLogHosts(since = '24h'): Promise<Array<{ host: string; count: number }>> {
+  const safeSince = /^\d+[mhd]$/.test(since) ? since : '24h';
+  const q = `_time:${safeSince} | stats by (host) count() logs | sort by (logs) desc`;
+  const url = `${VL_BASE}/select/logsql/query?query=${encodeURIComponent(q)}`;
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) return [];
+    const text = await res.text();
+    const out: Array<{ host: string; count: number }> = [];
+    for (const line of text.split('\n')) {
+      const t = line.trim();
+      if (!t) continue;
+      try {
+        const obj = JSON.parse(t) as any;
+        if (!obj.host) continue;
+        out.push({ host: String(obj.host), count: Number(obj.logs || 0) });
+      } catch {
+        // ignore
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export function getVictoriaLogsTailUrl(params: {
+  host?: string;
   service?: string;
   level?: string;
   q?: string;
 }): string {
   const parts: string[] = [];
+  if (params.host && params.host !== 'all') {
+    parts.push(`host:="${escapeVal(params.host)}"`);
+  }
   if (params.service && params.service !== 'all') {
     parts.push(`service:="${escapeVal(params.service)}"`);
   }

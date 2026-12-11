@@ -5,8 +5,29 @@ import path from 'node:path';
 export const CONFIG_DIR =
   process.env.MONITOR_CONFIG_DIR || path.join(os.homedir(), '.config/macmini-monitor');
 
+export const SERVICES_D_DIR = path.join(CONFIG_DIR, 'services.d');
+
 export const DATA_DIR =
   process.env.MONITOR_DATA_DIR || path.join(os.homedir(), '.local/share/macmini-monitor');
+
+export function detectDockerSocket(): string | null {
+  const fromEnv = (process.env.DOCKER_HOST || '').replace(/^unix:\/\//, '');
+  const candidates = [
+    fromEnv,
+    path.join(os.homedir(), '.colima/default/docker.sock'),
+    path.join(os.homedir(), '.orbstack/run/docker.sock'),
+    path.join(os.homedir(), '.docker/run/docker.sock'),
+    '/var/run/docker.sock',
+  ].filter(Boolean);
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {
+      // keep searching
+    }
+  }
+  return null;
+}
 
 export function readEnvFile(filePath: string): Record<string, string> {
   const out: Record<string, string> = {};

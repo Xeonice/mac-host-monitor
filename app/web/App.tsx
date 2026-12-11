@@ -6,6 +6,7 @@ import { ServicesView } from './components/ServicesView';
 import { ContainersView } from './components/ContainersView';
 import { LogsView } from './components/LogsView';
 import { AlertsView } from './components/AlertsView';
+import { NodeWizardModal } from './components/NodeWizardModal';
 
 type TabKey = 'perf' | 'services' | 'containers' | 'logs' | 'alerts';
 
@@ -31,6 +32,7 @@ export const App: React.FC = () => {
   const [refreshingSvc, setRefreshingSvc] = useState(false);
   const [logTargetService, setLogTargetService] = useState('all');
   const [toast, setToast] = useState('');
+  const [showNodeWizard, setShowNodeWizard] = useState(false);
   const mainRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -119,7 +121,17 @@ export const App: React.FC = () => {
             <span className="sb-brand-name">Host Monitor</span>
           </div>
 
-          <div className="sb-section">已纳管主机</div>
+          <div className="sb-section sb-sec-row">
+            <span>已纳管主机</span>
+            <button
+              type="button"
+              className="sb-add-btn"
+              title="接入新主机 / 容器自动发现指南"
+              onClick={() => setShowNodeWizard(true)}
+            >
+              + 接入
+            </button>
+          </div>
           {(hosts.length
             ? hosts
             : [
@@ -252,10 +264,17 @@ export const App: React.FC = () => {
           {tab === 'services' && (
             <ServicesView
               services={services}
+              hosts={hosts}
               checkedAt={checkedAt}
               refreshing={refreshingSvc}
               onRefresh={() => void handleRefreshServices()}
+              onServicesUpdated={(items) => {
+                const filtered = selectedHost ? items.filter((s) => s.host === selectedHost) : items;
+                setServices(filtered);
+                setCheckedAt(Date.now());
+              }}
               onJumpLogs={jumpToLogs}
+              onToast={showToast}
             />
           )}
 
@@ -267,6 +286,9 @@ export const App: React.FC = () => {
         </div>
       </main>
 
+      {showNodeWizard && (
+        <NodeWizardModal onClose={() => setShowNodeWizard(false)} onToast={showToast} />
+      )}
       {toast && <div className="toast">{toast}</div>}
     </div>
   );

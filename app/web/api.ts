@@ -1,11 +1,16 @@
 import type {
   AlertsPayload,
   ContainerRow,
+  DiscoveredCandidate,
   HostProcessRow,
   HostSummary,
   LogEntry,
+  LogHostStat,
   LogServiceStat,
+  NodeOnboardingInfo,
   OverviewPayload,
+  ProbeLayer,
+  ServiceDef,
   ServiceStatus,
 } from './types';
 
@@ -13,6 +18,17 @@ async function getJson<T>(url: string): Promise<T> {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json() as Promise<T>;
+}
+
+async function postJson<T>(url: string, body: unknown): Promise<T> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = (await res.json().catch(() => ({}))) as any;
+  if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+  return data as T;
 }
 
 export const api = {
@@ -27,14 +43,40 @@ export const api = {
     const res = await fetch('/api/services/refresh', { method: 'POST' });
     return res.json() as Promise<{ checkedAt: number; services: ServiceStatus[] }>;
   },
+  getServiceDefinitions: () => getJson<{ definitions: ServiceDef[] }>('/api/services/definitions'),
+  discoverServices: () => getJson<{ scannedAt: number; candidates: DiscoveredCandidate[] }>('/api/services/discover'),
+  testService: (def: ServiceDef) =>
+    postJson<{ status: 'up' | 'warn' | 'down'; latencyMs: number; summary: string; layers: ProbeLayer[] }>(
+      '/api/services/test',
+      def,
+    ),
+  saveService: (def: Partial<ServiceDef>) =>
+    postJson<{ saved: ServiceDef; services: ServiceStatus[] }>('/api/services', def),
+  deleteService: async (id: string) => {
+    const res = await fetch(`/api/services/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const data = (await res.json().catch(() => ({}))) as any;
+    if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+    return data as { deleted: boolean; services: ServiceStatus[] };
+  },
+  getNodeOnboarding: () => getJson<NodeOnboardingInfo>('/api/nodes/onboarding'),
   getContainers: (host: string) =>
     getJson<{ host: string; containers: ContainerRow[]; processes: HostProcessRow[] }>(
       `/api/containers?host=${encodeURIComponent(host)}`,
     ),
   getLogServices: (since = '24h') =>
     getJson<{ services: LogServiceStat[] }>(`/api/logs/services?since=${encodeURIComponent(since)}`),
-  queryLogs: (params: { service?: string; level?: string; q?: string; since?: string; limit?: number }) => {
+  getLogHosts: (since = '24h') =>
+    getJson<{ hosts: LogHostStat[] }>(`/api/logs/hosts?since=${encodeURIComponent(since)}`),
+  queryLogs: (params: {
+    host?: string;
+    service?: string;
+    level?: string;
+    q?: string;
+    since?: string;
+    limit?: number;
+  }) => {
     const qs = new URLSearchParams();
+    if (params.host) qs.set('host', params.host);
     if (params.service) qs.set('service', params.service);
     if (params.level) qs.set('level', params.level);
     if (params.q) qs.set('q', params.q);

@@ -14,10 +14,11 @@
   - 首次部署自动初始化本机 Beszel 节点与 SSH 公钥同步，无需手动登录底层控制台点配；升级/重装自动保留 `~/.config/macmini-monitor/` 下的自定义配置。
 - **Apple macOS 风格 5 大视图（浅色默认 / 深色石墨切换）**：
   - **性能概览**：CPU 逐核与频点、统一内存压力与构成、Apple GPU 与 6 路功耗、多路温度传感器 + 风扇转速、NVMe 磁盘 I/O 与累计读写、网络吞吐与接口统计；全部 6 张趋势图支持精确时间戳与多指标 Hover 浮层。
-  - **核心服务状态**：每 30 秒自动分层探测（支持 `host: local` 自动绑定本机），严格**仅监控告警，不自动干预业务进程**。
+  - **核心服务状态**：支持**通用组合探针**（`http` 含 JSON 路径断言、`tcp`、`process`、`launchd`、`docker`、`k8s_pod`、`unix_socket`，按 `critical`/`warn` 分层区分故障与降级）、`services.d/*.yaml` Drop-in 热加载、**Docker/K8s Label (`monitor.enable=true`) 零配置自动发现**，以及页面内 **「扫描本机 / + 添加服务 / 实时测试探测」** 闭环；严格**仅监控告警，不自动干预业务进程**。
   - **容器与高占用进程**：物理固定表头 + 表格内滚动 + **多列排序**（三态点击循环与优先级胶囊）+ 一键跳转服务日志。
-  - **统一日志检索**：直连本机 VictoriaLogs，内置 Apple 风格分组下拉控件、LogsQL 检索、SSE `Live Tail` 与同域 `/select/vmui/` 高级查询。
-  - **独立告警中心与自监控**：通过 `~/.config/macmini-monitor/alerts.env` 独立配置 Telegram Bot API 直发（可选配 Webhook 网关与自动降级），独立看门狗每 120 秒巡检监控主进程。
+  - **统一日志检索**：直连本机 VictoriaLogs，支持宿主机 **`~/logs/<服务名>/*.log` 约定目录自动归类**与 `vector.d/*.yaml` Drop-in 扩展、Apple 风格分组与多主机下拉筛选、LogsQL 检索、SSE `Live Tail` 与同域 `/select/vmui/` 高级查询。
+  - **独立告警中心与自监控**：通过 `~/.config/macmini-monitor/alerts.env` 独立配置 Telegram Bot API 直发（可选配 Webhook 网关与自动降级），**服务故障告警自动附带最近 ERROR 现场日志**；独立看门狗每 120 秒巡检监控主进程。
+  - **多节点接入向导**：侧边栏点击 **「+ 接入」** 一键复制 Linux/NAS/macOS 节点接入命令、容器自动发现标签与宿主机 Drop-in 模板。
 - **零信任公网暴露**：原生支持 **Cloudflare Tunnel (`cloudflared`)** 与 **Cloudflare Access 应用侧 RS256 JWT 纵深验签**，同时保留可选 Tailscale 私网 Serve 模式。
 
 ---

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
-import type { LogEntry, LogServiceStat } from '../types';
+import type { LogEntry, LogHostStat, LogServiceStat } from '../types';
 import { MacSelect, type MacSelectOption } from './MacSelect';
 
 interface LogsViewProps {
@@ -14,6 +14,8 @@ function fmtLogTs(ts: string): string {
 }
 
 export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
+  const [hosts, setHosts] = useState<LogHostStat[]>([]);
+  const [host, setHost] = useState('all');
   const [services, setServices] = useState<LogServiceStat[]>([]);
   const [service, setService] = useState(initialService || 'all');
   const [level, setLevel] = useState('all');
@@ -31,13 +33,14 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
 
   useEffect(() => {
     void api.getLogServices('24h').then((r) => setServices(r.services)).catch(() => {});
+    void api.getLogHosts('24h').then((r) => setHosts(r.hosts)).catch(() => {});
   }, []);
 
   const fetchLogs = async () => {
     setLoading(true);
     setError('');
     try {
-      const res = await api.queryLogs({ service, level, q, since, limit: 150 });
+      const res = await api.queryLogs({ host, service, level, q, since, limit: 150 });
       setEntries(res.entries);
     } catch (e: any) {
       setError(e?.message || '日志查询失败');
@@ -48,7 +51,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
 
   useEffect(() => {
     void fetchLogs();
-  }, [service, level, since]);
+  }, [host, service, level, since]);
 
   useEffect(() => {
     if (esRef.current) {
@@ -57,6 +60,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
     }
     if (!liveTail) return;
     const qs = new URLSearchParams();
+    if (host !== 'all') qs.set('host', host);
     if (service !== 'all') qs.set('service', service);
     if (level !== 'all') qs.set('level', level);
     if (q.trim()) qs.set('q', q.trim());
@@ -74,7 +78,7 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
       es.close();
       esRef.current = null;
     };
-  }, [liveTail, service, level, q]);
+  }, [liveTail, host, service, level, q]);
 
   const totalCount = services.reduce((s, x) => s + x.count, 0);
 
@@ -105,6 +109,13 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
     }
     return opts;
   }, [services, totalCount, service]);
+
+  const hostOptions = useMemo<MacSelectOption[]>(() => {
+    return [
+      { value: 'all', label: `全部主机 (${hosts.length})` },
+      ...hosts.map((h) => ({ value: h.host, label: h.host, meta: h.count.toLocaleString() })),
+    ];
+  }, [hosts]);
 
   const levelOptions: MacSelectOption[] = [
     { value: 'all', label: '全部级别' },
@@ -152,6 +163,17 @@ export const LogsView: React.FC<LogsViewProps> = ({ initialService }) => {
           void fetchLogs();
         }}
       >
+        {hosts.length > 1 && (
+          <MacSelect
+            ariaLabel="选择主机"
+            value={host}
+            options={hostOptions}
+            onChange={setHost}
+            minWidth={144}
+            menuMinWidth={210}
+          />
+        )}
+
         <MacSelect
           ariaLabel="选择服务"
           value={service}

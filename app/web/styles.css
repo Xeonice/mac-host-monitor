@@ -141,6 +141,23 @@ html, body, #root {
   padding: 12px 8px 5px;
   letter-spacing: 0.01em;
 }
+.sb-sec-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.sb-add-btn {
+  border: none;
+  background: transparent;
+  color: var(--w-blue);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 5px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background .12s;
+}
+.sb-add-btn:hover { background: var(--w-blue-soft); }
 
 .nav-item {
   width: 100%;
@@ -323,6 +340,12 @@ html, body, #root {
 }
 .btn:hover { background: var(--w-card-sub); }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.btn.primary {
+  background: var(--w-blue);
+  border-color: var(--w-blue);
+  color: #ffffff;
+}
+.btn.primary:hover { filter: brightness(0.95); background: var(--w-blue); }
 .btn.link {
   border: none;
   background: transparent;
@@ -1102,6 +1125,236 @@ html.dark .mac-sel-menu {
   transition: transform .18s;
 }
 .sw.on::after { transform: translateX(14px); }
+
+/* Apple macOS Sheet Modals */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.36);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 90;
+  animation: fadeIn .12s ease-out;
+}
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.modal-sheet {
+  width: 100%;
+  max-width: 660px;
+  max-height: 86vh;
+  background: var(--w-card);
+  border: 0.5px solid var(--w-border-strong);
+  border-radius: 16px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.28), var(--w-card-inset);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: sheetIn .14s ease-out;
+}
+.modal-sheet.wide { max-width: 760px; }
+@keyframes sheetIn {
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px 12px;
+  border-bottom: 0.5px solid var(--w-border);
+  flex-shrink: 0;
+}
+.modal-title {
+  font-size: 15.5px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--w-text);
+}
+.modal-sub {
+  font-size: 11.5px;
+  color: var(--w-text-2);
+  margin-top: 2px;
+}
+.modal-close {
+  border: none;
+  background: var(--w-seg-bg);
+  color: var(--w-text-2);
+  width: 24px;
+  height: 24px;
+  border-radius: 99px;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.modal-close:hover { background: var(--w-hover); color: var(--w-text); }
+.modal-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 20px;
+  border-bottom: 0.5px solid var(--w-border);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.modal-body {
+  padding: 16px 20px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  flex: 1;
+  min-height: 0;
+}
+.modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 20px;
+  border-top: 0.5px solid var(--w-border);
+  background: var(--w-card-sub);
+  flex-shrink: 0;
+}
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.field > span {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--w-text-2);
+}
+.modal-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 16px 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--w-text-2);
+}
+.checks-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.check-card {
+  background: var(--w-card-sub);
+  border: 0.5px solid var(--w-border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.check-card-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.check-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.check-fields.inline {
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.json-assert-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.test-banner {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+  background: var(--w-card-sub);
+  border: 0.5px solid var(--w-border);
+}
+.test-banner.up { border-color: rgba(52, 199, 89, 0.45); background: var(--w-green-soft); }
+.test-banner.warn { border-color: rgba(255, 149, 0, 0.45); background: var(--w-orange-soft); }
+.test-banner.down { border-color: rgba(255, 59, 48, 0.45); background: var(--w-red-soft); }
+
+.discover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.discover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--w-card-sub);
+  border: 0.5px solid var(--w-border);
+}
+
+.guide-tip {
+  font-size: 12px;
+  color: var(--w-text-2);
+  background: var(--w-card-sub);
+  border: 0.5px solid var(--w-border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  line-height: 1.55;
+}
+.guide-tip code {
+  font-family: var(--w-mono);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--w-seg-bg);
+  color: var(--w-text);
+}
+.code-box {
+  border: 0.5px solid var(--w-border);
+  border-radius: 10px;
+  overflow: hidden;
+  margin-bottom: 12px;
+  background: var(--w-card-sub);
+}
+.code-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--w-text-2);
+  border-bottom: 0.5px solid var(--w-border);
+}
+.code-box pre {
+  padding: 10px 12px;
+  font-size: 11px;
+  line-height: 1.55;
+  overflow-x: auto;
+  color: var(--w-text);
+}
 
 .toast {
   position: fixed;

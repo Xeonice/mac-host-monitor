@@ -1,22 +1,33 @@
 import React, { useState } from 'react';
-import type { ServiceStatus } from '../types';
+import { api } from '../api';
+import type { HostSummary, ServiceDef, ServiceStatus } from '../types';
+import { ServiceDiscoveryModal, ServiceEditorModal } from './ServiceModals';
 
 interface ServicesViewProps {
   services: ServiceStatus[];
+  hosts: HostSummary[];
   checkedAt: number;
   refreshing: boolean;
   onRefresh: () => void;
+  onServicesUpdated: (items: ServiceStatus[]) => void;
   onJumpLogs: (service: string) => void;
+  onToast: (msg: string) => void;
 }
 
 export const ServicesView: React.FC<ServicesViewProps> = ({
   services,
+  hosts,
   checkedAt,
   refreshing,
   onRefresh,
+  onServicesUpdated,
   onJumpLogs,
+  onToast,
 }) => {
   const [groupFilter, setGroupFilter] = useState<'all' | 'host' | 'k8s' | 'monitor'>('all');
+  const [showEditor, setShowEditor] = useState(false);
+  const [editingDef, setEditingDef] = useState<ServiceDef | null>(null);
+  const [showDiscover, setShowDiscover] = useState(false);
 
   const up = services.filter((s) => s.status === 'up').length;
   const warn = services.filter((s) => s.status === 'warn').length;
@@ -28,6 +39,29 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
     { key: 'k8s', title: '容器 / Kubernetes 业务与端口转发' },
     { key: 'monitor', title: '监控与日志底座（独立自监控）' },
   ];
+
+  const handleOpenEdit = async (svcId: string) => {
+    try {
+      const res = await api.getServiceDefinitions();
+      const found = res.definitions.find((d) => d.id === svcId);
+      if (found) {
+        setEditingDef(found);
+        setShowEditor(true);
+      }
+    } catch {
+      onToast('读取服务定义失败');
+    }
+  };
+
+  const handleDelete = async (s: ServiceStatus) => {
+    try {
+      const res = await api.deleteService(s.id);
+      onServicesUpdated(res.services);
+      onToast(`已移除监控服务：${s.name}`);
+    } catch (e: any) {
+      onToast(e?.message || '移除失败');
+    }
+  };
 
   return (
     <div>
@@ -56,6 +90,18 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
               </button>
             ))}
           </div>
+          <button className="btn" onClick={() => setShowDiscover(true)}>
+            扫描本机
+          </button>
+          <button
+            className="btn primary"
+            onClick={() => {
+              setEditingDef(null);
+              setShowEditor(true);
+            }}
+          >
+            + 添加服务
+          </button>
           <button className="btn" disabled={refreshing} onClick={onRefresh}>
             {refreshing ? '探测中…' : '立即探测'}
           </button>
@@ -90,6 +136,7 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
                               {s.badge}
                             </span>
                           )}
+                          {s.source === 'discovered' && <span className="pill-tag">自动发现</span>}
                         </strong>
                         <span style={{ fontSize: 11.5, fontWeight: 500, color: stColor }}>{stLabel}</span>
                       </div>
@@ -121,9 +168,25 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
                         <span>
                           24h {s.uptime24h.toFixed(1)}% · {s.latencyMs > 0 ? `${s.latencyMs} ms` : s.summary}
                         </span>
-                        <button className="btn link" onClick={() => onJumpLogs(s.logService)}>
-                          查日志
-                        </button>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                          {s.editable && (
+                            <>
+                              <button className="btn link" onClick={() => void handleOpenEdit(s.id)}>
+                                编辑
+                              </button>
+                              <button
+                                className="btn link"
+                                style={{ color: 'var(--w-text-3)' }}
+                                onClick={() => void handleDelete(s)}
+                              >
+                                移除
+                              </button>
+                            </>
+                          )}
+                          <button className="btn link" onClick={() => onJumpLogs(s.logService)}>
+                            查日志
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );
@@ -132,6 +195,37 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
             </div>
           );
         })}
+
+      {showEditor && (
+        <ServiceEditorModal
+          initial={editingDef}
+          hosts={hosts}
+          onClose={() => {
+            setShowEditor(false);
+            setEditingDef(null);
+          }}
+          onSaved={(updated, msg) => {
+            onServicesUpdated(updated);
+            onToast(msg);
+          }}
+        />
+      )}
+
+      {showDiscover && (
+        <ServiceDiscoveryModal
+          onClose={() => setShowDiscover(false)}
+          onQuickAdd={async (draft) => {
+            const res = await api.saveService(draft);
+            onServicesUpdated(res.services);
+            onToast(`已纳管服务：${draft.name}`);
+          }}
+          onCustomize={(draft) => {
+            setShowDiscover(false);
+            setEditingDef(draft);
+            setShowEditor(true);
+          }}
+        />
+      )}
     </div>
   );
 };

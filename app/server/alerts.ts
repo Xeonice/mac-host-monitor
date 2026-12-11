@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { getAlertRules, insertAlertEvent } from './db.js';
 import { CONFIG_DIR, readEnvFile } from './env.js';
+import { queryLogs } from './logs.js';
 import type { ServiceStatusSnapshot } from './probes.js';
 
 const ALERTS_ENV = process.env.ALERTS_ENV_FILE || path.join(CONFIG_DIR, 'alerts.env');
@@ -196,6 +197,32 @@ const serviceAlerting = new Map<string, { status: string; since: number }>();
 const metricBreachSince = new Map<string, number>();
 const metricAlerting = new Set<string>();
 
+async function fetchRecentErrorSnippet(logService: string): Promise<string> {
+  if (!logService || logService === 'all') return '';
+  try {
+    let res = await Promise.race([
+      queryLogs({ service: logService, level: 'error', since: '5m', limit: 4 }),
+      new Promise<{ entries: any[] }>((resolve) => setTimeout(() => resolve({ entries: [] }), 2000)),
+    ]);
+    if (!res.entries.length) {
+      res = await Promise.race([
+        queryLogs({ service: logService, since: '5m', limit: 3 }),
+        new Promise<{ entries: any[] }>((resolve) => setTimeout(() => resolve({ entries: [] }), 1500)),
+      ]);
+    }
+    if (!res.entries.length) return '';
+    const lines = res.entries.slice(0, 4).map((e) => {
+      const t = String(e.ts || '').slice(11, 19);
+      const lvl = String(e.level || 'info').toUpperCase();
+      const msg = String(e.msg || '').replace(/\s+/g, ' ').slice(0, 140);
+      return `[${t} ${lvl}] ${msg}`;
+    });
+    return `\n最近日志 (${logService})：\n${lines.join('\n')}`;
+  } catch {
+    return '';
+  }
+}
+
 export async function evaluateServiceAlerts(snapshots: ServiceStatusSnapshot[]) {
   const rules = getAlertRules();
   const svcRule = rules.find((r) => r.id === 'core_services');
@@ -233,13 +260,14 @@ export async function evaluateServiceAlerts(snapshots: ServiceStatusSnapshot[]) 
     if (fails >= failThreshold && (!prev || prev.status !== s.status)) {
       serviceAlerting.set(key, { status: s.status, since: Date.now() });
       const detail = s.layers.map((l) => `${l.text} (${l.state})`).join(' | ');
+      const logSnippet = await fetchRecentErrorSnippet(s.logService);
       await dispatchNotification({
         hostId: s.host,
         ruleId: rule.id,
         target: s.name,
         severity: s.status === 'down' ? 'alert' : 'warn',
         title: `${s.status === 'down' ? '服务异常' : '服务降级'}：${s.name}`,
-        message: `主机：${s.host}\n服务：${s.name} (${s.badge})\n状态：${s.summary}\n明细：${detail}`,
+        message: `主机：${s.host}\n服务：${s.name}${s.badge ? ` (${s.badge})` : ''}\n状态：${s.summary}\n明细：${detail}${logSnippet}`,
         forceDirect: isHermes || s.forceDirectTelegram,
       });
     }

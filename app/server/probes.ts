@@ -8,13 +8,64 @@ import yaml from 'js-yaml';
 import { db } from './db.js';
 import { evaluateServiceAlerts } from './alerts.js';
 import { getLocalHostName } from './beszel.js';
-import { CONFIG_DIR, expandHome, findExecutable, getDefaultSearchPath } from './env.js';
+import {
+  CONFIG_DIR,
+  SERVICES_D_DIR,
+  detectDockerSocket,
+  expandHome,
+  findExecutable,
+  getDefaultSearchPath,
+} from './env.js';
 
 const execFileAsync = promisify(execFile);
 
 export interface ProbeLayer {
   text: string;
   state: 'ok' | 'warn' | 'down';
+}
+
+export interface JsonAssertion {
+  path: string;
+  equals?: any;
+  exists?: boolean;
+  not_empty?: boolean;
+}
+
+export interface AtomicCheckDef {
+  type: 'http' | 'tcp' | 'unix_socket' | 'process' | 'launchd' | 'docker' | 'k8s_pod';
+  label?: string;
+  severity?: 'critical' | 'warn';
+  url?: string;
+  method?: string;
+  expect_status?: number;
+  timeout_ms?: number;
+  assert_json?: JsonAssertion[];
+  host?: string;
+  port?: number;
+  path?: string;
+  http_path?: string;
+  match?: string;
+  exact?: boolean;
+  launchd_label?: string;
+  container?: string;
+  socket?: string;
+  namespace?: string;
+  prefix?: string;
+}
+
+export interface ServiceDef {
+  id: string;
+  badge?: string;
+  host?: string;
+  group?: 'host' | 'k8s' | 'monitor';
+  name: string;
+  type?: string;
+  checks?: AtomicCheckDef[];
+  log_service?: string;
+  force_direct_telegram?: boolean;
+  _source?: 'config' | 'dropin' | 'discovered';
+  _sourceFile?: string;
+  [key: string]: any;
 }
 
 export interface ServiceStatusSnapshot {
@@ -29,6 +80,8 @@ export interface ServiceStatusSnapshot {
   layers: ProbeLayer[];
   logService: string;
   forceDirectTelegram: boolean;
+  source: 'config' | 'dropin' | 'discovered';
+  editable: boolean;
   checkedAt: number;
   uptime24h: number;
   strip: Array<'up' | 'warn' | 'down' | 'empty'>;
@@ -37,7 +90,7 @@ export interface ServiceStatusSnapshot {
 interface ServicesConfig {
   interval_seconds?: number;
   failure_threshold?: number;
-  services: Array<Record<string, any>>;
+  services: ServiceDef[];
 }
 
 interface K8sPodSummary {
@@ -47,16 +100,30 @@ interface K8sPodSummary {
   ready: boolean;
   restarts: number;
   waitingReason?: string;
+  labels: Record<string, string>;
+  annotations: Record<string, string>;
+}
+
+export interface DockerContainerSummary {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+  labels: Record<string, string>;
 }
 
 interface SharedBatchContext {
   k8sReady: boolean;
   k8sNodeCount: number;
   pods: K8sPodSummary[];
+  dockerContainers: DockerContainerSummary[];
+  dockerSocket: string | null;
   tsBackendState: string;
   tsOnline: boolean;
   tsIp: string;
   tsServeCount: number;
+  launchctlLoaded: Map<string, string>; // label -> pid or '-'
 }
 
 const CONFIG_CANDIDATES = [
@@ -66,14 +133,141 @@ const CONFIG_CANDIDATES = [
   path.resolve(process.cwd(), 'config/services.yaml'),
 ].filter(Boolean);
 
-function loadServicesConfig(): ServicesConfig {
+function sanitizeId(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9-_]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || `svc-${Date.now()}`;
+}
+
+export function loadServicesConfig(): ServicesConfig {
+  let interval_seconds = 30;
+  let failure_threshold = 2;
+  const byId = new Map<string, ServiceDef>();
+
+  // 1. Base services.yaml
   for (const p of CONFIG_CANDIDATES) {
     if (fs.existsSync(p)) {
-      const parsed = yaml.load(fs.readFileSync(p, 'utf-8')) as ServicesConfig;
-      if (parsed && Array.isArray(parsed.services)) return parsed;
+      try {
+        const parsed = yaml.load(fs.readFileSync(p, 'utf-8')) as ServicesConfig | null;
+        if (parsed) {
+          if (parsed.interval_seconds) interval_seconds = parsed.interval_seconds;
+          if (parsed.failure_threshold) failure_threshold = parsed.failure_threshold;
+          if (Array.isArray(parsed.services)) {
+            for (const s of parsed.services) {
+              if (!s?.id || !s?.name) continue;
+              byId.set(s.id, { ...s, _source: 'config', _sourceFile: p });
+            }
+          }
+        }
+      } catch {
+        // ignore invalid yaml
+      }
+      break;
     }
   }
-  return { interval_seconds: 30, failure_threshold: 2, services: [] };
+
+  // 2. Drop-in ~/.config/macmini-monitor/services.d/*.yaml (allows per-app declarations & UI-managed services)
+  if (fs.existsSync(SERVICES_D_DIR)) {
+    try {
+      const files = fs
+        .readdirSync(SERVICES_D_DIR)
+        .filter((f) => /\.ya?ml$/i.test(f) && !f.startsWith('.'))
+        .sort();
+      for (const file of files) {
+        const full = path.join(SERVICES_D_DIR, file);
+        try {
+          const parsed = yaml.load(fs.readFileSync(full, 'utf-8')) as any;
+          if (!parsed || typeof parsed !== 'object') continue;
+          const items: ServiceDef[] = Array.isArray(parsed.services)
+            ? parsed.services
+            : Array.isArray(parsed)
+              ? parsed
+              : parsed.id && parsed.name
+                ? [parsed]
+                : [];
+          for (const s of items) {
+            if (!s?.id || !s?.name) continue;
+            byId.set(s.id, { ...s, _source: 'dropin', _sourceFile: full });
+          }
+        } catch {
+          // skip malformed drop-in
+        }
+      }
+    } catch {
+      // ignore unreadable dir
+    }
+  }
+
+  return {
+    interval_seconds,
+    failure_threshold,
+    services: Array.from(byId.values()),
+  };
+}
+
+export function saveDropinService(input: Partial<ServiceDef>): ServiceDef {
+  const name = String(input.name || '').trim();
+  if (!name) throw new Error('服务名称不能为空');
+  const id = sanitizeId(String(input.id || name));
+  const checks = Array.isArray(input.checks) ? input.checks.filter((c) => c && c.type) : [];
+  if (!checks.length && !input.type) {
+    throw new Error('请至少配置一项探测检查（HTTP / TCP / 进程 / 容器等）');
+  }
+
+  fs.mkdirSync(SERVICES_D_DIR, { recursive: true });
+  const clean: ServiceDef = {
+    id,
+    badge: input.badge ? String(input.badge).trim() : undefined,
+    host: (input.host || 'local').trim(),
+    group: (['host', 'k8s', 'monitor'].includes(String(input.group)) ? input.group : 'host') as
+      | 'host'
+      | 'k8s'
+      | 'monitor',
+    name,
+    type: checks.length ? 'composite' : input.type,
+    checks: checks.length ? checks : undefined,
+    log_service: (input.log_service || 'all').trim(),
+    force_direct_telegram: Boolean(input.force_direct_telegram),
+  };
+  // Strip undefined properties before dumping clean YAML
+  for (const k of Object.keys(clean)) {
+    if (clean[k] === undefined) delete clean[k];
+  }
+
+  const filePath = path.join(SERVICES_D_DIR, `ui-${id}.yaml`);
+  const content = `# Managed by Mac Host Monitor UI (${new Date().toISOString()})\n${yaml.dump(clean, {
+    noRefs: true,
+    lineWidth: 120,
+  })}`;
+  fs.writeFileSync(filePath, content, 'utf-8');
+  return { ...clean, _source: 'dropin', _sourceFile: filePath };
+}
+
+export function deleteDropinService(id: string): { deleted: boolean; file?: string } {
+  if (!fs.existsSync(SERVICES_D_DIR)) return { deleted: false };
+  const safe = sanitizeId(id);
+  const direct = path.join(SERVICES_D_DIR, `ui-${safe}.yaml`);
+  if (fs.existsSync(direct)) {
+    fs.unlinkSync(direct);
+    return { deleted: true, file: direct };
+  }
+  // Scan drop-in files for single-service file with matching id
+  for (const file of fs.readdirSync(SERVICES_D_DIR)) {
+    if (!/\.ya?ml$/i.test(file)) continue;
+    const full = path.join(SERVICES_D_DIR, file);
+    try {
+      const parsed = yaml.load(fs.readFileSync(full, 'utf-8')) as any;
+      if (parsed && !Array.isArray(parsed) && !Array.isArray(parsed.services) && parsed.id === id) {
+        fs.unlinkSync(full);
+        return { deleted: true, file: full };
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return { deleted: false };
 }
 
 function checkTcp(host: string, port: number, timeoutMs = 2500): Promise<{ ok: boolean; ms: number }> {
@@ -94,10 +288,14 @@ function checkTcp(host: string, port: number, timeoutMs = 2500): Promise<{ ok: b
   });
 }
 
-async function checkHttp(url: string, timeoutMs = 3500): Promise<{ ok: boolean; status: number; ms: number; text: string }> {
+async function checkHttp(
+  url: string,
+  timeoutMs = 3500,
+  method = 'GET',
+): Promise<{ ok: boolean; status: number; ms: number; text: string }> {
   const t0 = Date.now();
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetch(url, { method, signal: AbortSignal.timeout(timeoutMs) });
     const text = await res.text().catch(() => '');
     return { ok: res.ok, status: res.status, ms: Date.now() - t0, text };
   } catch {
@@ -108,7 +306,7 @@ async function checkHttp(url: string, timeoutMs = 3500): Promise<{ ok: boolean; 
 function checkUnixSocketHttp(socketPath: string, reqPath: string, timeoutMs = 3000): Promise<{ ok: boolean; ms: number }> {
   return new Promise((resolve) => {
     const t0 = Date.now();
-    if (!fs.existsSync(socketPath)) {
+    if (!socketPath || !fs.existsSync(socketPath)) {
       resolve({ ok: false, ms: 0 });
       return;
     }
@@ -125,25 +323,215 @@ function checkUnixSocketHttp(socketPath: string, reqPath: string, timeoutMs = 30
   });
 }
 
-async function collectSharedBatch(services: Array<Record<string, any>>): Promise<SharedBatchContext> {
+export function unixSocketGetJson<T = any>(socketPath: string, reqPath: string, timeoutMs = 3500): Promise<T | null> {
+  return new Promise((resolve) => {
+    if (!socketPath || !fs.existsSync(socketPath)) {
+      resolve(null);
+      return;
+    }
+    let body = '';
+    const req = http.request({ socketPath, path: reqPath, method: 'GET', timeout: timeoutMs }, (res) => {
+      res.setEncoding('utf-8');
+      res.on('data', (chunk) => {
+        body += chunk;
+      });
+      res.on('end', () => {
+        if ((res.statusCode || 500) >= 400) {
+          resolve(null);
+          return;
+        }
+        try {
+          resolve(JSON.parse(body) as T);
+        } catch {
+          resolve(null);
+        }
+      });
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on('error', () => resolve(null));
+    req.end();
+  });
+}
+
+function resolveJsonPath(obj: any, dotPath: string): any {
+  const segs = dotPath.split('.').filter(Boolean);
+  let cur = obj;
+  for (const s of segs) {
+    if (cur === null || cur === undefined) return undefined;
+    if (s === 'length' && (Array.isArray(cur) || typeof cur === 'string')) {
+      cur = cur.length;
+    } else if (typeof cur === 'object') {
+      cur = cur[s];
+    } else {
+      return undefined;
+    }
+  }
+  return cur;
+}
+
+function evaluateJsonAssertion(obj: any, a: JsonAssertion): { ok: boolean; desc: string } {
+  const val = resolveJsonPath(obj, a.path);
+  const shortPath = a.path.split('.').slice(-2).join('.');
+  if (a.equals !== undefined) {
+    const ok = String(val) === String(a.equals);
+    return { ok, desc: ok ? `${shortPath}=${val}` : `${shortPath}≠${a.equals}` };
+  }
+  if (a.not_empty) {
+    const ok =
+      val !== undefined &&
+      val !== null &&
+      (Array.isArray(val)
+        ? val.length > 0
+        : typeof val === 'string'
+          ? val.trim().length > 0
+          : typeof val === 'object'
+            ? Object.keys(val).length > 0
+            : Boolean(val));
+    return { ok, desc: ok ? `${shortPath} OK` : `${shortPath} 为空` };
+  }
+  const ok = val !== undefined && val !== null;
+  return { ok, desc: ok ? `${shortPath} 存在` : `缺少 ${shortPath}` };
+}
+
+function discoverLabelServices(ctx: SharedBatchContext, existingIds: Set<string>): ServiceDef[] {
+  const discovered: ServiceDef[] = [];
+  const seenIds = new Set<string>(existingIds);
+
+  // 1. Docker containers with label monitor.enable=true
+  for (const ctr of ctx.dockerContainers) {
+    if (String(ctr.labels['monitor.enable'] || '').toLowerCase() !== 'true') continue;
+    if (ctr.name.startsWith('k8s_POD_')) continue;
+    const k8sNs = ctr.labels['io.kubernetes.pod.namespace'];
+    const k8sCtr = ctr.labels['io.kubernetes.container.name'];
+    const cleanName = k8sNs && k8sCtr ? `${k8sNs}/${k8sCtr}` : ctr.name.replace(/^\//, '');
+    const id = sanitizeId(ctr.labels['monitor.id'] || `auto-${cleanName}`);
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    const checks: AtomicCheckDef[] = [
+      { type: 'docker', container: ctr.name, label: '容器运行中', severity: 'critical' },
+    ];
+    if (ctr.labels['monitor.http']) {
+      checks.push({
+        type: 'http',
+        url: ctr.labels['monitor.http'],
+        label: ctr.labels['monitor.http_label'] || 'HTTP 健康',
+        severity: 'critical',
+      });
+    }
+    if (ctr.labels['monitor.tcp']) {
+      const rawTcp = ctr.labels['monitor.tcp'];
+      const [h, p] = rawTcp.includes(':') ? rawTcp.split(':') : ['127.0.0.1', rawTcp];
+      const port = Number(p);
+      if (port > 0) {
+        checks.push({ type: 'tcp', host: h || '127.0.0.1', port, label: `:${port}`, severity: 'warn' });
+      }
+    }
+
+    discovered.push({
+      id,
+      badge: 'AUTO',
+      host: 'local',
+      group: (['host', 'k8s', 'monitor'].includes(ctr.labels['monitor.group'] || '')
+        ? ctr.labels['monitor.group']
+        : k8sNs
+          ? 'k8s'
+          : 'host') as 'host' | 'k8s' | 'monitor',
+      name: ctr.labels['monitor.name'] || cleanName,
+      type: 'composite',
+      checks,
+      log_service: ctr.labels['monitor.log_service'] || cleanName,
+      _source: 'discovered',
+    });
+  }
+
+  // 2. K8s Pods with annotation/label monitor.enable=true
+  for (const pod of ctx.pods) {
+    const meta = { ...pod.labels, ...pod.annotations };
+    if (String(meta['monitor.enable'] || '').toLowerCase() !== 'true') continue;
+    const basePrefix = pod.name.replace(/-[a-z0-9]{5,10}(-[a-z0-9]{5})?$/, '') || pod.name;
+    const id = sanitizeId(meta['monitor.id'] || `auto-k8s-${pod.namespace}-${basePrefix}`);
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+
+    const checks: AtomicCheckDef[] = [
+      { type: 'k8s_pod', namespace: pod.namespace, prefix: basePrefix, label: `${basePrefix} Pod`, severity: 'critical' },
+    ];
+    if (meta['monitor.http']) {
+      checks.push({ type: 'http', url: meta['monitor.http'], label: 'HTTP 健康', severity: 'critical' });
+    }
+    if (meta['monitor.tcp']) {
+      const rawTcp = meta['monitor.tcp'];
+      const [h, p] = rawTcp.includes(':') ? rawTcp.split(':') : ['127.0.0.1', rawTcp];
+      const port = Number(p);
+      if (port > 0) {
+        checks.push({ type: 'tcp', host: h || '127.0.0.1', port, label: `:${port}`, severity: 'warn' });
+      }
+    }
+
+    discovered.push({
+      id,
+      badge: 'AUTO',
+      host: 'local',
+      group: 'k8s',
+      name: meta['monitor.name'] || `${pod.namespace}/${basePrefix}`,
+      type: 'composite',
+      checks,
+      log_service: meta['monitor.log_service'] || `${pod.namespace}/${basePrefix}`,
+      _source: 'discovered',
+    });
+  }
+
+  return discovered;
+}
+
+async function collectSharedBatch(services: ServiceDef[]): Promise<SharedBatchContext> {
+  const dockerSocket = detectDockerSocket();
   const ctx: SharedBatchContext = {
     k8sReady: false,
     k8sNodeCount: 0,
     pods: [],
+    dockerContainers: [],
+    dockerSocket,
     tsBackendState: 'Unknown',
     tsOnline: false,
     tsIp: '',
     tsServeCount: 0,
+    launchctlLoaded: new Map(),
   };
 
   const env = { ...process.env, PATH: getDefaultSearchPath() };
-  const needsK8s = services.some((s) =>
-    ['colima', 'k8s_dual', 'k8s_pods', 'k8s_multi_port'].includes(String(s.type || '')),
-  );
+  const needsK8s =
+    services.some(
+      (s) =>
+        ['colima', 'k8s_dual', 'k8s_pods', 'k8s_multi_port'].includes(String(s.type || '')) ||
+        (Array.isArray(s.checks) && s.checks.some((c) => c.type === 'k8s_pod')),
+    ) || Boolean(dockerSocket);
   const needsTailscale = services.some((s) => s.type === 'tailscale');
+  const needsLaunchd = services.some(
+    (s) => Array.isArray(s.checks) && s.checks.some((c) => c.type === 'launchd'),
+  );
 
   await Promise.all([
-    // Single batch kubectl get pods + nodes (only when k8s probes are configured)
+    // Docker containers (fast unix socket query — powers docker checks + label auto-discovery)
+    (async () => {
+      if (!dockerSocket) return;
+      const list = await unixSocketGetJson<any[]>(dockerSocket, '/containers/json', 3000);
+      if (!Array.isArray(list)) return;
+      ctx.dockerContainers = list.map((c) => ({
+        id: String(c.Id || '').slice(0, 12),
+        name: String(c.Names?.[0] || '').replace(/^\//, ''),
+        image: String(c.Image || ''),
+        state: String(c.State || ''),
+        status: String(c.Status || ''),
+        labels: (c.Labels && typeof c.Labels === 'object' ? c.Labels : {}) as Record<string, string>,
+      }));
+    })(),
+
+    // Single batch kubectl get pods + nodes (only when kubectl exists and needed)
     (async () => {
       if (!needsK8s) return;
       const kubectlBin = findExecutable([
@@ -177,6 +565,8 @@ async function collectSharedBatch(services: Array<Record<string, any>>): Promise
             ready,
             restarts,
             waitingReason,
+            labels: (p.metadata?.labels || {}) as Record<string, string>,
+            annotations: (p.metadata?.annotations || {}) as Record<string, string>,
           };
         });
       } catch {
@@ -184,7 +574,7 @@ async function collectSharedBatch(services: Array<Record<string, any>>): Promise
       }
     })(),
 
-    // Tailscale status (only when tailscale probe is configured)
+    // Tailscale status
     (async () => {
       if (!needsTailscale) return;
       const tsBin = findExecutable([
@@ -209,6 +599,22 @@ async function collectSharedBatch(services: Array<Record<string, any>>): Promise
         ctx.tsBackendState = 'Error';
       }
     })(),
+
+    // macOS launchctl list (only when launchd checks are configured)
+    (async () => {
+      if (!needsLaunchd) return;
+      try {
+        const { stdout } = await execFileAsync('launchctl', ['list'], { timeout: 3000 });
+        for (const line of stdout.split('\n').slice(1)) {
+          const parts = line.trim().split(/\s+/);
+          if (parts.length >= 3) {
+            ctx.launchctlLoaded.set(parts[2], parts[0]);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    })(),
   ]);
 
   return ctx;
@@ -218,10 +624,179 @@ function matchPods(pods: K8sPodSummary[], ns: string, prefix: string): K8sPodSum
   return pods.filter((p) => p.namespace === ns && p.name.startsWith(prefix));
 }
 
+async function runAtomicCheck(
+  chk: AtomicCheckDef,
+  ctx: SharedBatchContext,
+): Promise<{ ok: boolean; ms: number; layer: ProbeLayer }> {
+  const failState: 'warn' | 'down' = chk.severity === 'warn' ? 'warn' : 'down';
+
+  if (chk.type === 'http') {
+    const url = chk.url || '';
+    const r = await checkHttp(url, chk.timeout_ms || 3500, chk.method || 'GET');
+    const statusOk = chk.expect_status ? r.status === chk.expect_status : r.ok;
+    if (!statusOk) {
+      return {
+        ok: false,
+        ms: r.ms,
+        layer: { text: `${chk.label || 'HTTP'} ${r.status || 'ERR'}`, state: failState },
+      };
+    }
+
+    if (Array.isArray(chk.assert_json) && chk.assert_json.length > 0) {
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(r.text);
+      } catch {
+        return {
+          ok: false,
+          ms: r.ms,
+          layer: { text: `${chk.label || 'HTTP'} 非 JSON`, state: failState },
+        };
+      }
+      for (const a of chk.assert_json) {
+        const res = evaluateJsonAssertion(parsed, a);
+        if (!res.ok) {
+          return {
+            ok: false,
+            ms: r.ms,
+            layer: { text: `${chk.label ? `${chk.label}: ` : ''}${res.desc}`, state: failState },
+          };
+        }
+      }
+      return {
+        ok: true,
+        ms: r.ms,
+        layer: { text: `${chk.label || `HTTP ${r.status}`} OK`, state: 'ok' },
+      };
+    }
+
+    return {
+      ok: true,
+      ms: r.ms,
+      layer: { text: chk.label ? `${chk.label} ${r.status}` : `HTTP ${r.status}`, state: 'ok' },
+    };
+  }
+
+  if (chk.type === 'tcp') {
+    const host = chk.host || '127.0.0.1';
+    const port = Number(chk.port || 0);
+    const t = await checkTcp(host, port, chk.timeout_ms || 2500);
+    const lbl = chk.label || (host === '127.0.0.1' ? `:${port}` : `${host}:${port}`);
+    return {
+      ok: t.ok,
+      ms: t.ms,
+      layer: { text: t.ok ? `${lbl} OK` : `${lbl} 断开`, state: t.ok ? 'ok' : failState },
+    };
+  }
+
+  if (chk.type === 'unix_socket') {
+    const sockPath = expandHome(chk.path);
+    const r = chk.http_path
+      ? await checkUnixSocketHttp(sockPath, chk.http_path, chk.timeout_ms || 2500)
+      : { ok: Boolean(sockPath && fs.existsSync(sockPath)), ms: 1 };
+    const lbl = chk.label || path.basename(sockPath || 'socket');
+    return {
+      ok: r.ok,
+      ms: r.ms,
+      layer: { text: r.ok ? `${lbl} OK` : `${lbl} 不可达`, state: r.ok ? 'ok' : failState },
+    };
+  }
+
+  if (chk.type === 'process') {
+    const pattern = String(chk.match || '').trim();
+    let ok = false;
+    if (pattern) {
+      try {
+        const args = chk.exact ? ['-x', pattern] : ['-f', pattern];
+        const { stdout } = await execFileAsync('pgrep', args, { timeout: 2500 });
+        ok = Boolean(stdout.trim());
+      } catch {
+        ok = false;
+      }
+    }
+    const lbl = chk.label || pattern || '进程';
+    return {
+      ok,
+      ms: 2,
+      layer: { text: ok ? `${lbl} 运行中` : `${lbl} 未运行`, state: ok ? 'ok' : failState },
+    };
+  }
+
+  if (chk.type === 'launchd') {
+    const label = String(chk.launchd_label || chk.match || '').trim();
+    const pid = ctx.launchctlLoaded.get(label);
+    const ok = Boolean(pid && pid !== '-');
+    const lbl = chk.label || label;
+    return {
+      ok,
+      ms: 1,
+      layer: { text: ok ? `${lbl} PID ${pid}` : `${lbl} 未运行`, state: ok ? 'ok' : failState },
+    };
+  }
+
+  if (chk.type === 'docker') {
+    const target = String(chk.container || '').trim();
+    const matched = ctx.dockerContainers.find(
+      (c) => c.name === target || c.name.includes(target) || c.id === target,
+    );
+    const ok = Boolean(matched && matched.state === 'running');
+    const unhealthy = Boolean(matched && /\(unhealthy\)/i.test(matched.status));
+    const finalOk = ok && !unhealthy;
+    const lbl = chk.label || target || '容器';
+    return {
+      ok: finalOk,
+      ms: 2,
+      layer: {
+        text: finalOk ? `${lbl} Running` : unhealthy ? `${lbl} Unhealthy` : `${lbl} 未运行`,
+        state: finalOk ? 'ok' : failState,
+      },
+    };
+  }
+
+  if (chk.type === 'k8s_pod') {
+    const ns = chk.namespace || 'default';
+    const prefix = String(chk.prefix || '').trim();
+    const m = matchPods(ctx.pods, ns, prefix);
+    const rdy = m.filter((p) => p.ready).length;
+    const ok = m.length > 0 && rdy === m.length;
+    const crash = m.find((p) => p.waitingReason);
+    const lbl = chk.label || prefix || 'Pod';
+    return {
+      ok,
+      ms: 1,
+      layer: {
+        text: crash ? `${lbl}: ${crash.waitingReason}` : m.length ? `${lbl} ${rdy}/${m.length}` : `${lbl} 未找到`,
+        state: ok ? 'ok' : failState,
+      },
+    };
+  }
+
+  return { ok: false, ms: 0, layer: { text: `未知检查: ${(chk as any).type}`, state: 'warn' } };
+}
+
 async function runSingleProbe(
-  def: Record<string, any>,
+  def: ServiceDef,
   ctx: SharedBatchContext,
 ): Promise<{ status: 'up' | 'warn' | 'down'; latencyMs: number; summary: string; layers: ProbeLayer[] }> {
+  // 1. Universal composable checks (Stage 1 architecture — preferred for all new & UI-created services)
+  if (Array.isArray(def.checks) && def.checks.length > 0 && (!def.type || def.type === 'composite')) {
+    const outcomes = await Promise.all(def.checks.map((chk) => runAtomicCheck(chk, ctx)));
+    const layers = outcomes.map((o) => o.layer);
+    const maxMs = outcomes.reduce((m, o) => Math.max(m, o.ms), 0);
+    const hasDown = layers.some((l) => l.state === 'down');
+    const hasWarn = layers.some((l) => l.state === 'warn');
+    const status: 'up' | 'warn' | 'down' = hasDown ? 'down' : hasWarn ? 'warn' : 'up';
+    const firstBad = layers.find((l) => l.state !== 'ok');
+    const summary =
+      status === 'up'
+        ? maxMs > 0
+          ? `正常 (${maxMs} ms)`
+          : '全部检查正常'
+        : firstBad?.text || (status === 'down' ? '探测异常' : '部分检查降级');
+    return { status, latencyMs: maxMs, summary, layers };
+  }
+
+  // 2. Legacy specialized probe types (kept for 100% backwards compatibility with existing services.yaml)
   const type = def.type;
 
   if (type === 'http_json' || type === 'http') {
@@ -261,7 +836,6 @@ async function runSingleProbe(
         layers.push({ text: `/health/detailed 解析失败`, state: 'warn' });
       }
     } else {
-      // Fallback to webhook health + gateway_state.json while api_server boots
       const wh = def.fallback_webhook_url ? await checkHttp(def.fallback_webhook_url, 2500) : { ok: false, ms: 0 };
       if (wh.ok) {
         layers.push({ text: `Webhook :8644 OK`, state: 'ok' });
@@ -394,10 +968,9 @@ async function runSingleProbe(
   if (type === 'k8s_pods') {
     const layers: ProbeLayer[] = [];
     let allOk = true;
-    let anyWarn = false;
 
     if (Array.isArray(def.checks)) {
-      for (const c of def.checks) {
+      for (const c of def.checks as any[]) {
         const m = matchPods(ctx.pods, c.namespace || 'default', c.prefix);
         const rdy = m.filter((p) => p.ready).length;
         const ok = m.length > 0 && rdy === m.length;
@@ -421,7 +994,7 @@ async function runSingleProbe(
     }
 
     return {
-      status: allOk ? 'up' : anyWarn ? 'warn' : 'down',
+      status: allOk ? 'up' : 'down',
       latencyMs: 0,
       summary: allOk ? '全部 Pod Ready' : '存在未就绪 Pod',
       layers,
@@ -434,7 +1007,7 @@ async function runSingleProbe(
     let anyWarn = false;
     let maxMs = 0;
 
-    for (const c of def.checks || []) {
+    for (const c of (def.checks || []) as any[]) {
       const m = matchPods(ctx.pods, c.namespace || 'default', c.prefix);
       const rdy = m.filter((p) => p.ready).length;
       const podOk = m.length > 0 && rdy === m.length;
@@ -504,14 +1077,13 @@ async function runSingleProbe(
     };
   }
 
-  // Generic TCP fallback for future remote Tailscale nodes
   if (type === 'tcp') {
-    const tcp = await checkTcp(def.tcp_host, Number(def.tcp_port));
+    const tcp = await checkTcp(def.tcp_host || '127.0.0.1', Number(def.tcp_port));
     return {
       status: tcp.ok ? 'up' : 'down',
       latencyMs: tcp.ms,
       summary: tcp.ok ? `TCP 连通 (${tcp.ms} ms)` : 'TCP 不可达',
-      layers: [{ text: `${def.tcp_host}:${def.tcp_port}`, state: tcp.ok ? 'ok' : 'down' }],
+      layers: [{ text: `${def.tcp_host || '127.0.0.1'}:${def.tcp_port}`, state: tcp.ok ? 'ok' : 'down' }],
     };
   }
 
@@ -536,7 +1108,6 @@ function computeUptimeAndStrip(hostId: string, serviceId: string): {
   const okCount = rows.filter((r) => r.status === 'up').length;
   const uptime24h = Number(((okCount / rows.length) * 100).toFixed(2));
 
-  // If history spans < 36 buckets, map recent samples right-aligned so the strip looks crisp immediately
   const strip: Array<'up' | 'warn' | 'down' | 'empty'> = Array(36).fill('empty');
   const span = rows[rows.length - 1].ts - rows[0].ts;
   if (span < 36 * 60_000) {
@@ -558,10 +1129,16 @@ function computeUptimeAndStrip(hostId: string, serviceId: string): {
   return { uptime24h, strip };
 }
 
+export async function testServiceDefinition(def: ServiceDef) {
+  const ctx = await collectSharedBatch([def]);
+  return runSingleProbe(def, ctx);
+}
+
 class ProbeScheduler {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
   public snapshots: ServiceStatusSnapshot[] = [];
+  public definitions: ServiceDef[] = [];
   public lastCycleAt = 0;
 
   start() {
@@ -583,11 +1160,16 @@ class ProbeScheduler {
     try {
       const cfg = loadServicesConfig();
       const ctx = await collectSharedBatch(cfg.services);
+      const existingIds = new Set(cfg.services.map((s) => s.id));
+      const autoDiscovered = discoverLabelServices(ctx, existingIds);
+      const allDefs = [...cfg.services, ...autoDiscovered];
+      this.definitions = allDefs;
+
       const localHost = getLocalHostName();
       const now = Date.now();
 
       const results = await Promise.all(
-        cfg.services.map(async (def) => {
+        allDefs.map(async (def) => {
           const res = await runSingleProbe(def, ctx);
           const hostId = !def.host || def.host === 'local' ? localHost : def.host;
           db.prepare(`
@@ -596,6 +1178,7 @@ class ProbeScheduler {
           `).run(now, hostId, def.id, res.status, res.latencyMs, res.summary, JSON.stringify(res.layers));
 
           const { uptime24h, strip } = computeUptimeAndStrip(hostId, def.id);
+          const source = def._source || 'config';
           return {
             id: def.id,
             badge: def.badge || '',
@@ -608,6 +1191,8 @@ class ProbeScheduler {
             layers: res.layers,
             logService: def.log_service || 'all',
             forceDirectTelegram: Boolean(def.force_direct_telegram),
+            source,
+            editable: source === 'dropin',
             checkedAt: now,
             uptime24h,
             strip,
