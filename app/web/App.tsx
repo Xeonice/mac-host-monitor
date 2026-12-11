@@ -46,6 +46,7 @@ export const App: React.FC = () => {
   const [toast, setToast] = useState('');
   const [showNodeWizard, setShowNodeWizard] = useState(false);
   const [mobileSheet, setMobileSheet] = useState<'host' | 'more' | null>(null);
+  const [langPopOpen, setLangPopOpen] = useState(false);
   const [versionInfo, setVersionInfo] = useState<VersionPayload | null>(null);
   const [updateJob, setUpdateJob] = useState<UpdateJobStatePayload | null>(null);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
@@ -56,7 +57,26 @@ export const App: React.FC = () => {
   const [updateReloading, setUpdateReloading] = useState(false);
   const bootBuiltAtRef = useRef<string>('');
   const reloadScheduledRef = useRef<boolean>(false);
+  const langPopRef = useRef<HTMLDivElement | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!langPopOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (langPopRef.current && !langPopRef.current.contains(e.target as Node)) {
+        setLangPopOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLangPopOpen(false);
+    };
+    document.addEventListener('mousedown', onDocDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [langPopOpen]);
 
   useEffect(() => {
     mainRef.current?.scrollTo({ top: 0 });
@@ -414,12 +434,13 @@ export const App: React.FC = () => {
             <button
               key={h.id}
               className={`host-item ${(selectedHost || h.name) === h.name ? 'active' : ''}`}
+              title={h.name}
               onClick={() => setSelectedHost(h.name)}
             >
-              <div>
-                <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <div className="host-main">
+                <span className="host-name-line">
                   <span className={`sdot ${h.status === 'up' ? 'up' : 'down'}`} />
-                  {h.name}
+                  <span className="host-name-txt">{h.name}</span>
                 </span>
                 <span className="host-sub">
                   {h.isLocal
@@ -428,7 +449,7 @@ export const App: React.FC = () => {
                 </span>
               </div>
               {selectedHost === h.name && overview && (
-                <span className="tnum" style={{ fontSize: 11, color: 'var(--w-text-2)' }}>
+                <span className="tnum host-cpu-pct">
                   {Math.round(overview.cpu.pct)}%
                 </span>
               )}
@@ -490,68 +511,125 @@ export const App: React.FC = () => {
           </button>
         </div>
 
-        <div className="sb-footer">
-          <div className="seg sm" style={{ width: '100%' }} role="group" aria-label="Language">
-            {(
-              [
-                ['zh', '中文'],
-                ['en', 'EN'],
-                ['ja', '日本語'],
-              ] as Array<[Locale, string]>
-            ).map(([k, lbl]) => (
+        <div className="sb-footer" ref={langPopRef}>
+          {langPopOpen && (
+            <div className="sb-pop" role="dialog" aria-label={t.sidebar.language}>
+              <div className="sb-pop-sec">
+                <span className="sb-pop-lbl">{t.sidebar.language}</span>
+                <div className="seg sm" style={{ width: '100%' }} role="group" aria-label={t.sidebar.language}>
+                  {(
+                    [
+                      ['zh', '中文'],
+                      ['en', 'EN'],
+                      ['ja', '日本語'],
+                    ] as Array<[Locale, string]>
+                  ).map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      className={locale === k ? 'active' : ''}
+                      style={{ flex: 1, padding: '3px 4px' }}
+                      onClick={() => setLocale(k)}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="sb-pop-div" />
               <button
-                key={k}
                 type="button"
-                className={locale === k ? 'active' : ''}
-                style={{ flex: 1, padding: '3px 4px' }}
-                onClick={() => setLocale(k)}
+                className="sb-pop-endpoint mono"
+                title={t.sidebar.entryTooltip}
+                onClick={() => {
+                  void navigator.clipboard?.writeText(endpointHost).then(
+                    () => showToast(t.wizard.toastCopied),
+                    () => {},
+                  );
+                }}
               >
-                {lbl}
+                <span className="sb-pop-ep-left">
+                  <span className="sdot up" />
+                  <span className="sb-pop-ep-host">{endpointHost}</span>
+                </span>
+                <span className="sb-pop-ep-copy">{t.wizard.copy}</span>
               </button>
-            ))}
-          </div>
-          <div className="seg sm" style={{ width: '100%' }}>
-            <button className={!dark ? 'active' : ''} style={{ flex: 1 }} onClick={() => setDark(false)}>
-              {t.sidebar.light}
-            </button>
-            <button className={dark ? 'active' : ''} style={{ flex: 1 }} onClick={() => setDark(true)}>
-              {t.sidebar.dark}
-            </button>
-          </div>
-          <div className="ts-line" title={t.sidebar.entryTooltip}>
-            <span className="sdot up" />
-            <span className="mono" style={{ fontSize: 10.5 }}>
-              {window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost'
-                ? overview?.host.meta.tailscaleIp || window.location.hostname
-                : window.location.hostname}
-            </span>
-          </div>
-          {versionInfo && (
+            </div>
+          )}
+
+          <div className="sb-mini-bar">
             <button
               type="button"
-              className={`ver-row ${isUpdateRunning ? 'is-running' : versionInfo.updateAvailable ? 'has-update' : ''}`}
+              className={`sb-ver-chip mono ${
+                isUpdateRunning
+                  ? 'is-running'
+                  : versionInfo?.updateAvailable
+                    ? 'has-update'
+                    : ''
+              }`}
+              title={`${t.update.menuLabel} · ${endpointHost}`}
               onClick={() => {
+                setLangPopOpen(false);
                 setUpdateFromMobilePrefs(false);
                 setShowUpdateModal(true);
               }}
-              title={t.update.menuLabel}
             >
-              <span className="ver-cur mono">{versionInfo.current.tag}</span>
               {isUpdateRunning ? (
-                <span className="ver-pill tnum">
+                <>
                   <span className="upd-spin sm" />
-                  <span>{t.update.updatingPill(updateReconnecting ? Math.max(updateJob?.progress ?? 88, 90) : updateJob?.progress ?? 10)}</span>
-                </span>
-              ) : versionInfo.updateAvailable && versionInfo.latest ? (
-                <span className="ver-pill">
+                  <span className="tnum">
+                    {t.update.updatingPill(
+                      updateReconnecting ? Math.max(updateJob?.progress ?? 88, 90) : updateJob?.progress ?? 10,
+                    )}
+                  </span>
+                </>
+              ) : versionInfo?.updateAvailable && versionInfo.latest ? (
+                <>
                   <span className="ver-dot" />
                   <span>{t.update.updatePill(versionInfo.latest.tag)}</span>
-                </span>
+                </>
               ) : (
-                <span className="ver-uptodate">{t.update.upToDate}</span>
+                <>
+                  <span className="sdot up" />
+                  <span>{versionInfo?.current.tag || 'v1.2.4'}</span>
+                </>
               )}
             </button>
-          )}
+
+            <div className="sb-mini-actions">
+              <button
+                type="button"
+                className="sb-ico-btn"
+                title={dark ? t.sidebar.light : t.sidebar.dark}
+                aria-label={dark ? t.sidebar.light : t.sidebar.dark}
+                onClick={() => setDark((d) => !d)}
+              >
+                {dark ? (
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round">
+                    <circle cx="12" cy="12" r="4" />
+                    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41" />
+                  </svg>
+                ) : (
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round">
+                    <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                  </svg>
+                )}
+              </button>
+              <button
+                type="button"
+                className={`sb-ico-btn ${langPopOpen ? 'open' : ''}`}
+                title={`${t.sidebar.language} · ${endpointHost}`}
+                aria-label={t.sidebar.language}
+                aria-expanded={langPopOpen}
+                onClick={() => setLangPopOpen((o) => !o)}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18M12 3a14 14 0 0 1 0 18" />
+                </svg>
+              </button>
+            </div>
+          </div>
         </div>
       </aside>
 
@@ -564,6 +642,8 @@ export const App: React.FC = () => {
                 range={range}
                 onRangeChange={setRange}
                 onGoServices={() => setTab('services')}
+                endpointHost={endpointHost}
+                onToast={showToast}
               />
             ) : (
               <div className="card" style={{ padding: 36, textAlign: 'center', color: 'var(--w-text-3)' }}>

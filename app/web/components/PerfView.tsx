@@ -8,6 +8,8 @@ interface PerfViewProps {
   range: '1h' | '24h' | '7d' | '30d';
   onRangeChange: (r: '1h' | '24h' | '7d' | '30d') => void;
   onGoServices: () => void;
+  endpointHost?: string;
+  onToast?: (msg: string) => void;
 }
 
 function fmtRate(mb: number): string {
@@ -21,7 +23,14 @@ function fmtBytesGb(gb: number): string {
   return `${Math.round(gb * 1024)} MB`;
 }
 
-export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, onGoServices }) => {
+export const PerfView: React.FC<PerfViewProps> = ({
+  data,
+  range,
+  onRangeChange,
+  onGoServices,
+  endpointHost,
+  onToast,
+}) => {
   const { t, td } = useI18n();
   const p = t.perf;
 
@@ -93,9 +102,29 @@ export const PerfView: React.FC<PerfViewProps> = ({ data, range, onRangeChange, 
       <div className="toolbar perf-toolbar">
         <div className="perf-title-block">
           <div className="page-title">{p.title}</div>
-          <div className="page-sub tnum">
-            {data.host.meta.chip} ({coreTiersSummary}) · {data.memory.totalGb} GB {p.unifiedMemory} · {data.host.meta.osVersion} ·{' '}
-            {p.uptimePrefix} {fmtUptime(data.host.uptimeSec)}
+          <div className="page-sub tnum perf-meta-line">
+            <span>
+              {data.host.meta.chip} ({coreTiersSummary}) · {data.memory.totalGb} GB {p.unifiedMemory} · {data.host.meta.osVersion} ·{' '}
+              {p.uptimePrefix} {fmtUptime(data.host.uptimeSec)}
+            </span>
+            {(data.host.meta.tailscaleIp || data.host.meta.lanIp || endpointHost) && (
+              <button
+                type="button"
+                className="host-ip-chip mono"
+                title={t.sidebar.entryTooltip}
+                onClick={() => {
+                  const ip = data.host.meta.tailscaleIp || data.host.meta.lanIp || endpointHost || '';
+                  if (!ip) return;
+                  void navigator.clipboard?.writeText(ip).then(
+                    () => onToast?.(t.wizard.toastCopied),
+                    () => {},
+                  );
+                }}
+              >
+                <span className="sdot up" />
+                <span>{data.host.meta.tailscaleIp || data.host.meta.lanIp || endpointHost}</span>
+              </button>
+            )}
           </div>
         </div>
         <div className="perf-controls">
