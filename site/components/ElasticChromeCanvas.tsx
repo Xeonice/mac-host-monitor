@@ -46,17 +46,22 @@ const FS_CHROME = `
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
   }
 
+  // Aspect-isotropic draped silk folds so portrait mobile & wide desktop look equally natural
   float clothHeight(vec2 uv) {
     float mem = sample16(uv) * 2.0 - 1.0;
+    float minDim = max(1.0, min(u_res.x, u_res.y));
+    vec2 sp = (uv - 0.5) * (u_res / minDim);
     float t = u_time * 0.32;
-    float fold = sin(uv.x * 4.5 + uv.y * 2.1 + t + sin(uv.y * 2.9 - t * 0.6) * 0.72) * 0.14
-               + sin(uv.x * 2.3 - uv.y * 3.4 - t * 0.5) * 0.085;
+    float fold = sin(sp.x * 3.2 + sp.y * 2.1 + t + sin(sp.y * 2.4 - t * 0.6) * 0.65) * 0.13
+               + sin(sp.x * 1.9 - sp.y * 2.8 - t * 0.5) * 0.08;
     return fold + mem * 1.4;
   }
 
   void main() {
     vec2 uv = v_uv;
-    vec2 eps = 1.25 / u_texSize;
+    // Exact equal screen-pixel finite-difference step so normals are 100% circular on any aspect ratio
+    float cellPx = max(u_res.x / u_texSize.x, u_res.y / u_texSize.y);
+    vec2 eps = vec2(cellPx * 1.2) / max(u_res, vec2(1.0));
     float hL = clothHeight(uv - vec2(eps.x, 0.0));
     float hR = clothHeight(uv + vec2(eps.x, 0.0));
     float hD = clothHeight(uv - vec2(0.0, eps.y));
@@ -84,7 +89,7 @@ const FS_CHROME = `
                   + vec3(0.13) * razorSpec
                   - vec3(0.13) * fresnel;
 
-    float textQuiet = exp(-pow((uv.x - 0.5) * 2.1, 2.0) - pow((uv.y - 0.8) * 4.0, 2.0));
+    float textQuiet = exp(-pow((uv.x - 0.5) * 2.1, 2.0) - pow((uv.y - 0.82) * 4.0, 2.0));
     vec3 col = mix(colLight, colDark, u_dark);
     vec3 quietBase = mix(vec3(0.965, 0.967, 0.973), vec3(0.012, 0.012, 0.016), u_dark);
     col = mix(col, mix(quietBase, col, 0.5), textQuiet * 0.52);
@@ -96,6 +101,18 @@ const FS_CHROME = `
     gl_FragColor = vec4(col + grain, 1.0);
   }
 `;
+
+// Compute an isotropic simulation grid (~10,500 cells) whose CW/CH matches the canvas aspect ratio
+// so ripples, drag wakes, and elastic wave propagation remain 100% circular on both iPhone portrait and wide desktop.
+function computeGridDims(width: number, height: number): { w: number; h: number } {
+  const aspect = Math.max(0.2, Math.min(3.2, width / Math.max(1, height)));
+  const targetCells = 10500;
+  let w = Math.round(Math.sqrt(targetCells * aspect));
+  let h = Math.round(Math.sqrt(targetCells / aspect));
+  w = Math.max(48, Math.min(180, w));
+  h = Math.max(48, Math.min(260, h));
+  return { w, h };
+}
 
 export const ElasticChromeCanvas: React.FC<ElasticChromeCanvasProps> = ({
   dark,
@@ -168,12 +185,6 @@ export const ElasticChromeCanvas: React.FC<ElasticChromeCanvasProps> = ({
       gl.STATIC_DRAW,
     );
 
-    const CW = 128;
-    const CH = 84;
-    const cH = new Float32Array(CW * CH);
-    const cV = new Float32Array(CW * CH);
-    const cNext = new Float32Array(CW * CH);
-    const cPix = new Uint8Array(CW * CH * 4);
     const clothTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, clothTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
@@ -181,49 +192,53 @@ export const ElasticChromeCanvas: React.FC<ElasticChromeCanvasProps> = ({
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    const pressCloth = (ux: number, uy: number, force: number, radius = 9) => {
-      const cx = Math.floor(ux * CW);
-      const cy = Math.floor(uy * CH);
-      for (let dy = -radius; dy <= radius; dy++) {
-        for (let dx = -radius; dx <= radius; dx++) {
-          const x = cx + dx;
-          const y = cy + dy;
-          if (x > 2 && x < CW - 3 && y > 2 && y < CH - 3) {
-            const d = Math.hypot(dx, dy);
-            if (d <= radius) {
-              const k = Math.cos((d / radius) * Math.PI * 0.5);
-              cV[y * CW + x] += force * k * k;
-            }
+    let gridW = 128;
+    let gridH = 84;
+    let cH = new Float32Array(gridW * gridH);
+    let cV = new Float32Array(gridW * gridH);
+    let cNext = new Float32Array(gridW * gridH);
+    let cPix = new Uint8Array(gridW * gridH * 4);
+
+    // Exact screen-pixel circular impulse (compensating for any integer grid rounding)
+    const pressCloth = (ux: number, uy: number, force: number, radiusFactor = 0.105) => {
+      const r = host.getBoundingClientRect();
+      const canvasW = Math.max(1, r.width);
+      const canvasH = Math.max(1, r.height);
+      const cellPxX = canvasW / gridW;
+      const cellPxY = canvasH / gridH;
+      const radPx = Math.max(36, Math.min(125, Math.min(canvasW, canvasH) * radiusFactor));
+      const rx = Math.ceil(radPx / cellPxX);
+      const ry = Math.ceil(radPx / cellPxY);
+      const cx = ux * gridW;
+      const cy = uy * gridH;
+      const x0 = Math.max(2, Math.floor(cx - rx));
+      const x1 = Math.min(gridW - 3, Math.ceil(cx + rx));
+      const y0 = Math.max(2, Math.floor(cy - ry));
+      const y1 = Math.min(gridH - 3, Math.ceil(cy + ry));
+
+      for (let y = y0; y <= y1; y++) {
+        const dyPx = (y - cy) * cellPxY;
+        const row = y * gridW;
+        for (let x = x0; x <= x1; x++) {
+          const dxPx = (x - cx) * cellPxX;
+          const dPx = Math.hypot(dxPx, dyPx);
+          if (dPx <= radPx) {
+            const k = Math.cos((dPx / radPx) * Math.PI * 0.5);
+            cV[row + x] += force * k * k;
           }
         }
       }
     };
 
-    pressCloth(0.22, 0.66, 0.22, 11);
-    pressCloth(0.78, 0.62, -0.18, 11);
-
-    const stepCloth = () => {
-      for (let y = 1; y < CH - 1; y++) {
-        const row = y * CW;
-        for (let x = 1; x < CW - 1; x++) {
-          const i = row + x;
-          const lap = (cH[i - 1] + cH[i + 1] + cH[i - CW] + cH[i + CW]) * 0.25 - cH[i];
-          cV[i] = (cV[i] + lap * 0.34 - cH[i] * 0.017) * 0.946;
-          cNext[i] = Math.tanh(cH[i] + cV[i]);
-        }
-      }
-      for (let i = 0; i < CW * CH; i++) {
-        cH[i] = cNext[i];
-        const u = Math.max(0, Math.min(1, Math.tanh(cH[i]) * 0.5 + 0.5));
-        const v16 = Math.round(u * 65535);
-        const o = i * 4;
-        cPix[o] = (v16 >> 8) & 255;
-        cPix[o + 1] = v16 & 255;
-        cPix[o + 2] = 0;
-        cPix[o + 3] = 255;
-      }
-      gl.bindTexture(gl.TEXTURE_2D, clothTex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, CW, CH, 0, gl.RGBA, gl.UNSIGNED_BYTE, cPix);
+    const allocGrid = (w: number, h: number) => {
+      gridW = w;
+      gridH = h;
+      cH = new Float32Array(gridW * gridH);
+      cV = new Float32Array(gridW * gridH);
+      cNext = new Float32Array(gridW * gridH);
+      cPix = new Uint8Array(gridW * gridH * 4);
+      pressCloth(0.24, 0.72, 0.22, 0.14);
+      pressCloth(0.76, 0.68, -0.18, 0.14);
     };
 
     const resize = () => {
@@ -236,48 +251,115 @@ export const ElasticChromeCanvas: React.FC<ElasticChromeCanvasProps> = ({
         canvas.height = h;
       }
       gl.viewport(0, 0, w, h);
+
+      const dims = computeGridDims(r.width, r.height);
+      if (Math.abs(dims.w - gridW) > 6 || Math.abs(dims.h - gridH) > 6 || cH.length !== dims.w * dims.h) {
+        allocGrid(dims.w, dims.h);
+      }
     };
     resize();
 
     const ro = new ResizeObserver(resize);
     ro.observe(host);
 
-    const mouse = { x: 0.56, y: 0.54, tx: 0.56, ty: 0.54, lastUx: 0.56, lastUy: 0.54, hasLast: false };
+    const stepCloth = () => {
+      const r = host.getBoundingClientRect();
+      const cellPxX = Math.max(1, r.width / gridW);
+      const cellPxY = Math.max(1, r.height / gridH);
+      // Weight X vs Y Laplacian inversely by squared physical cell spacing for exact circular wave speed
+      const invX2 = 1 / (cellPxX * cellPxX);
+      const invY2 = 1 / (cellPxY * cellPxY);
+      const invSum = invX2 + invY2;
+      const wx = 0.5 * (invX2 / invSum);
+      const wy = 0.5 * (invY2 / invSum);
+
+      for (let y = 1; y < gridH - 1; y++) {
+        const row = y * gridW;
+        for (let x = 1; x < gridW - 1; x++) {
+          const i = row + x;
+          const avg = (cH[i - 1] + cH[i + 1]) * wx + (cH[i - gridW] + cH[i + gridW]) * wy;
+          const lap = avg - cH[i];
+          cV[i] = (cV[i] + lap * 0.34 - cH[i] * 0.017) * 0.946;
+          cNext[i] = Math.tanh(cH[i] + cV[i]);
+        }
+      }
+      for (let i = 0; i < gridW * gridH; i++) {
+        cH[i] = cNext[i];
+        const u = Math.max(0, Math.min(1, Math.tanh(cH[i]) * 0.5 + 0.5));
+        const v16 = Math.round(u * 65535);
+        const o = i * 4;
+        cPix[o] = (v16 >> 8) & 255;
+        cPix[o + 1] = v16 & 255;
+        cPix[o + 2] = 0;
+        cPix[o + 3] = 255;
+      }
+      gl.bindTexture(gl.TEXTURE_2D, clothTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gridW, gridH, 0, gl.RGBA, gl.UNSIGNED_BYTE, cPix);
+    };
+
+    const mouse = {
+      x: 0.56,
+      y: 0.54,
+      tx: 0.56,
+      ty: 0.54,
+      lastClientX: 0,
+      lastClientY: 0,
+      hasLast: false,
+    };
 
     const onMove = (e: PointerEvent) => {
       const r = host.getBoundingClientRect();
-      const ux = (e.clientX - r.left) / r.width;
-      const uy = 1.0 - (e.clientY - r.top) / r.height;
-      const px = mouse.hasLast ? mouse.lastUx : ux;
-      const py = mouse.hasLast ? mouse.lastUy : uy;
-      const dx = ux - px;
-      const dy = uy - py;
-      const dist = Math.hypot(dx, dy);
-      mouse.lastUx = ux;
-      mouse.lastUy = uy;
+      const ux = (e.clientX - r.left) / Math.max(1, r.width);
+      const uy = 1.0 - (e.clientY - r.top) / Math.max(1, r.height);
+      const px = mouse.hasLast ? mouse.lastClientX : e.clientX;
+      const py = mouse.hasLast ? mouse.lastClientY : e.clientY;
+      const dxPx = e.clientX - px;
+      const dyPx = e.clientY - py;
+      const distPx = Math.hypot(dxPx, dyPx);
+
+      mouse.lastClientX = e.clientX;
+      mouse.lastClientY = e.clientY;
       mouse.hasLast = true;
       mouse.tx = ux;
       mouse.ty = uy;
 
-      if (!reducedMotion) {
-        const steps = Math.max(1, Math.min(7, Math.ceil(dist * 34)));
+      if (!reducedMotion && distPx > 0.5) {
+        const steps = Math.max(1, Math.min(7, Math.ceil(distPx / 22)));
+        const force = Math.min(0.11, 0.03 + (distPx / Math.max(300, Math.min(r.width, r.height))) * 0.55);
         for (let s = 1; s <= steps; s++) {
-          pressCloth(px + dx * (s / steps), py + dy * (s / steps), Math.min(0.11, 0.032 + dist * 0.65), 9);
+          const f = s / steps;
+          const sx = (px + dxPx * f - r.left) / Math.max(1, r.width);
+          const sy = 1.0 - (py + dyPx * f - r.top) / Math.max(1, r.height);
+          pressCloth(sx, sy, force, 0.11);
         }
       }
       onPointerMoveRef.current?.(e.clientX, e.clientY);
     };
 
     const onDown = (e: PointerEvent) => {
+      mouse.lastClientX = e.clientX;
+      mouse.lastClientY = e.clientY;
+      mouse.hasLast = true;
       if (reducedMotion) return;
       const target = e.target as HTMLElement | null;
       if (target?.closest('button, a, input, .app-frame, .cmd-strip')) return;
       const r = host.getBoundingClientRect();
-      pressCloth((e.clientX - r.left) / r.width, 1.0 - (e.clientY - r.top) / r.height, 0.36, 12);
+      const ux = (e.clientX - r.left) / Math.max(1, r.width);
+      const uy = 1.0 - (e.clientY - r.top) / Math.max(1, r.height);
+      mouse.tx = ux;
+      mouse.ty = uy;
+      pressCloth(ux, uy, 0.36, 0.15);
+    };
+
+    const onResetTouch = () => {
+      mouse.hasLast = false;
     };
 
     host.addEventListener('pointermove', onMove, { passive: true });
     host.addEventListener('pointerdown', onDown, { passive: true });
+    host.addEventListener('pointerup', onResetTouch, { passive: true });
+    host.addEventListener('pointercancel', onResetTouch, { passive: true });
+    host.addEventListener('pointerleave', onResetTouch, { passive: true });
 
     let visible = true;
     const io = new IntersectionObserver(
@@ -327,7 +409,7 @@ export const ElasticChromeCanvas: React.FC<ElasticChromeCanvasProps> = ({
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, clothTex);
         gl.uniform1i(uTex, 0);
-        gl.uniform2f(uTexSize, CW, CH);
+        gl.uniform2f(uTexSize, gridW, gridH);
         gl.drawArrays(gl.TRIANGLES, 0, 6);
       }
       rafId = requestAnimationFrame(draw);
@@ -341,6 +423,9 @@ export const ElasticChromeCanvas: React.FC<ElasticChromeCanvasProps> = ({
       io.disconnect();
       host.removeEventListener('pointermove', onMove);
       host.removeEventListener('pointerdown', onDown);
+      host.removeEventListener('pointerup', onResetTouch);
+      host.removeEventListener('pointercancel', onResetTouch);
+      host.removeEventListener('pointerleave', onResetTouch);
       gl.deleteTexture(clothTex);
       gl.deleteBuffer(quad);
       gl.deleteProgram(prog);
