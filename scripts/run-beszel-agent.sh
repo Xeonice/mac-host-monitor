@@ -7,18 +7,15 @@ mkdir -p "$DATA_DIR"
 
 if [[ -f "$ENV_FILE" ]]; then
   while IFS= read -r line || [[ -n "$line" ]]; do
-    # 跳过空行与注释
     [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
     [[ "$line" != *"="* ]] && continue
 
     key="${line%%=*}"
     val="${line#*=}"
 
-    # 去除 key 两端空白
     key="${key#"${key%%[![:space:]]*}"}"
     key="${key%"${key##*[![:space:]]}"}"
 
-    # 去除 val 可选的首尾双引号或单引号
     if [[ "$val" =~ ^\"(.*)\"$ ]]; then
       val="${BASH_REMATCH[1]}"
     elif [[ "$val" =~ ^\'(.*)\'$ ]]; then
@@ -31,6 +28,19 @@ if [[ -f "$ENV_FILE" ]]; then
   done < "$ENV_FILE"
 fi
 
-# 兜底确保能找到 macmon
-export PATH="${PATH:-/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
-exec /opt/homebrew/bin/beszel-agent
+export PATH="/opt/homebrew/bin:/usr/local/bin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
+
+AGENT_BIN=""
+for p in /opt/homebrew/bin/beszel-agent /usr/local/bin/beszel-agent "$(command -v beszel-agent 2>/dev/null || true)"; do
+  if [[ -n "$p" && -x "$p" ]]; then
+    AGENT_BIN="$p"
+    break
+  fi
+done
+
+if [[ -z "$AGENT_BIN" ]]; then
+  echo "未找到 beszel-agent，请先执行 brew install beszel-agent" >&2
+  exit 1
+fi
+
+exec "$AGENT_BIN"

@@ -45,7 +45,7 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ onToast }) => {
       <div className="toolbar">
         <div>
           <div className="page-title">告警中心</div>
-          <div className="page-sub">主通道 Hermes AI 排障 + 独立 Telegram Bot 直发自动降级，无单点盲区</div>
+          <div className="page-sub">Webhook 告警网关 + Telegram Bot API 独立直发兜底，无单点盲区</div>
         </div>
       </div>
 
@@ -53,19 +53,22 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ onToast }) => {
         <div className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
             <div className="card-kicker">
-              <span className={`sdot ${data.channels.hermes.healthy ? 'up' : 'warn'}`} />
-              主通道 · Hermes Webhook AI 排障
+              <span className={`sdot ${data.channels.hermes.healthy ? 'up' : data.channels.hermes.configured ? 'warn' : 'off'}`} />
+              主通道 · Webhook 告警网关（可选）
             </div>
-            <span className={`pill-tag ${data.channels.hermes.healthy ? 'up' : 'warn'}`}>
-              {data.channels.hermes.healthy ? '在线' : '未就绪'}
+            <span className={`pill-tag ${data.channels.hermes.healthy ? 'up' : data.channels.hermes.configured ? 'warn' : ''}`}>
+              {data.channels.hermes.healthy ? '在线' : data.channels.hermes.configured ? '未就绪' : '未启用'}
             </span>
           </div>
           <div style={{ fontSize: 12, color: 'var(--w-text-2)', marginBottom: 12 }}>
-            触发告警后 POST 至 <span className="mono">{data.channels.hermes.endpoint}</span>，Hermes 自动结合{' '}
-            <span className="mono">macmon</span> 与 VictoriaLogs 分析根因后推送 Telegram；不可用时自动降级直发。
+            目标地址：<span className="mono">{data.channels.hermes.endpoint}</span>。可对接 AI 排障网关（如 Hermes）或任意告警 Webhook；不可用或未配置时自动走 Telegram 直发。
           </div>
-          <button className="btn" disabled={sending !== null} onClick={() => void triggerTest('hermes')}>
-            {sending === 'hermes' ? '发送中…' : '测试 Hermes 通道'}
+          <button
+            className="btn"
+            disabled={sending !== null || !data.channels.hermes.configured}
+            onClick={() => void triggerTest('hermes')}
+          >
+            {sending === 'hermes' ? '发送中…' : '测试 Webhook 通道'}
           </button>
         </div>
 
@@ -73,17 +76,21 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ onToast }) => {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
             <div className="card-kicker">
               <span className={`sdot ${data.channels.telegramDirect.configured ? 'up' : 'down'}`} />
-              兜底通道 · Telegram Bot API 直发
+              直发通道 · Telegram Bot API
             </div>
             <span className={`pill-tag ${data.channels.telegramDirect.configured ? 'up' : 'down'}`}>
               {data.channels.telegramDirect.configured ? `已就绪 (${data.channels.telegramDirect.chatId})` : '未配置'}
             </span>
           </div>
           <div style={{ fontSize: 12, color: 'var(--w-text-2)', marginBottom: 12 }}>
-            当 Hermes 自身故障或 Telegram 长连接熔断时强制绕过 Hermes 直发 Telegram，另有独立 LaunchAgent 盯住本监控主进程。
+            在 <span className="mono">~/.config/macmini-monitor/alerts.env</span> 配置 Bot Token 与 Chat ID 即可独立生效；另有独立看门狗每 2 分钟巡检监控主进程。
           </div>
-          <button className="btn" disabled={sending !== null} onClick={() => void triggerTest('direct')}>
-            {sending === 'direct' ? '发送中…' : '测试直发兜底'}
+          <button
+            className="btn"
+            disabled={sending !== null || !data.channels.telegramDirect.configured}
+            onClick={() => void triggerTest('direct')}
+          >
+            {sending === 'direct' ? '发送中…' : '测试 Telegram 直发'}
           </button>
         </div>
       </div>
@@ -110,7 +117,7 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ onToast }) => {
                 </div>
                 <div className="tbl-cell">
                   <span className={`pill-tag ${r.channel === 'telegram_direct' ? 'warn' : ''}`}>
-                    {r.channel === 'telegram_direct' ? '强制直发' : 'Hermes + 降级'}
+                    {r.channel === 'telegram_direct' ? '强制直发' : 'Webhook + 降级'}
                   </span>
                 </div>
                 <div className="tbl-cell right">

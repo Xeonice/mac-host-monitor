@@ -1,9 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { DATA_DIR } from './env.js';
 
-const DATA_DIR = process.env.MONITOR_DATA_DIR || path.join(os.homedir(), '.local/share/macmini-monitor');
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
 export const MONITOR_DB_PATH = path.join(DATA_DIR, 'monitor.db');
@@ -84,7 +83,7 @@ export interface AlertRuleRow {
 const DEFAULT_RULES: AlertRuleRow[] = [
   {
     id: 'core_services',
-    name: '核心服务存活（11 项）',
+    name: '核心服务存活',
     kind: 'service',
     threshold: 2,
     duration_mins: 1,
@@ -94,13 +93,13 @@ const DEFAULT_RULES: AlertRuleRow[] = [
   },
   {
     id: 'hermes_telegram',
-    name: 'Hermes Telegram 通道健康',
+    name: '网关通道健康（强制直发）',
     kind: 'hermes',
     threshold: 2,
     duration_mins: 1,
     channel: 'telegram_direct',
     enabled: 1,
-    description: '官方 /health/detailed 检测到 Telegram 非 connected 时强制直发',
+    description: '检测到网关通道异常时绕过 Webhook 强制直发 Telegram',
   },
   {
     id: 'cpu_high',

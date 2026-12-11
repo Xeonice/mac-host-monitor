@@ -1,10 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { DATA_DIR, getDefaultHostname } from './env.js';
 
-const BESZEL_DB_PATH =
-  process.env.BESZEL_DB_PATH || path.join(os.homedir(), '.local/share/macmini-monitor/beszel/data.db');
+const BESZEL_DB_PATH = process.env.BESZEL_DB_PATH || path.join(DATA_DIR, 'beszel/data.db');
 
 export interface BeszelHost {
   id: string;
@@ -70,6 +69,7 @@ export function listBeszelHosts(): BeszelHost[] {
     const rows = conn
       .prepare('SELECT id, name, host, port, status, info FROM systems ORDER BY created ASC')
       .all() as Array<{ id: string; name: string; host: string; port: string; status: string; info: string }>;
+    const defaultLocalName = getDefaultHostname();
     return rows.map((r) => {
       let parsed: Record<string, any> = {};
       try {
@@ -77,7 +77,11 @@ export function listBeszelHosts(): BeszelHost[] {
       } catch {
         parsed = {};
       }
-      const isLocal = r.host === '127.0.0.1' || r.host === 'localhost' || r.name === 'mac-mini-m5pro';
+      const isLocal =
+        r.host === '127.0.0.1' ||
+        r.host === 'localhost' ||
+        r.host === '::1' ||
+        r.name === defaultLocalName;
       return {
         id: r.id,
         name: r.name,
@@ -93,6 +97,12 @@ export function listBeszelHosts(): BeszelHost[] {
   } finally {
     conn.close();
   }
+}
+
+export function getLocalHostName(): string {
+  const hosts = listBeszelHosts();
+  const local = hosts.find((h) => h.isLocal);
+  return local?.name || getDefaultHostname();
 }
 
 export function getBeszelLatestStats(systemId: string): BeszelLatestStats | null {

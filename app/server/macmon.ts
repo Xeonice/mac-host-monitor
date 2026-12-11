@@ -2,6 +2,8 @@ import { spawn, execFile, ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import os from 'node:os';
 import { db } from './db.js';
+import { getLocalHostName } from './beszel.js';
+import { findExecutable, getDefaultSearchPath } from './env.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -121,10 +123,18 @@ class LocalCollector {
 
   private spawnMacmon() {
     if (this.stopped) return;
-    const bin = '/opt/homebrew/bin/macmon';
+    const bin = findExecutable([
+      process.env.MACMON_BIN || '',
+      '/opt/homebrew/bin/macmon',
+      '/usr/local/bin/macmon',
+    ]);
+    if (!bin) {
+      // Intel Macs or hosts without macmon gracefully fall back to Beszel + vm_stat + ps
+      return;
+    }
     const child = spawn(bin, ['pipe', '-i', '2000'], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, PATH: '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin' },
+      env: { ...process.env, PATH: getDefaultSearchPath() },
     });
     this.child = child;
     let buf = '';
@@ -164,6 +174,7 @@ class LocalCollector {
       const cpuPct = (s.cpu_active_ratio ?? s.cpu_usage_pct ?? 0) * 100;
       const gpuPct = (s.gpu_scaled_ratio ?? 0) * 100;
       const fanRpm = s.fans?.[0]?.rpm ?? 0;
+      const hostId = getLocalHostName();
       db.prepare(`
         INSERT INTO macmon_samples (
           ts, host_id, cpu_pct, mem_pct, mem_pressure, gpu_pct,
@@ -172,7 +183,7 @@ class LocalCollector {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         now,
-        'mac-mini-m5pro',
+        hostId,
         Number(cpuPct.toFixed(2)),
         Number(memPct.toFixed(2)),
         Number(s.memory?.pressure_percent ?? 0),
@@ -200,9 +211,10 @@ class LocalCollector {
       '30d': 30 * 24 * 3600 * 1000,
     };
     const since = Date.now() - msMap[range];
+    const hostId = getLocalHostName();
     const rows = db
       .prepare('SELECT * FROM macmon_samples WHERE host_id = ? AND ts >= ? ORDER BY ts ASC')
-      .all('mac-mini-m5pro', since) as Array<any>;
+      .all(hostId, since) as Array<any>;
 
     if (rows.length <= 72) return rows;
     const step = Math.ceil(rows.length / 72);
@@ -214,16 +226,45 @@ class LocalCollector {
 
   private async refreshMeta() {
     try {
+      const tsBin = findExecutable([
+        '/opt/homebrew/bin/tailscale',
+        '/usr/local/bin/tailscale',
+        '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+      ]);
+      const getLanIp = async () => {
+        try {
+          const { stdout } = await execFileAsync('route', ['-n', 'get', 'default']);
+          const iface = stdout.match(/interface:\s+(\S+)/)?.[1];
+          if (iface) {
+            const ip = (await execFileAsync('ipconfig', ['getifaddr', iface])).stdout.trim();
+            if (ip) return ip;
+          }
+        } catch {
+          // fallback below
+        }
+        for (const iface of ['en0', 'en1']) {
+          try {
+            const ip = (await execFileAsync('ipconfig', ['getifaddr', iface])).stdout.trim();
+            if (ip) return ip;
+          } catch {
+            // continue
+          }
+        }
+        return '127.0.0.1';
+      };
+
       const [chip, osVer, lanIp, tsIp] = await Promise.all([
-        execFileAsync('sysctl', ['-n', 'machdep.cpu.brand_string']).then((r) => r.stdout.trim()).catch(() => 'Apple Silicon'),
+        execFileAsync('sysctl', ['-n', 'machdep.cpu.brand_string']).then((r) => r.stdout.trim()).catch(() => 'Mac'),
         execFileAsync('sw_vers', ['-productVersion']).then((r) => `macOS ${r.stdout.trim()}`).catch(() => 'macOS'),
-        execFileAsync('ipconfig', ['getifaddr', 'en0']).then((r) => r.stdout.trim()).catch(() => '127.0.0.1'),
-        execFileAsync('/Applications/Tailscale.app/Contents/MacOS/Tailscale', ['ip', '-4'], {
-          env: { ...process.env, TAILSCALE_BE_CLI: '1', TERM: 'xterm-256color' },
-          timeout: 4000,
-        })
-          .then((r) => r.stdout.trim())
-          .catch(() => ''),
+        getLanIp(),
+        tsBin
+          ? execFileAsync(tsBin, ['ip', '-4'], {
+              env: { ...process.env, TAILSCALE_BE_CLI: '1', TERM: 'xterm-256color' },
+              timeout: 4000,
+            })
+              .then((r) => r.stdout.trim())
+              .catch(() => '')
+          : Promise.resolve(''),
       ]);
       this.meta = {
         hostname: os.hostname(),

@@ -2,71 +2,106 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getAlertRules, insertAlertEvent } from './db.js';
+import { CONFIG_DIR, readEnvFile } from './env.js';
 import type { ServiceStatusSnapshot } from './probes.js';
 
+const ALERTS_ENV = process.env.ALERTS_ENV_FILE || path.join(CONFIG_DIR, 'alerts.env');
 const HERMES_SUBS = path.join(os.homedir(), '.hermes/webhook_subscriptions.json');
 const HERMES_ENV = path.join(os.homedir(), '.hermes/.env');
-const HERMES_WEBHOOK_URL = process.env.HERMES_WEBHOOK_URL || 'http://127.0.0.1:8644/webhooks/beszel-alert';
 
-function readHermesWebhookSecret(): string | null {
+interface WebhookConfig {
+  url: string;
+  headerName: string;
+  secret: string;
+  healthUrl: string;
+  kind: 'custom' | 'hermes';
+}
+
+function readWebhookConfig(): WebhookConfig | null {
+  const fileEnv = readEnvFile(ALERTS_ENV);
+  const customUrl = (process.env.ALERT_WEBHOOK_URL || fileEnv.ALERT_WEBHOOK_URL || '').trim();
+  if (customUrl) {
+    const headerName = (process.env.ALERT_WEBHOOK_HEADER || fileEnv.ALERT_WEBHOOK_HEADER || 'X-Webhook-Token').trim();
+    const secret = (process.env.ALERT_WEBHOOK_SECRET || fileEnv.ALERT_WEBHOOK_SECRET || '').trim();
+    let healthUrl = (process.env.ALERT_WEBHOOK_HEALTH_URL || fileEnv.ALERT_WEBHOOK_HEALTH_URL || '').trim();
+    if (!healthUrl) {
+      try {
+        const u = new URL(customUrl);
+        healthUrl = `${u.origin}/health`;
+      } catch {
+        healthUrl = '';
+      }
+    }
+    return { url: customUrl, headerName, secret, healthUrl, kind: 'custom' };
+  }
+
+  // Optional fallback: local Hermes Gateway webhook if installed
   try {
     if (!fs.existsSync(HERMES_SUBS)) return null;
     const data = JSON.parse(fs.readFileSync(HERMES_SUBS, 'utf-8')) as Record<string, any>;
-    return data?.['beszel-alert']?.secret || null;
+    const secret = data?.['beszel-alert']?.secret || '';
+    if (!secret) return null;
+    const url = process.env.HERMES_WEBHOOK_URL || 'http://127.0.0.1:8644/webhooks/beszel-alert';
+    return {
+      url,
+      headerName: 'X-Gitlab-Token',
+      secret,
+      healthUrl: 'http://127.0.0.1:8644/health',
+      kind: 'hermes',
+    };
   } catch {
     return null;
   }
 }
 
 function readTelegramCreds(): { token: string; chatId: string } | null {
-  try {
-    if (!fs.existsSync(HERMES_ENV)) return null;
-    const raw = fs.readFileSync(HERMES_ENV, 'utf-8');
-    const env: Record<string, string> = {};
-    for (const line of raw.split('\n')) {
-      const t = line.trim();
-      if (!t || t.startsWith('#') || !t.includes('=')) continue;
-      const idx = t.indexOf('=');
-      const k = t.slice(0, idx).trim();
-      let v = t.slice(idx + 1).trim();
-      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-        v = v.slice(1, -1);
-      }
-      env[k] = v;
-    }
-    if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_HOME_CHANNEL) {
-      return { token: env.TELEGRAM_BOT_TOKEN, chatId: env.TELEGRAM_HOME_CHANNEL };
-    }
-    return null;
-  } catch {
-    return null;
+  // 1. Standalone alerts.env or process.env (works on any Mac without Hermes)
+  const fileEnv = readEnvFile(ALERTS_ENV);
+  const token = (process.env.TELEGRAM_BOT_TOKEN || fileEnv.TELEGRAM_BOT_TOKEN || '').trim();
+  const chatId = (
+    process.env.TELEGRAM_CHAT_ID ||
+    fileEnv.TELEGRAM_CHAT_ID ||
+    fileEnv.TELEGRAM_HOME_CHANNEL ||
+    ''
+  ).trim();
+  if (token && chatId) {
+    return { token, chatId };
   }
+
+  // 2. Fallback to ~/.hermes/.env if present
+  const hermesEnv = readEnvFile(HERMES_ENV);
+  if (hermesEnv.TELEGRAM_BOT_TOKEN && (hermesEnv.TELEGRAM_HOME_CHANNEL || hermesEnv.TELEGRAM_CHAT_ID)) {
+    return {
+      token: hermesEnv.TELEGRAM_BOT_TOKEN,
+      chatId: hermesEnv.TELEGRAM_HOME_CHANNEL || hermesEnv.TELEGRAM_CHAT_ID,
+    };
+  }
+  return null;
 }
 
-export async function sendViaHermes(title: string, message: string): Promise<boolean> {
-  const secret = readHermesWebhookSecret();
-  if (!secret) return false;
+export async function sendViaWebhook(title: string, message: string): Promise<{ ok: boolean; kind?: 'custom' | 'hermes' }> {
+  const cfg = readWebhookConfig();
+  if (!cfg) return { ok: false };
   try {
-    const res = await fetch(HERMES_WEBHOOK_URL, {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (cfg.secret) headers[cfg.headerName] = cfg.secret;
+    const res = await fetch(cfg.url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Gitlab-Token': secret,
-      },
+      headers,
       body: JSON.stringify({ title, message }),
       signal: AbortSignal.timeout(5000),
     });
-    return res.ok;
+    return { ok: res.ok, kind: cfg.kind };
   } catch {
-    return false;
+    return { ok: false, kind: cfg.kind };
   }
 }
 
-export async function sendViaTelegramDirect(title: string, message: string): Promise<boolean> {
+export async function sendViaTelegramDirect(hostId: string, title: string, message: string): Promise<boolean> {
   const creds = readTelegramCreds();
   if (!creds) return false;
   try {
-    const text = `【Mac mini 监控】${title}\n${message}`;
+    const text = `【${hostId} 监控】${title}\n${message}`;
     const res = await fetch(`https://api.telegram.org/bot${creds.token}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -94,17 +129,23 @@ export async function dispatchNotification(opts: {
 }): Promise<{ delivered: boolean; channel: string }> {
   let delivered = false;
   let channel = 'telegram_direct';
+  const webhookCfg = readWebhookConfig();
 
-  if (!opts.forceDirect) {
-    delivered = await sendViaHermes(opts.title, opts.message);
-    if (delivered) {
-      channel = 'hermes_webhook';
+  if (!opts.forceDirect && webhookCfg) {
+    const wh = await sendViaWebhook(opts.title, opts.message);
+    if (wh.ok) {
+      delivered = true;
+      channel = wh.kind === 'hermes' ? 'hermes_webhook' : 'custom_webhook';
     } else {
-      delivered = await sendViaTelegramDirect(opts.title, `${opts.message}\n(Hermes Webhook 暂不可用，已自动降级直发)`);
+      delivered = await sendViaTelegramDirect(
+        opts.hostId,
+        opts.title,
+        `${opts.message}\n(Webhook 通道暂不可用，已自动降级直发)`,
+      );
       channel = 'telegram_direct_fallback';
     }
   } else {
-    delivered = await sendViaTelegramDirect(opts.title, opts.message);
+    delivered = await sendViaTelegramDirect(opts.hostId, opts.title, opts.message);
     channel = 'telegram_direct';
   }
 
@@ -123,20 +164,24 @@ export async function dispatchNotification(opts: {
 }
 
 export async function getAlertChannelsStatus() {
-  let hermesHealthy = false;
-  try {
-    const res = await fetch('http://127.0.0.1:8644/health', { signal: AbortSignal.timeout(2000) });
-    hermesHealthy = res.ok;
-  } catch {
-    hermesHealthy = false;
+  const webhookCfg = readWebhookConfig();
+  let webhookHealthy = false;
+  if (webhookCfg?.healthUrl) {
+    try {
+      const res = await fetch(webhookCfg.healthUrl, { signal: AbortSignal.timeout(2000) });
+      webhookHealthy = res.ok;
+    } catch {
+      webhookHealthy = false;
+    }
+  } else if (webhookCfg) {
+    webhookHealthy = true;
   }
-  const hasSecret = Boolean(readHermesWebhookSecret());
   const tg = readTelegramCreds();
   return {
     hermes: {
-      configured: hasSecret,
-      healthy: hermesHealthy && hasSecret,
-      endpoint: HERMES_WEBHOOK_URL,
+      configured: Boolean(webhookCfg),
+      healthy: Boolean(webhookCfg && webhookHealthy),
+      endpoint: webhookCfg?.url || '未配置（可在 ~/.config/macmini-monitor/alerts.env 选配）',
     },
     telegramDirect: {
       configured: Boolean(tg),

@@ -15,6 +15,7 @@ import {
   getBeszelContainers,
   getBeszelHistory,
   getBeszelLatestStats,
+  getLocalHostName,
   listBeszelHosts,
 } from './beszel.js';
 import { localCollector } from './macmon.js';
@@ -51,12 +52,13 @@ function buildOverview(hostParam?: string, rangeParam?: string) {
     | '7d'
     | '30d';
 
+  const fallbackLocalName = getLocalHostName();
   const selected =
     hosts.find((h) => h.name === hostParam || h.id === hostParam) ||
     hosts.find((h) => h.isLocal) ||
     hosts[0] || {
       id: 'local',
-      name: 'mac-mini-m5pro',
+      name: fallbackLocalName,
       host: '127.0.0.1',
       port: '45876',
       status: 'up',
@@ -304,7 +306,7 @@ app.get('/api/hosts', (c) => {
   return c.json({
     hosts: hosts.length
       ? hosts
-      : [{ id: 'local', name: 'mac-mini-m5pro', host: '127.0.0.1', port: '45876', status: 'up', isLocal: true, info: {} }],
+      : [{ id: 'local', name: getLocalHostName(), host: '127.0.0.1', port: '45876', status: 'up', isLocal: true, info: {} }],
   });
 });
 
@@ -362,7 +364,7 @@ app.get('/api/containers', (c) => {
   const containers = target ? getBeszelContainers(target.id) : [];
   const processes = !target || target.isLocal ? localCollector.topProcesses : [];
   return c.json({
-    host: target?.name || 'mac-mini-m5pro',
+    host: target?.name || getLocalHostName(),
     containers,
     processes,
   });
@@ -466,15 +468,16 @@ app.patch('/api/alerts/rules/:id', async (c) => {
 app.post('/api/alerts/test', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { mode?: 'hermes' | 'direct' };
   const forceDirect = body.mode === 'direct';
+  const hostId = getLocalHostName();
   const res = await dispatchNotification({
-    hostId: 'mac-mini-m5pro',
+    hostId,
     ruleId: 'manual_test',
-    target: forceDirect ? 'Telegram 直发通道' : 'Hermes Webhook 通道',
+    target: forceDirect ? 'Telegram 直发通道' : 'Webhook 告警通道',
     severity: 'info',
-    title: forceDirect ? '测试告警（Telegram 直发兜底）' : 'Test Alert',
+    title: forceDirect ? '测试告警（Telegram 直发）' : 'Test Alert',
     message: forceDirect
-      ? '这是一条来自 Mac mini 一体化监控台的 Telegram 直发兜底测试消息。'
-      : 'This is a notification from Beszel / Mac mini Monitor.',
+      ? `这是一条来自 ${hostId} 主机监控台的 Telegram 直发测试消息。`
+      : `This is a test notification from ${hostId} Host Monitor.`,
     forceDirect,
   });
   return c.json(res);
@@ -529,7 +532,7 @@ probeScheduler.start();
 // Hardware alert evaluation every 30s across all connected hosts
 const hwTimer = setInterval(() => {
   const hosts = listBeszelHosts();
-  const names = hosts.length ? hosts.map((h) => h.name) : ['mac-mini-m5pro'];
+  const names = hosts.length ? hosts.map((h) => h.name) : [getLocalHostName()];
   for (const name of names) {
     const ov = buildOverview(name, '1h');
     void evaluateHardwareAlerts({
@@ -546,7 +549,7 @@ const hwTimer = setInterval(() => {
 const pruneTimer = setInterval(() => pruneOldData(), 6 * 3600 * 1000);
 
 const server = serve({ fetch: app.fetch, port: PORT, hostname: HOST }, () => {
-  console.log(`[macmini-monitor] listening on http://${HOST}:${PORT} (web=${WEB_DIR}, vl=${VL_BASE}, beszel=${BESZEL_BASE})`);
+  console.log(`[mac-host-monitor] listening on http://${HOST}:${PORT} (host=${getLocalHostName()}, web=${WEB_DIR}, vl=${VL_BASE}, beszel=${BESZEL_BASE})`);
 });
 
 function shutdown() {

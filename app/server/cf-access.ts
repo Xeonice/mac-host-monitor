@@ -1,8 +1,7 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type { MiddlewareHandler } from 'hono';
+import { CONFIG_DIR, readEnvFile } from './env.js';
 
 interface AccessConfig {
   enabled: boolean;
@@ -20,30 +19,7 @@ interface JwkEntry {
   alg?: string;
 }
 
-const ACCESS_ENV_FILE =
-  process.env.CF_ACCESS_ENV_FILE || path.join(os.homedir(), '.config/macmini-monitor/access.env');
-
-function readEnvFile(filePath: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!fs.existsSync(filePath)) return out;
-  try {
-    const raw = fs.readFileSync(filePath, 'utf-8');
-    for (const line of raw.split('\n')) {
-      const t = line.trim();
-      if (!t || t.startsWith('#') || !t.includes('=')) continue;
-      const idx = t.indexOf('=');
-      const k = t.slice(0, idx).trim();
-      let v = t.slice(idx + 1).trim();
-      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
-        v = v.slice(1, -1);
-      }
-      out[k] = v;
-    }
-  } catch {
-    // ignore unreadable file
-  }
-  return out;
-}
+const ACCESS_ENV_FILE = process.env.CF_ACCESS_ENV_FILE || path.join(CONFIG_DIR, 'access.env');
 
 export function loadAccessConfig(): AccessConfig {
   const fileEnv = readEnvFile(ACCESS_ENV_FILE);

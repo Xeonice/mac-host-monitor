@@ -4,20 +4,19 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UID_NUM="$(id -u)"
 
-CONFIG_DIR="$HOME/.config/macmini-monitor"
-DATA_ROOT="$HOME/.local/share/macmini-monitor"
+CONFIG_DIR="${MONITOR_CONFIG_DIR:-$HOME/.config/macmini-monitor}"
+DATA_ROOT="${MONITOR_DATA_DIR:-$HOME/.local/share/macmini-monitor}"
 APP_RUNTIME_DIR="$DATA_ROOT/app"
 LOG_DIR="$HOME/Library/Logs/macmini-monitor"
 LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
 
-# 底层组件默认仅绑定本机回环；对外统一经 macmini-monitor (:8095) + Tailscale Serve (443) 暴露
+# 底层组件默认仅绑定本机回环；对外统一经监控主进程 (:8095) + Cloudflare Tunnel / Tailscale 暴露
 BESZEL_HTTP="${BESZEL_HTTP:-127.0.0.1:8090}"
 VICTORIALOGS_HTTP="${VICTORIALOGS_HTTP:-127.0.0.1:9428}"
 VICTORIALOGS_RETENTION="${VICTORIALOGS_RETENTION:-14d}"
 VICTORIALOGS_MAX_DISK="${VICTORIALOGS_MAX_DISK:-10GiB}"
 WEB_HOST="${WEB_HOST:-127.0.0.1}"
 WEB_PORT="${WEB_PORT:-8095}"
-NODE_BIN="${NODE_BIN:-/opt/homebrew/bin/node}"
 
 LABELS=(
   "local.monitor.beszel-hub"
@@ -29,17 +28,100 @@ LABELS=(
 )
 CLOUDFLARED_LABEL="local.monitor.cloudflared"
 
-require_bins() {
-  local missing=()
-  for bin in /opt/homebrew/bin/beszel /opt/homebrew/bin/beszel-agent /opt/homebrew/bin/macmon /opt/homebrew/bin/victoria-logs /opt/homebrew/bin/vector "$NODE_BIN"; do
-    if [[ ! -x "$bin" ]]; then
-      missing+=("$bin")
+# ==================== 跨架构 Mac 动态二进制与环境探测 ====================
+
+BREW_PREFIX="$(brew --prefix 2>/dev/null || ([ -d /opt/homebrew ] && echo /opt/homebrew || echo /usr/local))"
+SEARCH_PATH="${BREW_PREFIX}/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+resolve_bin() {
+  local name="$1"
+  local override="${2:-}"
+  if [[ -n "$override" && -x "$override" ]]; then
+    echo "$override"
+    return 0
+  fi
+  for p in "${BREW_PREFIX}/bin/${name}" "/opt/homebrew/bin/${name}" "/usr/local/bin/${name}" "$(command -v "$name" 2>/dev/null || true)"; do
+    if [[ -n "$p" && -x "$p" ]]; then
+      echo "$p"
+      return 0
     fi
   done
+  return 1
+}
+
+resolve_stable_node() {
+  if [[ -n "${NODE_BIN:-}" && -x "$NODE_BIN" ]]; then
+    echo "$NODE_BIN"
+    return 0
+  fi
+  for p in "${BREW_PREFIX}/bin/node" "/opt/homebrew/bin/node" "/usr/local/bin/node" "$(command -v node 2>/dev/null || true)"; do
+    if [[ -n "$p" && -x "$p" && "$p" != *"fnm_multishells"* ]]; then
+      echo "$p"
+      return 0
+    fi
+  done
+  return 1
+}
+
+detect_local_host_name() {
+  local configured=""
+  if [[ -f "$CONFIG_DIR/monitor.env" ]]; then
+    configured="$(grep -E '^LOCAL_HOST_NAME=' "$CONFIG_DIR/monitor.env" | head -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" | xargs || true)"
+  fi
+  if [[ -n "${LOCAL_HOST_NAME:-}" ]]; then
+    echo "$LOCAL_HOST_NAME"
+  elif [[ -n "$configured" ]]; then
+    echo "$configured"
+  else
+    scutil --get LocalHostName 2>/dev/null || hostname -s 2>/dev/null || echo "local-mac"
+  fi
+}
+
+detect_docker_socket() {
+  for s in \
+    "$HOME/.colima/default/docker.sock" \
+    "$HOME/.orbstack/run/docker.sock" \
+    "$HOME/.docker/run/docker.sock" \
+    "/var/run/docker.sock"; do
+    if [[ -S "$s" ]]; then
+      echo "$s"
+      return 0
+    fi
+  done
+  return 1
+}
+
+BESZEL_BIN="$(resolve_bin beszel || true)"
+BESZEL_AGENT_BIN="$(resolve_bin beszel-agent || true)"
+VICTORIALOGS_BIN="$(resolve_bin victoria-logs || true)"
+VECTOR_BIN="$(resolve_bin vector || true)"
+MACMON_BIN="$(resolve_bin macmon || true)"
+CLOUDFLARED_BIN="$(resolve_bin cloudflared || true)"
+NODE_BIN_RESOLVED="$(resolve_stable_node || true)"
+
+require_bins() {
+  local missing=()
+  [[ -z "$BESZEL_BIN" ]] && missing+=("beszel")
+  [[ -z "$BESZEL_AGENT_BIN" ]] && missing+=("beszel-agent")
+  [[ -z "$VICTORIALOGS_BIN" ]] && missing+=("victoria-logs (brew install victorialogs)")
+  [[ -z "$VECTOR_BIN" ]] && missing+=("vector (brew install vectordotdev/brew/vector)")
+  [[ -z "$NODE_BIN_RESOLVED" ]] && missing+=("node >= 22.18 (brew install node)")
+
   if (( ${#missing[@]} > 0 )); then
-    echo "缺少必要二进制文件：" >&2
+    echo "缺少必要依赖（请先通过 Homebrew 安装）：" >&2
     printf '  - %s\n' "${missing[@]}" >&2
     exit 1
+  fi
+
+  local node_major
+  node_major="$("$NODE_BIN_RESOLVED" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+  if (( node_major < 22 )); then
+    echo "当前 Node 版本过低（$("$NODE_BIN_RESOLVED" -v)），需要 Node >= 22.18（内置 node:sqlite）。" >&2
+    exit 1
+  fi
+
+  if [[ "$(uname -m)" == "arm64" && -z "$MACMON_BIN" ]]; then
+    echo "[WARN] 未检测到 macmon（Apple Silicon 建议执行 brew install macmon 以采集 GPU/功耗/风扇/温度；当前将降级运行）"
   fi
 }
 
@@ -57,6 +139,12 @@ ensure_dirs() {
 }
 
 write_plists() {
+  local explicit_host=""
+  if [[ -f "$CONFIG_DIR/monitor.env" ]]; then
+    explicit_host="$(grep -E '^LOCAL_HOST_NAME=' "$CONFIG_DIR/monitor.env" | head -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" | xargs || true)"
+  fi
+  explicit_host="${LOCAL_HOST_NAME:-$explicit_host}"
+
   cat > "$LAUNCH_AGENTS_DIR/local.monitor.beszel-hub.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -66,7 +154,7 @@ write_plists() {
   <string>local.monitor.beszel-hub</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/opt/homebrew/bin/beszel</string>
+    <string>${BESZEL_BIN}</string>
     <string>serve</string>
     <string>--http=${BESZEL_HTTP}</string>
     <string>--dir=${DATA_ROOT}/beszel</string>
@@ -94,7 +182,7 @@ EOF
   <string>local.monitor.victorialogs</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/opt/homebrew/bin/victoria-logs</string>
+    <string>${VICTORIALOGS_BIN}</string>
     <string>-httpListenAddr=${VICTORIALOGS_HTTP}</string>
     <string>-storageDataPath=${DATA_ROOT}/victorialogs</string>
     <string>-retentionPeriod=${VICTORIALOGS_RETENTION}</string>
@@ -148,7 +236,7 @@ EOF
   <string>local.monitor.vector</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/opt/homebrew/bin/vector</string>
+    <string>${VECTOR_BIN}</string>
     <string>--config-yaml</string>
     <string>${CONFIG_DIR}/vector.yaml</string>
     <string>--watch-config</string>
@@ -167,6 +255,12 @@ EOF
 </plist>
 EOF
 
+  local extra_host_xml=""
+  if [[ -n "$explicit_host" ]]; then
+    extra_host_xml="    <key>LOCAL_HOST_NAME</key>
+    <string>${explicit_host}</string>"
+  fi
+
   cat > "$LAUNCH_AGENTS_DIR/local.monitor.web.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -176,7 +270,7 @@ EOF
   <string>local.monitor.web</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${NODE_BIN}</string>
+    <string>${NODE_BIN_RESOLVED}</string>
     <string>${APP_RUNTIME_DIR}/server.mjs</string>
   </array>
   <key>WorkingDirectory</key>
@@ -187,14 +281,17 @@ EOF
     <string>${WEB_HOST}</string>
     <key>PORT</key>
     <string>${WEB_PORT}</string>
-    <key>SERVICES_CONFIG</key>
-    <string>${CONFIG_DIR}/services.yaml</string>
+    <key>MONITOR_CONFIG_DIR</key>
+    <string>${CONFIG_DIR}</string>
     <key>MONITOR_DATA_DIR</key>
     <string>${DATA_ROOT}</string>
+    <key>SERVICES_CONFIG</key>
+    <string>${CONFIG_DIR}/services.yaml</string>
     <key>BESZEL_DB_PATH</key>
     <string>${DATA_ROOT}/beszel/data.db</string>
+${extra_host_xml}
     <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>${SEARCH_PATH}</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -259,18 +356,47 @@ EOF
 EOF
 }
 
-render_home_template() {
+render_initial_vector_config() {
   local src="$1"
   local dst="$2"
-  python3 - "$src" "$dst" "$HOME" <<'PY'
-import sys
-src, dst, home = sys.argv[1], sys.argv[2], sys.argv[3]
+  local docker_sock="${3:-}"
+  python3 - "$src" "$dst" "$HOME" "$docker_sock" <<'PY'
+import sys, re
+
+src, dst, home, sock = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 with open(src, "r", encoding="utf-8") as f:
-    content = f.read()
-content = content.replace("${HOME}", home)
+    text = f.read()
+
+text = text.replace("${HOME}", home)
+if sock:
+    text = text.replace("${DOCKER_HOST}", f"unix://{sock}")
+else:
+    # 无本机 Docker/Colima/OrbStack 时自动裁剪容器采集源，确保纯宿主机日志校验通过
+    text = re.sub(r'  # 1\. 容器日志.*?  # 2\. 宿主机', '  # 1. 宿主机', text, flags=re.S)
+    text = re.sub(r'  filter_docker:.*?  normalize_host:', '  normalize_host:', text, flags=re.S)
+    text = text.replace('      - normalize_docker\n', '')
+
 with open(dst, "w", encoding="utf-8") as f:
-    f.write(content)
+    f.write(text)
 PY
+}
+
+render_initial_agent_env() {
+  local dst="$1"
+  local docker_sock="${2:-}"
+  {
+    echo "# Beszel Hub SSH 公钥（自动同步）"
+    echo "KEY="
+    echo "LISTEN=127.0.0.1:45876"
+    if [[ "$(uname -m)" == "arm64" && -n "$MACMON_BIN" ]]; then
+      echo "GPU_COLLECTOR=macmon"
+    fi
+    if [[ -n "$docker_sock" ]]; then
+      echo "DOCKER_HOST=unix://${docker_sock}"
+    fi
+    echo "PATH=${SEARCH_PATH}"
+  } > "$dst"
+  chmod 600 "$dst"
 }
 
 has_cloudflared_token() {
@@ -340,6 +466,72 @@ PY
   return 0
 }
 
+# 全新 Mac 首次部署时，自动为本机 Beszel 注册初始本机节点，免去手动访问 :8090 点配
+bootstrap_beszel_local_host() {
+  local db_path="$DATA_ROOT/beszel/data.db"
+  [[ ! -f "$db_path" ]] && return 0
+
+  local sys_count
+  sys_count="$(python3 - "$db_path" <<'PY'
+import sqlite3, sys
+try:
+    con = sqlite3.connect(sys.argv[1])
+    print(con.execute("SELECT count(*) FROM systems").fetchone()[0])
+    con.close()
+except Exception:
+    print(-1)
+PY
+)"
+  if [[ "$sys_count" != "0" ]]; then
+    return 0
+  fi
+
+  local host_name
+  host_name="$(detect_local_host_name)"
+  local admin_env="$CONFIG_DIR/beszel-admin.env"
+  local admin_email="admin@localhost.local"
+  local admin_pass=""
+
+  if [[ -f "$admin_env" ]]; then
+    admin_pass="$(grep -E '^BESZEL_ADMIN_PASS=' "$admin_env" | head -n 1 | cut -d'=' -f2- || true)"
+  fi
+  if [[ -z "$admin_pass" ]]; then
+    admin_pass="$(python3 -c 'import secrets; print(secrets.token_urlsafe(18))')"
+    printf 'BESZEL_ADMIN_EMAIL=%s\nBESZEL_ADMIN_PASS=%s\n' "$admin_email" "$admin_pass" > "$admin_env"
+    chmod 600 "$admin_env"
+  fi
+
+  "$BESZEL_BIN" superuser upsert "$admin_email" "$admin_pass" --dir="$DATA_ROOT/beszel" >/dev/null 2>&1 || return 0
+
+  for _ in $(seq 1 20); do
+    curl -fsS "http://${BESZEL_HTTP}/api/health" >/dev/null 2>&1 && break
+    sleep 0.4
+  done
+
+  python3 - "http://${BESZEL_HTTP}" "$admin_email" "$admin_pass" "$host_name" <<'PY'
+import json, sys, urllib.request
+base, email, pw, host_name = sys.argv[1:5]
+try:
+    req = urllib.request.Request(
+        f"{base}/api/collections/_superusers/auth-with-password",
+        data=json.dumps({"identity": email, "password": pw}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=5) as r:
+        token = json.loads(r.read())["token"]
+    req2 = urllib.request.Request(
+        f"{base}/api/collections/systems/records",
+        data=json.dumps({"name": host_name, "host": "127.0.0.1", "port": "45876"}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": token},
+    )
+    with urllib.request.urlopen(req2, timeout=5) as r:
+        r.read()
+    print(f"[OK] 已为全新节点自动注册 Beszel 本机系统：{host_name} (127.0.0.1:45876)")
+except Exception as e:
+    print(f"[WARN] Beszel 自动注册跳过（可手动访问 http://127.0.0.1:8090 添加）：{e}")
+PY
+}
+
 build_and_stage_app() {
   echo ">>> 构建一体化监控前端与服务端..."
   (cd "$REPO_DIR/app" && pnpm run build)
@@ -350,7 +542,7 @@ build_and_stage_app() {
 }
 
 find_tailscale() {
-  for p in "$(command -v tailscale 2>/dev/null || true)" /opt/homebrew/bin/tailscale /Applications/Tailscale.app/Contents/MacOS/Tailscale; do
+  for p in "$(command -v tailscale 2>/dev/null || true)" "${BREW_PREFIX}/bin/tailscale" /opt/homebrew/bin/tailscale /usr/local/bin/tailscale /Applications/Tailscale.app/Contents/MacOS/Tailscale; do
     if [[ -n "$p" && -x "$p" ]]; then
       echo "$p"
       return 0
@@ -363,7 +555,6 @@ find_tailscale() {
 cmd_tailscale_on() {
   local ts
   ts="$(find_tailscale)"
-  # 收敛到唯一 443 入口，撤销之前独立的 8443 端口
   "$ts" serve --https=8443 off >/dev/null 2>&1 || true
   "$ts" serve --bg --https=443 --yes "http://127.0.0.1:${WEB_PORT}"
   "$ts" serve status
@@ -378,8 +569,8 @@ cmd_tailscale_off() {
 }
 
 cmd_tunnel_on() {
-  if [[ ! -x /opt/homebrew/bin/cloudflared ]]; then
-    echo "未找到 /opt/homebrew/bin/cloudflared，请先执行 brew install cloudflared" >&2
+  if [[ -z "$CLOUDFLARED_BIN" ]]; then
+    echo "未找到 cloudflared，请先执行 brew install cloudflared" >&2
     exit 1
   fi
   if ! has_cloudflared_token; then
@@ -401,27 +592,45 @@ cmd_tunnel_off() {
 }
 
 cmd_install() {
+  local reset_cfg="false"
+  [[ "${1:-}" == "--reset-config" ]] && reset_cfg="true"
+
   require_bins
   ensure_dirs
 
-  render_home_template "$REPO_DIR/config/vector.yaml" "$CONFIG_DIR/vector.yaml"
+  local docker_sock=""
+  docker_sock="$(detect_docker_socket || true)"
+
+  if [[ "$reset_cfg" == "true" || ! -f "$CONFIG_DIR/vector.yaml" ]]; then
+    render_initial_vector_config "$REPO_DIR/config/vector.yaml" "$CONFIG_DIR/vector.yaml" "$docker_sock"
+    echo "[OK] 已生成 $CONFIG_DIR/vector.yaml${docker_sock:+（检测到容器 Socket: $docker_sock）}"
+  else
+    echo "[KEEP] 保留已有 $CONFIG_DIR/vector.yaml（如需恢复模板可传 --reset-config）"
+  fi
+
+  if [[ "$reset_cfg" == "true" || ! -f "$CONFIG_DIR/services.yaml" ]]; then
+    cp "$REPO_DIR/config/services.yaml" "$CONFIG_DIR/services.yaml"
+    echo "[OK] 已初始化 $CONFIG_DIR/services.yaml"
+  else
+    echo "[KEEP] 保留已有 $CONFIG_DIR/services.yaml（如需恢复模板可传 --reset-config）"
+  fi
+
+  if [[ "$reset_cfg" == "true" || ! -f "$CONFIG_DIR/beszel-agent.env" ]]; then
+    render_initial_agent_env "$CONFIG_DIR/beszel-agent.env" "$docker_sock"
+    echo "[OK] 已初始化 $CONFIG_DIR/beszel-agent.env"
+  fi
+
   echo ">>> 校验 Vector 配置..."
-  /opt/homebrew/bin/vector validate --no-environment --config-yaml "$CONFIG_DIR/vector.yaml"
+  "$VECTOR_BIN" validate --no-environment --config-yaml "$CONFIG_DIR/vector.yaml"
 
   build_and_stage_app
 
-  cp "$REPO_DIR/config/services.yaml" "$CONFIG_DIR/services.yaml"
   cp "$REPO_DIR/scripts/run-beszel-agent.sh" "$CONFIG_DIR/run-beszel-agent.sh"
   cp "$REPO_DIR/scripts/watchdog-self.sh" "$CONFIG_DIR/watchdog-self.sh"
   cp "$REPO_DIR/scripts/run-cloudflared.sh" "$CONFIG_DIR/run-cloudflared.sh"
   chmod 700 "$CONFIG_DIR/run-beszel-agent.sh" "$CONFIG_DIR/watchdog-self.sh" "$CONFIG_DIR/run-cloudflared.sh"
 
-  if [[ ! -f "$CONFIG_DIR/beszel-agent.env" ]]; then
-    render_home_template "$REPO_DIR/config/beszel-agent.env.example" "$CONFIG_DIR/beszel-agent.env"
-    chmod 600 "$CONFIG_DIR/beszel-agent.env"
-  fi
-
-  echo ">>> 生成 LaunchAgents..."
+  echo ">>> 生成 LaunchAgents（本机默认主机名：$(detect_local_host_name)）..."
   write_plists
 
   echo ">>> 启动底层底座 (Beszel Hub + VictoriaLogs)..."
@@ -436,18 +645,17 @@ cmd_install() {
     sleep 0.5
   done
 
+  bootstrap_beszel_local_host
+
   echo ">>> 启动采集器、一体化监控台与自监控看门狗..."
   bootstrap_label "local.monitor.beszel-agent"
   bootstrap_label "local.monitor.vector"
   bootstrap_label "local.monitor.web"
   bootstrap_label "local.monitor.watchdog"
 
-  if has_cloudflared_token && [[ -x /opt/homebrew/bin/cloudflared ]]; then
+  if has_cloudflared_token && [[ -n "$CLOUDFLARED_BIN" ]]; then
     echo ">>> 启动 Cloudflare Tunnel (Zero Trust 公网入口)..."
     bootstrap_label "$CLOUDFLARED_LABEL"
-  elif find_tailscale >/dev/null 2>&1; then
-    echo ">>> 同步 Tailscale 唯一 HTTPS 入口 (443 -> 127.0.0.1:${WEB_PORT})..."
-    cmd_tailscale_on >/dev/null
   fi
 
   sleep 2
@@ -458,7 +666,7 @@ cmd_start() {
   for label in "${LABELS[@]}"; do
     bootstrap_label "$label"
   done
-  if has_cloudflared_token && [[ -x /opt/homebrew/bin/cloudflared ]]; then
+  if has_cloudflared_token && [[ -n "$CLOUDFLARED_BIN" ]]; then
     bootstrap_label "$CLOUDFLARED_LABEL"
   fi
   sleep 1
@@ -500,24 +708,16 @@ cmd_status() {
     echo "  [ERR] 一体化监控台未响应 (http://127.0.0.1:${WEB_PORT})"
   fi
 
-  if curl -fsS http://127.0.0.1:8090/api/health >/dev/null 2>&1; then
-    echo "  [OK] Beszel 底座    -> 127.0.0.1:8090 (多机硬件历史存储)"
+  if curl -fsS "http://${BESZEL_HTTP}/api/health" >/dev/null 2>&1; then
+    echo "  [OK] Beszel 底座    -> ${BESZEL_HTTP} (多机硬件历史存储)"
   else
     echo "  [ERR] Beszel 底座未响应"
   fi
 
-  if curl -fsS http://127.0.0.1:9428/health >/dev/null 2>&1; then
-    echo "  [OK] VictoriaLogs   -> 127.0.0.1:9428 (同域 /select/vmui/)"
+  if curl -fsS "http://${VICTORIALOGS_HTTP}/health" >/dev/null 2>&1; then
+    echo "  [OK] VictoriaLogs   -> ${VICTORIALOGS_HTTP} (同域 /select/vmui/)"
   else
     echo "  [ERR] VictoriaLogs 未响应"
-  fi
-
-  if curl -fsS http://127.0.0.1:8642/health/detailed >/dev/null 2>&1; then
-    echo "  [OK] Hermes 健康探针 -> 127.0.0.1:8642/health/detailed"
-  fi
-
-  if curl -fsS http://127.0.0.1:8644/health >/dev/null 2>&1; then
-    echo "  [OK] Hermes Webhook -> 127.0.0.1:8644/webhooks/beszel-alert"
   fi
 
   local ts_bin
@@ -562,7 +762,9 @@ usage() {
 用法: ./scripts/manage.sh <command>
 
 命令:
-  install | apply   构建前后端、校验配置、部署全部 LaunchAgents 并同步入口
+  install | apply [--reset-config]
+                    构建前后端、自动检测本机环境（支持 Apple Silicon 与 Intel Mac）、
+                    首次自动注册 Beszel 本机节点并启动全部 LaunchAgents（默认保留已有自定义配置）
   start             启动全部服务
   stop              停止全部服务
   restart           重启全部服务
@@ -578,7 +780,7 @@ EOF
 }
 
 case "${1:-}" in
-  install|apply) cmd_install ;;
+  install|apply) cmd_install "${2:-}" ;;
   start)         cmd_start ;;
   stop)          cmd_stop ;;
   restart)       cmd_stop; cmd_start ;;

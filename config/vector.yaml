@@ -1,25 +1,22 @@
-# Vector 日志采集配置：Colima Docker/K8s 容器日志 + 宿主机服务日志 -> VictoriaLogs
-# 修改此文件后运行 `./scripts/manage.sh apply` 同步生效（Vector 已开启 --watch-config 热重载）
+# Vector 日志采集通用模板（支持任意 Mac；manage.sh install 首次部署时会自动展开 ${HOME} 与本机 Docker Socket）
+# 运行态配置位于 ~/.config/macmini-monitor/vector.yaml（Vector 已启用 --watch-config 热重载）
 
 data_dir: "${HOME}/.local/share/macmini-monitor/vector"
 
 sources:
-  # 1. Colima Docker / K8s 容器日志
+  # 1. 容器日志（若本机检测到 Colima / OrbStack / Docker Desktop 则启用）
   docker_logs:
     type: docker_logs
-    docker_host: "unix://${HOME}/.colima/default/docker.sock"
+    docker_host: "${DOCKER_HOST}"
     auto_partial_merge: true
     exclude_containers:
       - "k8s_POD_"
 
-  # 2. 宿主机本地服务与自定义日志（仅从文件末尾增量采集，避免旧日志时间戳失真）
+  # 2. 宿主机监控与自定义日志（仅从文件末尾增量采集，避免旧日志时间戳失真）
   host_logs:
     type: file
     read_from: end
     include:
-      - "${HOME}/orca/projects/agent-gateway/logs/*.log"
-      - "${HOME}/.hermes/logs/*.log"
-      - "${HOME}/.local/share/hermes-lmstudio-news/*.log"
       - "${HOME}/Library/Logs/macmini-monitor/*.log"
       - "${HOME}/logs/**/*.log"
     exclude:
@@ -27,7 +24,6 @@ sources:
       - "${HOME}/Library/Logs/macmini-monitor/victorialogs*.log"
 
 transforms:
-  # 过滤无意义的 K8s pause 容器
   filter_docker:
     type: filter
     inputs:
@@ -38,7 +34,6 @@ transforms:
         name = string(.container_name) ?? ""
         !starts_with(name, "k8s_POD_")
 
-  # 规范化 Docker / K8s 容器日志字段
   normalize_docker:
     type: remap
     inputs:
@@ -88,7 +83,6 @@ transforms:
 
       del(.label)
 
-  # 规范化宿主机日志文件字段
   normalize_host:
     type: remap
     inputs:
@@ -97,16 +91,7 @@ transforms:
       .source_type = "host"
       filepath = string(.file) ?? "unknown"
       fname = replace(filepath, r'^.*/', "")
-
-      if contains(filepath, "/agent-gateway/") {
-        .service = "agent-gateway"
-      } else if contains(filepath, "/.hermes/") {
-        .service = "hermes/" + replace(fname, r'\.log$', "")
-      } else if contains(filepath, "/hermes-lmstudio-news/") {
-        .service = "hermes-lmstudio-news"
-      } else {
-        .service = replace(fname, r'\.log$', "")
-      }
+      .service = replace(fname, r'\.log$', "")
 
       msg = string(.message) ?? ""
       if match(msg, r'(?i)\b(fatal|panic|crit|critical)\b') {

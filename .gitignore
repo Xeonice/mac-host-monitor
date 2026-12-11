@@ -2,6 +2,8 @@
 config/beszel-agent.env
 config/cloudflared.env
 config/access.env
+config/alerts.env
+config/monitor.env
 *.local.env
 *.db
 *.db-wal

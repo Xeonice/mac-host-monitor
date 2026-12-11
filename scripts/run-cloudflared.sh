@@ -17,4 +17,17 @@ if [[ -z "${TUNNEL_TOKEN:-}" ]]; then
   exit 1
 fi
 
-exec /opt/homebrew/bin/cloudflared tunnel --no-autoupdate run --token "$TUNNEL_TOKEN"
+CF_BIN=""
+for p in /opt/homebrew/bin/cloudflared /usr/local/bin/cloudflared "$(command -v cloudflared 2>/dev/null || true)"; do
+  if [[ -n "$p" && -x "$p" ]]; then
+    CF_BIN="$p"
+    break
+  fi
+done
+
+if [[ -z "$CF_BIN" ]]; then
+  echo "未找到 cloudflared，请先执行 brew install cloudflared" >&2
+  exit 1
+fi
+
+exec "$CF_BIN" tunnel --no-autoupdate run --token "$TUNNEL_TOKEN"

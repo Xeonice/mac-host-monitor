@@ -2,12 +2,13 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import yaml from 'js-yaml';
 import { db } from './db.js';
 import { evaluateServiceAlerts } from './alerts.js';
+import { getLocalHostName } from './beszel.js';
+import { CONFIG_DIR, expandHome, findExecutable, getDefaultSearchPath } from './env.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -60,17 +61,10 @@ interface SharedBatchContext {
 
 const CONFIG_CANDIDATES = [
   process.env.SERVICES_CONFIG || '',
-  path.join(os.homedir(), '.config/macmini-monitor/services.yaml'),
+  path.join(CONFIG_DIR, 'services.yaml'),
   path.resolve(process.cwd(), '../config/services.yaml'),
   path.resolve(process.cwd(), 'config/services.yaml'),
 ].filter(Boolean);
-
-function expandHome(p?: string): string {
-  if (!p) return '';
-  if (p === '~') return os.homedir();
-  if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
-  return p.replace(/\$\{HOME\}/g, os.homedir());
-}
 
 function loadServicesConfig(): ServicesConfig {
   for (const p of CONFIG_CANDIDATES) {
@@ -131,7 +125,7 @@ function checkUnixSocketHttp(socketPath: string, reqPath: string, timeoutMs = 30
   });
 }
 
-async function collectSharedBatch(): Promise<SharedBatchContext> {
+async function collectSharedBatch(services: Array<Record<string, any>>): Promise<SharedBatchContext> {
   const ctx: SharedBatchContext = {
     k8sReady: false,
     k8sNodeCount: 0,
@@ -142,15 +136,26 @@ async function collectSharedBatch(): Promise<SharedBatchContext> {
     tsServeCount: 0,
   };
 
-  const env = { ...process.env, PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin' };
+  const env = { ...process.env, PATH: getDefaultSearchPath() };
+  const needsK8s = services.some((s) =>
+    ['colima', 'k8s_dual', 'k8s_pods', 'k8s_multi_port'].includes(String(s.type || '')),
+  );
+  const needsTailscale = services.some((s) => s.type === 'tailscale');
 
   await Promise.all([
-    // Single batch kubectl get pods + nodes
+    // Single batch kubectl get pods + nodes (only when k8s probes are configured)
     (async () => {
+      if (!needsK8s) return;
+      const kubectlBin = findExecutable([
+        '/opt/homebrew/bin/kubectl',
+        '/usr/local/bin/kubectl',
+        '/usr/bin/kubectl',
+      ]);
+      if (!kubectlBin) return;
       try {
         const [nodesRes, podsRes] = await Promise.all([
-          execFileAsync('kubectl', ['get', 'nodes', '-o', 'json'], { env, timeout: 6000 }),
-          execFileAsync('kubectl', ['get', 'pods', '-A', '-o', 'json'], { env, timeout: 6000 }),
+          execFileAsync(kubectlBin, ['get', 'nodes', '-o', 'json'], { env, timeout: 6000 }),
+          execFileAsync(kubectlBin, ['get', 'pods', '-A', '-o', 'json'], { env, timeout: 6000 }),
         ]);
         const nodesJson = JSON.parse(nodesRes.stdout) as { items?: any[] };
         const nodes = nodesJson.items || [];
@@ -179,10 +184,15 @@ async function collectSharedBatch(): Promise<SharedBatchContext> {
       }
     })(),
 
-    // Tailscale status
+    // Tailscale status (only when tailscale probe is configured)
     (async () => {
-      const tsBin = '/Applications/Tailscale.app/Contents/MacOS/Tailscale';
-      if (!fs.existsSync(tsBin)) return;
+      if (!needsTailscale) return;
+      const tsBin = findExecutable([
+        '/opt/homebrew/bin/tailscale',
+        '/usr/local/bin/tailscale',
+        '/Applications/Tailscale.app/Contents/MacOS/Tailscale',
+      ]);
+      if (!tsBin) return;
       const tsEnv = { ...env, TAILSCALE_BE_CLI: '1', TERM: 'xterm-256color' };
       try {
         const [stRes, srvRes] = await Promise.all([
@@ -474,7 +484,7 @@ async function runSingleProbe(
       { text: vl.ok ? 'VictoriaLogs :9428' : 'VictoriaLogs 离线', state: vl.ok ? 'ok' : 'down' },
       { text: vectorOk ? 'Vector 采集中' : 'Vector 停止', state: vectorOk ? 'ok' : 'down' },
     ];
-    const hasCfTunnel = fs.existsSync(path.join(os.homedir(), '.config/macmini-monitor/cloudflared.env'));
+    const hasCfTunnel = fs.existsSync(path.join(CONFIG_DIR, 'cloudflared.env'));
     let cfOk = true;
     if (hasCfTunnel) {
       try {
@@ -572,13 +582,14 @@ class ProbeScheduler {
     this.running = true;
     try {
       const cfg = loadServicesConfig();
-      const ctx = await collectSharedBatch();
+      const ctx = await collectSharedBatch(cfg.services);
+      const localHost = getLocalHostName();
       const now = Date.now();
 
       const results = await Promise.all(
         cfg.services.map(async (def) => {
           const res = await runSingleProbe(def, ctx);
-          const hostId = def.host || 'mac-mini-m5pro';
+          const hostId = !def.host || def.host === 'local' ? localHost : def.host;
           db.prepare(`
             INSERT INTO service_checks (ts, host_id, service_id, status, latency_ms, summary, layers_json)
             VALUES (?, ?, ?, ?, ?, ?, ?)

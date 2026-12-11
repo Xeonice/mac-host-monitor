@@ -24,9 +24,9 @@ export const ServicesView: React.FC<ServicesViewProps> = ({
   const checkedStr = checkedAt ? new Date(checkedAt).toLocaleTimeString('zh-CN', { hour12: false }) : '—';
 
   const groups: Array<{ key: 'host' | 'k8s' | 'monitor'; title: string }> = [
-    { key: 'host', title: '宿主机核心服务（#1 – #5）' },
-    { key: 'k8s', title: 'Colima / Kubernetes 业务与端口转发（#9 – #13）' },
-    { key: 'monitor', title: '监控与日志底座（#14 · 独立自监控）' },
+    { key: 'host', title: '宿主机核心服务' },
+    { key: 'k8s', title: '容器 / Kubernetes 业务与端口转发' },
+    { key: 'monitor', title: '监控与日志底座（独立自监控）' },
   ];
 
   return (

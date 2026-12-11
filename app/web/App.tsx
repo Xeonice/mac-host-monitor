@@ -23,7 +23,7 @@ export const App: React.FC = () => {
   });
   const [tab, setTab] = useState<TabKey>(initTab);
   const [hosts, setHosts] = useState<HostSummary[]>([]);
-  const [selectedHost, setSelectedHost] = useState('mac-mini-m5pro');
+  const [selectedHost, setSelectedHost] = useState('');
   const [range, setRange] = useState<'1h' | '24h' | '7d' | '30d'>('1h');
   const [overview, setOverview] = useState<OverviewPayload | null>(null);
   const [services, setServices] = useState<ServiceStatus[]>([]);
@@ -50,14 +50,16 @@ export const App: React.FC = () => {
   useEffect(() => {
     void api.getHosts().then((r) => {
       setHosts(r.hosts);
-      if (r.hosts.length && !r.hosts.some((h) => h.name === selectedHost)) {
-        setSelectedHost(r.hosts[0].name);
+      const preferred = r.hosts.find((h) => h.isLocal) || r.hosts[0];
+      if (preferred) {
+        setSelectedHost((cur) => (cur && r.hosts.some((h) => h.name === cur) ? cur : preferred.name));
       }
     });
   }, []);
 
   // Live SSE stream for overview metrics
   useEffect(() => {
+    if (!selectedHost) return;
     void api.getOverview(selectedHost, range).then((ov) => {
       setOverview(ov);
       setServices(ov.services);
@@ -69,8 +71,8 @@ export const App: React.FC = () => {
       try {
         const parsed = JSON.parse((ev as MessageEvent).data) as OverviewPayload;
         setOverview(parsed);
+        setServices(parsed.services);
         if (parsed.services.length) {
-          setServices(parsed.services);
           setCheckedAt(parsed.services[0].checkedAt || Date.now());
         }
       } catch {
@@ -120,11 +122,21 @@ export const App: React.FC = () => {
           <div className="sb-section">已纳管主机</div>
           {(hosts.length
             ? hosts
-            : [{ id: 'local', name: 'mac-mini-m5pro', host: '127.0.0.1', port: '45876', status: 'up', isLocal: true, info: {} }]
+            : [
+                {
+                  id: 'local',
+                  name: overview?.host.name || 'local-host',
+                  host: '127.0.0.1',
+                  port: '45876',
+                  status: 'up',
+                  isLocal: true,
+                  info: {},
+                },
+              ]
           ).map((h) => (
             <button
               key={h.id}
-              className={`host-item ${selectedHost === h.name ? 'active' : ''}`}
+              className={`host-item ${(selectedHost || h.name) === h.name ? 'active' : ''}`}
               onClick={() => setSelectedHost(h.name)}
             >
               <div>
@@ -134,7 +146,7 @@ export const App: React.FC = () => {
                 </span>
                 <span className="host-sub">
                   {h.isLocal
-                    ? `${overview?.host.meta.chip || 'Apple M5 Pro'} · ${overview?.memory.totalGb || 64} GB`
+                    ? `${overview?.host.meta.chip || 'macOS'} · ${overview?.memory.totalGb || '—'} GB`
                     : `${h.host}:${h.port}`}
                 </span>
               </div>
