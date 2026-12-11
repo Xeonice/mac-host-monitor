@@ -790,6 +790,8 @@ export async function runAtomicUpdate(opts: RunAtomicUpdateOptions = {}): Promis
       }
       const buildEnv = {
         ...process.env,
+        COREPACK_ENABLE_STRICT: '0',
+        npm_config_manage_package_manager_versions: 'false',
         PATH: `${path.dirname(process.execPath)}:${path.dirname(pnpmBin)}:${getDefaultSearchPath()}`,
       };
 

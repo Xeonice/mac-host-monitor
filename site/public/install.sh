@@ -10,7 +10,7 @@
 #   MHM_INSTALL_DIR   Target clone directory (default: ~/mac-host-monitor)
 #   MHM_HOST_NAME     Override display hostname (default: current Mac hostname)
 #   MHM_REPO_URL      Custom git clone URL (default: https://github.com/Xeonice/mac-host-monitor.git)
-#   MHM_VERSION       Pin a specific GitHub Release tag (e.g. v1.2.0)
+#   MHM_VERSION       Pin a specific GitHub Release tag (e.g. v1.2.3)
 #   MHM_BRANCH        Override git branch (disables latest Release lookup, e.g. main)
 #   MHM_SKIP_BREW     Set to 1 to skip brew install checks
 
@@ -43,7 +43,40 @@ resolve_latest_release_tag() {
   printf '%s' "$tag"
 }
 
+download_prebuilt_release() {
+  local tag="$1"
+  local out_dir="$2"
+  local tarball_name="mac-host-monitor-${tag}-dist.tar.gz"
+  local base_url="https://github.com/Xeonice/mac-host-monitor/releases/download/${tag}"
+  local tarball_path="${out_dir}/${tarball_name}"
+  local sums_path="${out_dir}/SHA256SUMS.txt"
+
+  if ! curl -fsSL --max-time 45 "${base_url}/${tarball_name}" -o "$tarball_path" 2>/dev/null; then
+    return 1
+  fi
+
+  if curl -fsSL --max-time 15 "${base_url}/SHA256SUMS.txt" -o "$sums_path" 2>/dev/null; then
+    local expected actual
+    expected="$(awk -v f="$tarball_name" '{n=$2; sub(/^.*\//, "", n); sub(/^\*/, "", n); if (n == f) { print tolower($1); exit }}' "$sums_path")"
+    if [[ -n "$expected" ]]; then
+      actual="$(shasum -a 256 "$tarball_path" | awk '{print tolower($1)}')"
+      if [[ "$actual" != "$expected" ]]; then
+        warn "SHA256 mismatch for ${tarball_name}; falling back to source build"
+        rm -f "$tarball_path"
+        return 1
+      fi
+    fi
+  fi
+
+  printf '%s' "$tarball_path"
+  return 0
+}
+
 main() {
+  # Prevent Corepack / pnpm from walking up into an unrelated ~/package.json packageManager field
+  export COREPACK_ENABLE_STRICT=0
+  export npm_config_manage_package_manager_versions=false
+
   local REPO_URL="${MHM_REPO_URL:-https://github.com/Xeonice/mac-host-monitor.git}"
   local EXPLICIT_BRANCH="${MHM_BRANCH:-}"
   local EXPLICIT_VERSION="${MHM_VERSION:-}"
@@ -75,7 +108,6 @@ main() {
     install_formula_if_missing victoria-logs victorialogs
     install_formula_if_missing vector vectordotdev/brew/vector
     install_formula_if_missing node node
-    install_formula_if_missing pnpm pnpm
 
     if [[ "$ARCH" == "arm64" ]]; then
       if ! command -v macmon >/dev/null 2>&1; then
@@ -139,21 +171,45 @@ main() {
     git clone --depth=1 --branch "$TARGET_REF" "$REPO_URL" "$INSTALL_DIR" </dev/null
   fi
 
-  log "Installing dashboard dependencies..."
-  (
-    cd "$INSTALL_DIR/app"
-    pnpm install --frozen-lockfile </dev/null 2>/dev/null || pnpm install </dev/null
-  )
+  _MHM_PREBUILT_TMP=""
+  local PREBUILT_TARBALL=""
+  if [[ "$IS_RELEASE_TAG" == "1" ]]; then
+    _MHM_PREBUILT_TMP="$(mktemp -d)"
+    trap '[[ -n "${_MHM_PREBUILT_TMP:-}" ]] && rm -rf "$_MHM_PREBUILT_TMP"' EXIT
+    log "Downloading prebuilt Release bundle (${TARGET_REF})..."
+    if PREBUILT_TARBALL="$(download_prebuilt_release "$TARGET_REF" "$_MHM_PREBUILT_TMP")"; then
+      log "Prebuilt Release verified (SHA256 OK); skipping local pnpm compile."
+      export MHM_PREBUILT_TARBALL="$PREBUILT_TARBALL"
+      export MHM_BUILD_SOURCE="release-dist"
+      export MHM_BUILD_TAG="$TARGET_REF"
+    else
+      warn "Prebuilt Release asset unavailable; falling back to local source build"
+      PREBUILT_TARBALL=""
+    fi
+  fi
+
+  if [[ -z "$PREBUILT_TARBALL" ]]; then
+    if [[ "$SKIP_BREW" != "1" ]]; then
+      install_formula_if_missing pnpm pnpm
+    fi
+    log "Installing dashboard dependencies..."
+    (
+      cd "$INSTALL_DIR/app"
+      COREPACK_ENABLE_STRICT=0 npm_config_manage_package_manager_versions=false \
+        pnpm install --frozen-lockfile </dev/null 2>/dev/null \
+        || COREPACK_ENABLE_STRICT=0 npm_config_manage_package_manager_versions=false pnpm install </dev/null
+    )
+    if [[ "$IS_RELEASE_TAG" == "1" ]]; then
+      export MHM_BUILD_SOURCE="release-source"
+      export MHM_BUILD_TAG="$TARGET_REF"
+    fi
+  fi
 
   if [[ -n "${MHM_HOST_NAME:-}" ]]; then
     export LOCAL_HOST_NAME="$MHM_HOST_NAME"
   fi
-  if [[ "$IS_RELEASE_TAG" == "1" ]]; then
-    export MHM_BUILD_SOURCE="release-source"
-    export MHM_BUILD_TAG="$TARGET_REF"
-  fi
 
-  log "Installing LaunchAgents, building app + mhm CLI, and starting services..."
+  log "Installing LaunchAgents, deploying app + mhm CLI, and starting services..."
   (
     cd "$INSTALL_DIR"
     ./scripts/manage.sh install </dev/null

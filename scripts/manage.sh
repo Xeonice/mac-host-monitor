@@ -613,26 +613,67 @@ PY
 }
 
 build_and_stage_app() {
-  echo ">>> 构建一体化监控前端、服务端与 mhm CLI..."
-  (cd "$REPO_DIR/app" && pnpm run build)
-
-  local pkg_ver commit_sha built_at build_src build_tag
-  pkg_ver="$("$NODE_BIN_RESOLVED" -p "require('$REPO_DIR/app/package.json').version" 2>/dev/null || echo "1.2.0")"
-  commit_sha="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo "local")"
-  built_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-  build_src="${MHM_BUILD_SOURCE:-local-build}"
-  build_tag="${MHM_BUILD_TAG:-v${pkg_ver}}"
-
   local next_dir="$DATA_ROOT/app.next"
   local prev_dir="$DATA_ROOT/app.prev"
   local prev_old="$DATA_ROOT/app.prev.old"
+  local pkg_ver commit_sha built_at build_src build_tag
 
   rm -rf "$next_dir" "$prev_old"
   mkdir -p "$next_dir"
-  cp "$REPO_DIR/app/dist/server.mjs" "$next_dir/server.mjs"
-  cp "$REPO_DIR/app/dist/mhm.mjs" "$next_dir/mhm.mjs"
-  cp -R "$REPO_DIR/app/dist/web" "$next_dir/web"
-  cat > "$next_dir/build-meta.json" <<EOF
+
+  if [[ -n "${MHM_PREBUILT_TARBALL:-}" && -f "${MHM_PREBUILT_TARBALL}" ]]; then
+    echo ">>> 使用官方预构建 Release 产物（免本地编译）..."
+    local extract_tmp
+    extract_tmp="$(mktemp -d)"
+    tar -xzf "$MHM_PREBUILT_TARBALL" -C "$extract_tmp"
+    local pkg_root
+    pkg_root="$(find "$extract_tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    [[ -z "$pkg_root" ]] && pkg_root="$extract_tmp"
+
+    if [[ ! -f "$pkg_root/server.mjs" || ! -f "$pkg_root/mhm.mjs" || ! -f "$pkg_root/web/index.html" ]]; then
+      rm -rf "$extract_tmp"
+      echo "预构建包缺少必要运行文件（server.mjs / mhm.mjs / web/index.html）" >&2
+      exit 1
+    fi
+
+    cp "$pkg_root/server.mjs" "$next_dir/server.mjs"
+    cp "$pkg_root/mhm.mjs" "$next_dir/mhm.mjs"
+    cp -R "$pkg_root/web" "$next_dir/web"
+    if [[ -f "$pkg_root/build-meta.json" ]]; then
+      cp "$pkg_root/build-meta.json" "$next_dir/build-meta.json"
+    else
+      pkg_ver="$("$NODE_BIN_RESOLVED" -p "require('$REPO_DIR/app/package.json').version" 2>/dev/null || echo "1.2.3")"
+      built_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+      cat > "$next_dir/build-meta.json" <<EOF
+{
+  "version": "${pkg_ver}",
+  "tag": "${MHM_BUILD_TAG:-v${pkg_ver}}",
+  "commit": "release",
+  "builtAt": "${built_at}",
+  "source": "release-dist"
+}
+EOF
+    fi
+    pkg_ver="$("$NODE_BIN_RESOLVED" -p "require('$next_dir/build-meta.json').version" 2>/dev/null || echo "release")"
+    commit_sha="$("$NODE_BIN_RESOLVED" -p "require('$next_dir/build-meta.json').commit" 2>/dev/null || echo "release")"
+    rm -rf "$extract_tmp"
+  else
+    echo ">>> 构建一体化监控前端、服务端与 mhm CLI..."
+    (
+      cd "$REPO_DIR/app"
+      COREPACK_ENABLE_STRICT=0 npm_config_manage_package_manager_versions=false pnpm run build
+    )
+
+    pkg_ver="$("$NODE_BIN_RESOLVED" -p "require('$REPO_DIR/app/package.json').version" 2>/dev/null || echo "1.2.3")"
+    commit_sha="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo "local")"
+    built_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+    build_src="${MHM_BUILD_SOURCE:-local-build}"
+    build_tag="${MHM_BUILD_TAG:-v${pkg_ver}}"
+
+    cp "$REPO_DIR/app/dist/server.mjs" "$next_dir/server.mjs"
+    cp "$REPO_DIR/app/dist/mhm.mjs" "$next_dir/mhm.mjs"
+    cp -R "$REPO_DIR/app/dist/web" "$next_dir/web"
+    cat > "$next_dir/build-meta.json" <<EOF
 {
   "version": "${pkg_ver}",
   "tag": "${build_tag}",
@@ -641,6 +682,7 @@ build_and_stage_app() {
   "source": "${build_src}"
 }
 EOF
+  fi
 
   if [[ -d "$prev_dir" ]]; then
     mv "$prev_dir" "$prev_old"
