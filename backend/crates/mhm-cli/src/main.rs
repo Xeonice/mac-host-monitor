@@ -4,27 +4,28 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 use mhm_core::alerts::{
-    dispatch_notification, get_alert_channels_status, AlertEngine, DispatchNotificationOpts,
+    dispatch_notification, get_alert_channels_status, DispatchNotificationOpts,
 };
-use mhm_core::beszel::{get_beszel_containers, get_local_host_name, list_beszel_hosts};
+use mhm_core::beszel::get_local_host_name;
 use mhm_core::config::{expand_home, AppConfig};
 use mhm_core::discovery::{discover_local_services, get_node_onboarding_info};
-use mhm_core::fleet::{query_hub_internal, NodeRegistry};
 use mhm_core::logs::{list_log_hosts, list_log_services, query_logs, LogQueryParams};
+use mhm_core::mcp::run_mcp_stdio_server;
 use mhm_core::models::AlertRulePatch;
 use mhm_core::node_agent::{join_hub, leave_hub, run_node_agent, JoinHubOpts};
+use mhm_core::ops::{
+    add_log_source, get_host_metrics, get_managed_hosts, get_services_overview, list_log_sources,
+    list_workloads, remove_log_source, run_doctor, triage_incident, OpsContext,
+};
 use mhm_core::probes::{
-    delete_dropin_service, format_service_overview_item, load_services_config,
-    normalize_service_range, probe_all_read_only, sanitize_id, save_dropin_service,
-    test_service_definition, AtomicCheckDef, JsonAssertion, ProbeScheduler, ServiceDef,
+    delete_dropin_service, load_services_config, normalize_service_range, sanitize_id,
+    save_dropin_service, test_service_definition, AtomicCheckDef, JsonAssertion, ServiceDef,
 };
 use mhm_core::store::MonitorStore;
-use mhm_core::telemetry::{sample_all_host_processes, sample_docker_containers, LocalCollector};
-use mhm_core::updater::{
-    check_for_updates, run_atomic_update, ReleaseWatcher, RunAtomicUpdateOptions,
-};
+use mhm_core::telemetry::LocalCollector;
+use mhm_core::updater::{check_for_updates, run_atomic_update, RunAtomicUpdateOptions};
 use mhm_core::version::get_build_meta;
-use mhm_server::{run_server, AppState, ServerOptions};
+use mhm_server::{run_server, ServerOptions};
 
 #[derive(Parser)]
 #[command(name = "mhm", about = "Mac Host Monitor CLI & Server (Rust)")]
@@ -135,6 +136,30 @@ enum Commands {
         #[command(subcommand)]
         action: AlertsAction,
     },
+    /// Inspect installation health, endpoints, LaunchAgents, and paired nodes
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
+    /// One-shot incident triage bundle (hardware, workloads, services, ERROR logs, alerts)
+    Triage {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long, default_value = "1h")]
+        since: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage custom Vector drop-in log sources under vector.d/
+    #[command(name = "log-source")]
+    LogSource {
+        #[command(subcommand)]
+        action: Option<LogSourceAction>,
+    },
+    /// Run the local MCP server over stdio JSON-RPC 2.0
+    Mcp,
     /// Pair this Mac as a lightweight outbound-only sub-node to a Hub
     Join {
         #[arg(long)]
@@ -270,6 +295,35 @@ enum ServiceAction {
     #[command(alias = "rm", alias = "delete")]
     Remove {
         id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum LogSourceAction {
+    /// List Vector drop-in log sources and active indexed services
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or update a custom log file glob source under vector.d/
+    Add {
+        #[arg(long)]
+        service: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        no_reload: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a custom CLI/MCP-managed log source from vector.d/
+    #[command(alias = "rm")]
+    Remove {
+        service: String,
+        #[arg(long)]
+        no_reload: bool,
         #[arg(long)]
         json: bool,
     },
@@ -516,14 +570,26 @@ fn parse_cors_origins() -> Vec<String> {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
 
+    if let Err(err) = run_cli().await {
+        if std::env::args().any(|a| a == "--json") {
+            println!("{}", json!({ "ok": false, "error": err.to_string() }));
+        } else {
+            eprintln!("Error: {err}");
+        }
+        std::process::exit(1);
+    }
+}
+
+async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     let cfg = AppConfig::from_env();
 
@@ -571,46 +637,54 @@ async fn main() -> Result<()> {
             json: as_json,
         } => {
             let store = MonitorStore::open(&cfg.data_dir)?;
-            let collector = LocalCollector::new();
-            let boot_meta = get_build_meta(&cfg.data_dir);
-            let release_watcher = ReleaseWatcher::new(&cfg.data_dir, &boot_meta);
-            let state = AppState {
-                boot_meta,
-                collector,
-                probes: ProbeScheduler::new(),
-                alerts: AlertEngine::new(),
-                fleet: NodeRegistry::new(),
-                release_watcher,
-                config: cfg,
-                store,
-                http: reqwest::Client::new(),
-                auth: Default::default(),
-                started_at: std::time::Instant::now(),
-                web_dir: PathBuf::from("frontend/dist"),
-                port: 8095,
-                gateway_enabled: true,
-                gateway_port: 8096,
-            };
-            let mut ov = state
-                .build_overview(host.as_deref(), Some(range.as_str()))
-                .await;
-            if !series {
-                if let Some(obj) = ov.as_object_mut() {
-                    obj.remove("history");
-                }
-            }
+            let ctx = OpsContext::standalone(cfg, store);
+            let norm_range = normalize_service_range(Some(range.as_str()));
+            let data = get_host_metrics(&ctx, host.as_deref(), norm_range, series).await;
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&ov)?);
+                println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
+                let c = &data["current"];
+                let load_str = c["loadAvg"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|v| format!("{}", v.as_f64().unwrap_or(0.0)))
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    })
+                    .unwrap_or_default();
                 println!(
-                    "Host: {} ({})  CPU: {}%  Mem: {}/{} GB ({}%)  Disk: {}%",
-                    ov["host"]["name"].as_str().unwrap_or(""),
-                    range,
-                    ov["cpu"]["pct"].as_f64().unwrap_or(0.0),
-                    ov["memory"]["usedGb"].as_f64().unwrap_or(0.0),
-                    ov["memory"]["totalGb"].as_f64().unwrap_or(0.0),
-                    ov["memory"]["pct"].as_f64().unwrap_or(0.0),
-                    ov["disk"]["pct"].as_f64().unwrap_or(0.0),
+                    "Host: {} ({} cores, status={})",
+                    data["host"]["name"].as_str().unwrap_or(""),
+                    data["host"]["cores"].as_i64().unwrap_or(0),
+                    data["host"]["status"].as_str().unwrap_or(""),
+                );
+                println!(
+                    "  CPU:     {}%  (Load: {load_str})  [{norm_range} avg={}% peak={}%]",
+                    c["cpuPct"].as_f64().unwrap_or(0.0),
+                    data["trend"]["avgCpuPct"].as_f64().unwrap_or(0.0),
+                    data["trend"]["peakCpuPct"].as_f64().unwrap_or(0.0),
+                );
+                println!(
+                    "  Memory:  {}/{} GB ({}%)  Swap: {}/{} GB",
+                    c["memory"]["usedGb"].as_f64().unwrap_or(0.0),
+                    c["memory"]["totalGb"].as_f64().unwrap_or(0.0),
+                    c["memory"]["usedPct"].as_f64().unwrap_or(0.0),
+                    c["memory"]["swapUsedGb"].as_f64().unwrap_or(0.0),
+                    c["memory"]["swapTotalGb"].as_f64().unwrap_or(0.0),
+                );
+                println!(
+                    "  Disk/IO: {}/{} GB ({}%) · R {} MB/s / W {} MB/s",
+                    c["disk"]["usedGb"].as_f64().unwrap_or(0.0),
+                    c["disk"]["totalGb"].as_f64().unwrap_or(0.0),
+                    c["disk"]["usedPct"].as_f64().unwrap_or(0.0),
+                    c["disk"]["readMBs"].as_f64().unwrap_or(0.0),
+                    c["disk"]["writeMBs"].as_f64().unwrap_or(0.0),
+                );
+                println!(
+                    "  Network: ↓ {} MB/s · ↑ {} MB/s",
+                    c["network"]["inMBs"].as_f64().unwrap_or(0.0),
+                    c["network"]["outMBs"].as_f64().unwrap_or(0.0),
                 );
             }
         }
@@ -622,124 +696,49 @@ async fn main() -> Result<()> {
             limit,
             json: as_json,
         } => {
-            let lim = limit.clamp(1, 50);
-            let q = query.unwrap_or_default().trim().to_lowercase();
-            let sort_by = if sort == "memory" { "memory" } else { "cpu" };
-            let beszel_hosts = list_beszel_hosts(&cfg);
-            let target = host
-                .as_deref()
-                .and_then(|hp| beszel_hosts.iter().find(|h| h.name == hp || h.id == hp))
-                .or_else(|| beszel_hosts.iter().find(|h| h.is_local))
-                .or_else(|| beszel_hosts.first());
-            let target_name = target
-                .map(|h| h.name.clone())
-                .unwrap_or_else(|| get_local_host_name(&cfg));
-            let is_local = target.map(|h| h.is_local).unwrap_or(true);
-
-            let mut containers: Vec<Value> = if kind == "all" || kind == "containers" {
-                let b_ctrs = target
-                    .map(|h| get_beszel_containers(&cfg, &h.id))
-                    .unwrap_or_default();
-                if !b_ctrs.is_empty() {
-                    b_ctrs
-                        .into_iter()
-                        .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
-                        .collect()
-                } else if is_local {
-                    sample_docker_containers()
-                        .await
-                        .into_iter()
-                        .map(|c| serde_json::to_value(c).unwrap_or(Value::Null))
-                        .collect()
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
-
-            let mut processes = if (kind == "all" || kind == "processes") && is_local {
-                sample_all_host_processes().await
-            } else {
-                Vec::new()
-            };
-
-            if !q.is_empty() {
-                containers.retain(|c| {
-                    let name = c["name"].as_str().unwrap_or("").to_lowercase();
-                    let img = c["image"].as_str().unwrap_or("").to_lowercase();
-                    name.contains(&q) || img.contains(&q)
-                });
-                processes.retain(|p| {
-                    p.name.to_lowercase().contains(&q)
-                        || p.args.to_lowercase().contains(&q)
-                        || p.pid.to_string() == q
-                });
-            }
-
-            let containers_total = containers.len();
-            let processes_total = processes.len();
-
-            containers.sort_by(|a, b| {
-                let (ka, kb) = if sort_by == "memory" {
-                    (
-                        a["memory"].as_f64().unwrap_or(0.0),
-                        b["memory"].as_f64().unwrap_or(0.0),
-                    )
-                } else {
-                    (
-                        a["cpu"].as_f64().unwrap_or(0.0),
-                        b["cpu"].as_f64().unwrap_or(0.0),
-                    )
-                };
-                kb.partial_cmp(&ka).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            containers.truncate(lim);
-
-            processes.sort_by(|a, b| {
-                if sort_by == "memory" {
-                    b.rss_mb
-                        .partial_cmp(&a.rss_mb)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| {
-                            b.cpu
-                                .partial_cmp(&a.cpu)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                } else {
-                    b.cpu
-                        .partial_cmp(&a.cpu)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| {
-                            b.rss_mb
-                                .partial_cmp(&a.rss_mb)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                }
-            });
-            processes.truncate(lim);
-
+            let store = MonitorStore::open(&cfg.data_dir)?;
+            let ctx = OpsContext::standalone(cfg, store);
+            let data =
+                list_workloads(&ctx, host.as_deref(), &kind, &sort, query.as_deref(), limit).await;
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "host": target_name,
-                        "sortBy": sort_by,
-                        "containersTotal": containers_total,
-                        "containers": containers,
-                        "processesTotal": processes_total,
-                        "processes": processes,
-                    }))?
-                );
+                println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
                 println!(
-                    "Host: {target_name} (sort={sort_by})  containers={containers_total}  processes={processes_total}"
+                    "Host: {} (sorted by {})",
+                    data["host"].as_str().unwrap_or(""),
+                    data["sortBy"].as_str().unwrap_or("cpu"),
                 );
-                for p in processes {
+                if let Some(ctrs) = data["containers"].as_array() {
                     println!(
-                        "  PID {:>6}  CPU {:>5.1}%  RSS {:>7.1} MB  {}",
-                        p.pid, p.cpu, p.rss_mb, p.name
+                        "Containers ({}/{}):",
+                        ctrs.len(),
+                        data["containersTotal"].as_u64().unwrap_or(0)
                     );
+                    for c in ctrs {
+                        println!(
+                            "  {:>6.1}% CPU  {:>7.1} MB  {} ({})",
+                            c["cpuPct"].as_f64().unwrap_or(0.0),
+                            c["memoryMb"].as_f64().unwrap_or(0.0),
+                            c["name"].as_str().unwrap_or(""),
+                            c["status"].as_str().unwrap_or(""),
+                        );
+                    }
+                }
+                if let Some(procs) = data["processes"].as_array() {
+                    println!(
+                        "Host Processes ({}/{}):",
+                        procs.len(),
+                        data["processesTotal"].as_u64().unwrap_or(0)
+                    );
+                    for p in procs {
+                        println!(
+                            "  PID {:>6}  {:>5.1}% CPU  {:>7.1} MB  {}",
+                            p["pid"].as_i64().unwrap_or(0),
+                            p["cpu"].as_f64().unwrap_or(0.0),
+                            p["rssMb"].as_f64().unwrap_or(0.0),
+                            p["name"].as_str().unwrap_or(""),
+                        );
+                    }
                 }
             }
         }
@@ -749,99 +748,48 @@ async fn main() -> Result<()> {
             incidents_only,
             json: as_json,
         } => {
-            let norm_range = normalize_service_range(Some(range.as_str()));
             let store = MonitorStore::open(&cfg.data_dir)?;
-            let http = reqwest::Client::new();
-            let snaps = probe_all_read_only(&http, &cfg, &store).await;
-            let host_q = host.as_deref().unwrap_or("").trim();
-            let filtered = if !host_q.is_empty() && !host_q.eq_ignore_ascii_case("all") {
-                snaps
-                    .into_iter()
-                    .filter(|s| s.host == host_q)
-                    .collect::<Vec<_>>()
-            } else {
-                snaps
-            };
-            let detailed: Vec<Value> = filtered
-                .iter()
-                .map(|s| format_service_overview_item(&store, s, norm_range))
-                .collect();
-            let total = detailed.len();
-            let up = detailed
-                .iter()
-                .filter(|d| d["status"].as_str() == Some("up"))
-                .count();
-            let warn = detailed
-                .iter()
-                .filter(|d| d["status"].as_str() == Some("warn"))
-                .count();
-            let down = detailed
-                .iter()
-                .filter(|d| d["status"].as_str() == Some("down"))
-                .count();
-            let with_incidents = detailed
-                .iter()
-                .filter(|d| {
-                    d["incidents"]
-                        .as_array()
-                        .map(|a| !a.is_empty())
-                        .unwrap_or(false)
-                })
-                .count();
-            let out_services: Vec<Value> = if incidents_only {
-                detailed
-                    .into_iter()
-                    .filter(|d| {
-                        d["status"].as_str() != Some("up")
-                            || d["incidents"]
-                                .as_array()
-                                .map(|a| !a.is_empty())
-                                .unwrap_or(false)
-                    })
-                    .collect()
-            } else {
-                detailed
-            };
+            let ctx = OpsContext::standalone(cfg, store);
+            let norm_range = normalize_service_range(Some(range.as_str()));
+            let data =
+                get_services_overview(&ctx, host.as_deref(), norm_range, incidents_only, false)
+                    .await;
+            let down = data["summary"]["down"].as_u64().unwrap_or(0);
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "range": norm_range,
-                        "summary": {
-                            "total": total,
-                            "up": up,
-                            "warn": warn,
-                            "down": down,
-                            "withIncidentsInRange": with_incidents,
-                        },
-                        "services": out_services,
-                    }))?
-                );
+                println!("{}", serde_json::to_string_pretty(&data)?);
             } else {
+                let sm = &data["summary"];
                 println!(
-                    "Services ({norm_range}): {up}/{total} UP (warn={warn}, down={down}, withIncidents={with_incidents})"
+                    "Services ({norm_range}): {}/{} UP (warn={}, down={}, withIncidents={})",
+                    sm["up"].as_u64().unwrap_or(0),
+                    sm["total"].as_u64().unwrap_or(0),
+                    sm["warn"].as_u64().unwrap_or(0),
+                    down,
+                    sm["withIncidentsInRange"].as_u64().unwrap_or(0),
                 );
-                for s in &out_services {
-                    let st = s["status"].as_str().unwrap_or("warn");
-                    let icon = match st {
-                        "up" => "OK  ",
-                        "warn" => "WARN",
-                        _ => "DOWN",
-                    };
-                    let inc_len = s["incidents"].as_array().map(|a| a.len()).unwrap_or(0);
-                    let inc_note = if inc_len > 0 {
-                        format!(" ({inc_len} incident window(s))")
-                    } else {
-                        String::new()
-                    };
-                    println!(
-                        "  [{icon}] {} ({}, {}) — {} · {norm_range} {}%{inc_note}",
-                        s["name"].as_str().unwrap_or(""),
-                        s["id"].as_str().unwrap_or(""),
-                        s["source"].as_str().unwrap_or(""),
-                        s["summary"].as_str().unwrap_or(""),
-                        s["uptimePct"].as_f64().unwrap_or(100.0),
-                    );
+                if let Some(svcs) = data["services"].as_array() {
+                    for s in svcs {
+                        let st = s["status"].as_str().unwrap_or("warn");
+                        let icon = match st {
+                            "up" => "OK  ",
+                            "warn" => "WARN",
+                            _ => "DOWN",
+                        };
+                        let inc_len = s["incidents"].as_array().map(|a| a.len()).unwrap_or(0);
+                        let inc_note = if inc_len > 0 {
+                            format!(" ({inc_len} incident window(s))")
+                        } else {
+                            String::new()
+                        };
+                        println!(
+                            "  [{icon}] {} ({}, {}) — {} · {norm_range} {}%{inc_note}",
+                            s["name"].as_str().unwrap_or(""),
+                            s["id"].as_str().unwrap_or(""),
+                            s["source"].as_str().unwrap_or(""),
+                            s["summary"].as_str().unwrap_or(""),
+                            s["uptimePct"].as_f64().unwrap_or(100.0),
+                        );
+                    }
                 }
             }
             if down > 0 {
@@ -860,6 +808,7 @@ async fn main() -> Result<()> {
                 .collect();
             let blob = serde_json::to_string(&defs).unwrap_or_default();
             let mut result = discover_local_services(&blob).await;
+            let mut total = 0usize;
             if let Some(arr) = result.get_mut("candidates").and_then(|v| v.as_array_mut()) {
                 if let Some(k) = kind.as_deref() {
                     arr.retain(|item| item["kind"].as_str() == Some(k));
@@ -867,7 +816,9 @@ async fn main() -> Result<()> {
                 if unmonitored_only {
                     arr.retain(|item| item["alreadyMonitored"].as_bool() != Some(true));
                 }
+                total = arr.len();
             }
+            result["total"] = json!(total);
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else if let Some(arr) = result["candidates"].as_array() {
@@ -1364,6 +1315,178 @@ async fn main() -> Result<()> {
                 .build()?;
             run_node_agent(http, cfg, store).await?;
         }
+        Commands::Doctor { json: as_json } => {
+            let store = MonitorStore::open(&cfg.data_dir)?;
+            let ctx = OpsContext::standalone(cfg, store);
+            let report = run_doctor(&ctx).await;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Host: {} ({})  Role: {}  Version: v{}  Status: {}",
+                    report["host"].as_str().unwrap_or(""),
+                    report["platform"].as_str().unwrap_or(""),
+                    report["role"].as_str().unwrap_or("hub"),
+                    report["version"]["version"].as_str().unwrap_or(""),
+                    if report["ok"].as_bool() == Some(true) {
+                        "OK"
+                    } else {
+                        "ISSUES FOUND"
+                    }
+                );
+                if let Some(issues) = report["issues"].as_array() {
+                    for i in issues {
+                        if let Some(s) = i.as_str() {
+                            println!("  - {s}");
+                        }
+                    }
+                }
+            }
+            if report["ok"].as_bool() != Some(true) {
+                std::process::exit(1);
+            }
+        }
+        Commands::Triage {
+            host,
+            service,
+            since,
+            json: as_json,
+        } => {
+            let store = MonitorStore::open(&cfg.data_dir)?;
+            let ctx = OpsContext::standalone(cfg, store);
+            let data =
+                triage_incident(&ctx, host.as_deref(), service.as_deref(), &since, false).await;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                println!(
+                    "Triage Report — {} (last {since})",
+                    data["host"].as_str().unwrap_or("")
+                );
+                if let Some(findings) = data["findings"].as_array() {
+                    println!("Findings:");
+                    for f in findings {
+                        if let Some(s) = f.as_str() {
+                            println!("  - {s}");
+                        }
+                    }
+                }
+                println!(
+                    "Hardware: CPU {}% · Mem {}% · Peak {}°C · Disk {}%",
+                    data["hardware"]["current"]["cpuPct"]
+                        .as_f64()
+                        .unwrap_or(0.0),
+                    data["hardware"]["current"]["memory"]["usedPct"]
+                        .as_f64()
+                        .unwrap_or(0.0),
+                    data["hardware"]["current"]["thermal"]["maxTempC"]
+                        .as_f64()
+                        .unwrap_or(0.0),
+                    data["hardware"]["current"]["disk"]["usedPct"]
+                        .as_f64()
+                        .unwrap_or(0.0),
+                );
+                println!(
+                    "Services: {}/{} UP · Error Logs ({}): {}",
+                    data["servicesSummary"]["up"].as_u64().unwrap_or(0),
+                    data["servicesSummary"]["total"].as_u64().unwrap_or(0),
+                    data["recentErrorLogs"]["serviceFilter"]
+                        .as_str()
+                        .unwrap_or("all"),
+                    data["recentErrorLogs"]["count"].as_u64().unwrap_or(0),
+                );
+            }
+        }
+        Commands::LogSource { action } => {
+            match action.unwrap_or(LogSourceAction::List { json: false }) {
+                LogSourceAction::List { json: as_json } => {
+                    let dropins = list_log_sources(&cfg);
+                    let http = reqwest::Client::new();
+                    let store = MonitorStore::open(&cfg.data_dir)?;
+                    let ctx = OpsContext::standalone(cfg.clone(), store);
+                    let known: Vec<String> = get_managed_hosts(&ctx)
+                        .await
+                        .into_iter()
+                        .map(|h| h.name)
+                        .collect();
+                    let (active_services, hosts) = tokio::join!(
+                        list_log_services(&http, &cfg, "24h", None),
+                        list_log_hosts(&http, &cfg, "24h", &known)
+                    );
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "dropins": dropins,
+                                "activeServices": active_services,
+                                "hosts": hosts,
+                            }))?
+                        );
+                    } else {
+                        println!("Vector drop-ins ({}):", dropins.len());
+                        for d in &dropins {
+                            let paths = d["paths"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                                .unwrap_or_default();
+                            println!("  - {}: {paths}", d["file"].as_str().unwrap_or(""));
+                        }
+                        println!("Active log services (24h): {}", active_services.len());
+                    }
+                }
+                LogSourceAction::Add {
+                    service,
+                    path,
+                    no_reload,
+                    json: as_json,
+                } => {
+                    let res = add_log_source(&cfg, &service, &path, !no_reload).await?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else {
+                        println!(
+                            "[OK] 已添加日志源 {} -> {} ({}, vector reloaded={})",
+                            res["service"].as_str().unwrap_or(""),
+                            res["path"].as_str().unwrap_or(""),
+                            res["file"].as_str().unwrap_or(""),
+                            res["reloaded"].as_bool().unwrap_or(false),
+                        );
+                    }
+                }
+                LogSourceAction::Remove {
+                    service,
+                    no_reload,
+                    json: as_json,
+                } => {
+                    let res = remove_log_source(&cfg, &service, !no_reload).await?;
+                    let deleted = res["deleted"].as_bool().unwrap_or(false);
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else if deleted {
+                        println!(
+                            "[OK] 已移除日志源 {} (vector reloaded={})",
+                            res["file"].as_str().unwrap_or(""),
+                            res["reloaded"].as_bool().unwrap_or(false),
+                        );
+                    } else {
+                        eprintln!("未找到日志源：{service}");
+                    }
+                    if !deleted {
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        Commands::Mcp => {
+            let store = MonitorStore::open(&cfg.data_dir)?;
+            let ctx = OpsContext::standalone(cfg, store);
+            run_mcp_stdio_server(ctx).await?;
+        }
         Commands::Nodes { json: as_json } => {
             if let Some(node) = cfg.load_node_config() {
                 let payload = json!({
@@ -1383,51 +1506,31 @@ async fn main() -> Result<()> {
                     );
                 }
             } else {
-                let http = reqwest::Client::new();
-                let hosts =
-                    match query_hub_internal(&cfg, &http, "/api/internal/nodes", "GET", None, 4000)
-                        .await
-                    {
-                        Ok(Some(v)) => v
-                            .get("hosts")
-                            .and_then(|h| h.as_array())
-                            .cloned()
-                            .unwrap_or_default(),
-                        _ => {
-                            let store = MonitorStore::open(&cfg.data_dir)?;
-                            let collector = LocalCollector::new();
-                            let fleet = NodeRegistry::new();
-                            let boot_meta = get_build_meta(&cfg.data_dir);
-                            let list = fleet
-                                .list_managed_hosts(&cfg, &store, &collector, &boot_meta)
-                                .await;
-                            list.into_iter()
-                                .map(|h| serde_json::to_value(h).unwrap_or(Value::Null))
-                                .collect()
-                        }
-                    };
+                let store = MonitorStore::open(&cfg.data_dir)?;
+                let ctx = OpsContext::standalone(cfg, store);
+                let hosts = get_managed_hosts(&ctx).await;
                 if as_json {
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&json!({
                             "role": "hub",
+                            "total": hosts.len(),
                             "hosts": hosts,
                         }))?
                     );
                 } else {
                     println!("Managed Nodes ({}):", hosts.len());
                     for h in &hosts {
-                        let status = h["status"].as_str().unwrap_or("off").to_uppercase();
-                        let role = h["role"].as_str().unwrap_or("host");
-                        let name = h["name"].as_str().unwrap_or("");
-                        let ver = h["agentVersion"].as_str().unwrap_or("");
-                        let cpu = h["cpuPct"]
-                            .as_f64()
+                        let status = h.status.to_uppercase();
+                        let role = h.role.as_deref().unwrap_or("host");
+                        let ver = h.agent_version.as_deref().unwrap_or("");
+                        let cpu = h
+                            .cpu_pct
                             .map(|c| format!("{c:.1}%"))
                             .unwrap_or_else(|| "-".to_string());
                         println!(
                             "  [{status:<3}] {:<24} ({role:<6})  CPU={cpu:<6}  {ver}",
-                            name
+                            h.name
                         );
                     }
                 }
@@ -1481,6 +1584,10 @@ async fn main() -> Result<()> {
                     },
                 )
                 .await?;
+                if run_job {
+                    println!("{}", serde_json::to_string(&st)?);
+                    return Ok(());
+                }
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&st)?);
                 } else {
@@ -1498,8 +1605,10 @@ async fn main() -> Result<()> {
         }
         Commands::Onboarding { json: as_json } => {
             let collector = LocalCollector::new();
+            collector.refresh_meta().await;
             let snap = collector.snapshot().await;
-            let info = get_node_onboarding_info(&cfg, &snap.meta).await;
+            let mut info = get_node_onboarding_info(&cfg, &snap.meta).await;
+            info["vectorDDir"] = json!(cfg.config_dir.join("vector.d").to_string_lossy());
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&info)?);
             } else {

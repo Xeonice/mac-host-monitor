@@ -895,7 +895,7 @@ impl LocalCollector {
         });
     }
 
-    async fn refresh_meta(&self) {
+    pub async fn refresh_meta(&self) {
         let ts_bin = find_executable(&[
             "/opt/homebrew/bin/tailscale",
             "/usr/local/bin/tailscale",
@@ -1055,6 +1055,37 @@ impl LocalCollector {
         list.truncate(6);
         list
     }
+}
+
+pub async fn sample_one_shot_basics() -> (NativeDiskStats, MemoryBreakdown, [f64; 3], u64) {
+    let (df_out, vm_out, load_out, boot_out) = tokio::join!(
+        run_cmd_stdout("df", &["-k", "/"], 2500),
+        run_cmd_stdout("vm_stat", &[], 2500),
+        run_cmd_stdout("sysctl", &["-n", "vm.loadavg"], 2000),
+        run_cmd_stdout("sysctl", &["-n", "kern.boottime"], 2000),
+    );
+    let disk = df_out
+        .as_deref()
+        .and_then(parse_df_root_output)
+        .unwrap_or_default();
+    let mem = vm_out
+        .as_deref()
+        .and_then(parse_vm_stat_output)
+        .unwrap_or_default();
+    let load = load_out
+        .as_deref()
+        .map(parse_sysctl_loadavg)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let uptime_sec = boot_out
+        .as_deref()
+        .and_then(|s| s.split("sec = ").nth(1))
+        .and_then(|rest| {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<i64>().ok()
+        })
+        .map(|boot_sec| (Utc::now().timestamp() - boot_sec).max(0) as u64)
+        .unwrap_or(0);
+    (disk, mem, load, uptime_sec)
 }
 
 async fn detect_lan_ip() -> String {

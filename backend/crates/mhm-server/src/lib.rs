@@ -15,7 +15,7 @@ use axum::{
 };
 use chrono::Utc;
 use flate2::read::GzDecoder;
-use futures_util::StreamExt;
+use futures_util::{future::join_all, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -24,6 +24,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
+use subtle::ConstantTimeEq;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tower_http::{
     cors::{AllowOrigin, Any, CorsLayer},
@@ -38,7 +39,7 @@ use mhm_core::beszel::{
     get_beszel_containers, get_beszel_history, get_beszel_latest_stats, get_local_host_name,
     list_beszel_hosts,
 };
-use mhm_core::config::AppConfig;
+use mhm_core::config::{AppConfig, McpHttpConfig};
 use mhm_core::discovery::{discover_local_services, get_node_onboarding_info};
 use mhm_core::fleet::{
     ensure_hub_local_token, verify_hub_local_token, CompletePairingInput, NodeRegistry,
@@ -48,7 +49,9 @@ use mhm_core::logs::{
     get_victoria_logs_tail_url, list_log_hosts, list_log_services, normalize_level,
     normalize_log_host, query_logs, LogQueryParams,
 };
+use mhm_core::mcp::{process_jsonrpc_message, McpScope};
 use mhm_core::models::{AlertRulePatch, HealthPayload, HostSummary, LogEntry};
+use mhm_core::ops::OpsContext;
 use mhm_core::probes::{
     delete_dropin_service, normalize_service_range, save_dropin_service, test_service_definition,
     ProbeScheduler, ServiceDef,
@@ -905,6 +908,12 @@ pub fn build_management_router(state: AppState, cors_origins: &[String]) -> Rout
         .route("/api/alerts", get(alerts_handler))
         .route("/api/alerts/rules/{id}", patch(alerts_rule_patch_handler))
         .route("/api/alerts/test", post(alerts_test_handler))
+        .route(
+            "/mcp",
+            post(mcp_post_handler)
+                .get(mcp_get_handler)
+                .delete(mcp_delete_handler),
+        )
         .route(
             "/vmui",
             get(|| async { Redirect::temporary("/select/vmui/") }),
@@ -2537,6 +2546,131 @@ async fn logs_tail_handler(
     )
 }
 
+fn safe_token_equal(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+fn authenticate_mcp_bearer(headers: &HeaderMap, cfg: &McpHttpConfig) -> Option<McpScope> {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .trim();
+    let (scheme, tok) = auth.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let supplied = tok.trim();
+    if safe_token_equal(supplied, &cfg.admin_token) {
+        return Some(McpScope::Admin);
+    }
+    if safe_token_equal(supplied, &cfg.readonly_token) {
+        return Some(McpScope::Readonly);
+    }
+    None
+}
+
+async fn mcp_get_handler(State(state): State<AppState>) -> Response {
+    let cfg = state.config.load_mcp_http_config();
+    if !cfg.enabled {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Remote Streamable HTTP MCP is disabled." })),
+        )
+            .into_response();
+    }
+    let mut resp = (
+        StatusCode::METHOD_NOT_ALLOWED,
+        "Method Not Allowed: use POST /mcp with JSON-RPC 2.0",
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("POST, DELETE"));
+    resp
+}
+
+async fn mcp_delete_handler(State(state): State<AppState>) -> Response {
+    let cfg = state.config.load_mcp_http_config();
+    if !cfg.enabled {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Remote Streamable HTTP MCP is disabled." })),
+        )
+            .into_response();
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn mcp_post_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let cfg = state.config.load_mcp_http_config();
+    if !cfg.enabled {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": "Remote Streamable HTTP MCP is disabled. Enable it in ~/.config/macmini-monitor/mcp.env."
+            })),
+        )
+            .into_response();
+    }
+    let Some(scope) = authenticate_mcp_bearer(&headers, &cfg) else {
+        let mut resp = (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized: valid Bearer token required for /mcp" })),
+        )
+            .into_response();
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"mac-host-monitor-mcp\""),
+        );
+        return resp;
+    };
+
+    let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": "Parse error: invalid JSON" }
+            })),
+        )
+            .into_response();
+    };
+
+    let ctx = OpsContext {
+        config: state.config.clone(),
+        store: state.store.clone(),
+        http: state.http.clone(),
+        collector: Some(Arc::clone(&state.collector)),
+        probes: Some(Arc::clone(&state.probes)),
+        fleet: Some(Arc::clone(&state.fleet)),
+        server_active: true,
+    };
+
+    if let Value::Array(items) = parsed {
+        let futs = items
+            .into_iter()
+            .map(|item| process_jsonrpc_message(&ctx, item, scope, true));
+        let responses: Vec<Value> = join_all(futs).await.into_iter().flatten().collect();
+        if responses.is_empty() {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        return (StatusCode::OK, Json(Value::Array(responses))).into_response();
+    }
+
+    match process_jsonrpc_message(&ctx, parsed, scope, true).await {
+        Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
 async fn alerts_handler(State(state): State<AppState>) -> Response {
     let rules = match state.store.get_alert_rules() {
         Ok(r) => r,
@@ -2885,6 +3019,128 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(forbidden_rpc.status(), 403);
+    }
+
+    #[tokio::test]
+    async fn streamable_http_mcp_enforces_tokens_scopes_and_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp_file = dir.path().join("mcp.env");
+        let cfg = AppConfig {
+            config_dir: dir.path().to_path_buf(),
+            data_dir: dir.path().join("data"),
+            node_env_file: dir.path().join("node.env"),
+            access_env_file: dir.path().join("access.env"),
+            mcp_env_file: mcp_file.clone(),
+            alerts_env_file: dir.path().join("alerts.env"),
+            services_config_file: None,
+            services_d_dir: dir.path().join("services.d"),
+            victoria_logs_url: "http://127.0.0.1:9".into(),
+            beszel_db_path: dir.path().join("beszel.db"),
+        };
+        let state = make_test_state(dir.path(), cfg);
+        let base = spawn_router(build_management_router(state, &[])).await;
+        let client = reqwest::Client::new();
+
+        // Disabled by default -> 404
+        let off = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(off.status(), 404);
+
+        // Enable admin & readonly tokens dynamically via mcp.env
+        std::fs::write(
+            &mcp_file,
+            "MCP_HTTP_ENABLED=true\nMCP_API_TOKEN=adm_secret_123456\nMCP_READONLY_TOKEN=ro_secret_123456\n",
+        )
+        .unwrap();
+
+        let get_res = client.get(format!("{base}/mcp")).send().await.unwrap();
+        assert_eq!(get_res.status(), 405);
+        assert_eq!(
+            get_res.headers().get("allow").unwrap().to_str().unwrap(),
+            "POST, DELETE"
+        );
+
+        let del_res = client.delete(format!("{base}/mcp")).send().await.unwrap();
+        assert_eq!(del_res.status(), 204);
+
+        let unauth = client
+            .post(format!("{base}/mcp"))
+            .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), 401);
+
+        let bad_json = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("ro_secret_123456")
+            .body("{not-json")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_json.status(), 400);
+        let bj: Value = bad_json.json().await.unwrap();
+        assert_eq!(bj["error"]["code"], -32700);
+
+        // Notification -> 202
+        let notif = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("ro_secret_123456")
+            .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(notif.status(), 202);
+
+        // Readonly batch: tools/list (15) + blocked write (-32003) + notification omitted
+        let batch = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("ro_secret_123456")
+            .json(&json!([
+                { "jsonrpc": "2.0", "id": 1, "method": "tools/list" },
+                { "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "update_alert_rule", "arguments": { "id": "cpu_high" } } },
+                { "jsonrpc": "2.0", "method": "notifications/initialized" }
+            ]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(batch.status(), 200);
+        let b_arr: Vec<Value> = batch.json().await.unwrap();
+        assert_eq!(b_arr.len(), 2);
+        assert_eq!(b_arr[0]["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(b_arr[1]["error"]["code"], -32003);
+
+        // Admin: 20 tools + remote mutation guardrail (-32003)
+        let adm_tools = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("adm_secret_123456")
+            .json(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(adm_tools.status(), 200);
+        let at: Value = adm_tools.json().await.unwrap();
+        assert_eq!(at["result"]["tools"].as_array().unwrap().len(), 20);
+
+        let adm_remote = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth("adm_secret_123456")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "remove_service", "arguments": { "id": "x", "host": "sub-mac" } }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(adm_remote.status(), 200);
+        let ar: Value = adm_remote.json().await.unwrap();
+        assert_eq!(ar["error"]["code"], -32003);
     }
 
     #[test]
