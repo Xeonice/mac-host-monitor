@@ -2,32 +2,119 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_DIR="$REPO_DIR/app"
+FRONTEND_DIR="$REPO_DIR/frontend"
+BACKEND_DIR="$REPO_DIR/backend"
 OUT_DIR="${MHM_RELEASE_OUT_DIR:-$REPO_DIR/release-dist}"
 
-PKG_VERSION="$(node -p "require('$APP_DIR/package.json').version")"
-TAG="${1:-v${PKG_VERSION}}"
+export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export COREPACK_ENABLE_STRICT=0
+export npm_config_manage_package_manager_versions=false
+
+TAG=""
+RUST_TARGET=""
+SKIP_FRONTEND="0"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --target)
+      RUST_TARGET="${2:-}"
+      shift 2
+      ;;
+    --target=*)
+      RUST_TARGET="${1#*=}"
+      shift
+      ;;
+    --skip-frontend)
+      SKIP_FRONTEND="1"
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: ./scripts/package-release.sh [TAG] [--target <rust-triple>] [--skip-frontend]"
+      exit 0
+      ;;
+    *)
+      if [[ -z "$TAG" ]]; then
+        TAG="$1"
+        shift
+      else
+        echo "[package-release][ERROR] Unknown argument: $1" >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+
+PKG_VERSION="$(awk -F'"' '/^version = / {print $2; exit}' "$BACKEND_DIR/Cargo.toml")"
+TAG="${TAG:-v${PKG_VERSION}}"
 VERSION="${TAG#v}"
 COMMIT="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo "release")"
 BUILT_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
-echo "[package-release] Tag=$TAG Version=$VERSION Commit=$COMMIT BuiltAt=$BUILT_AT"
+NATIVE_ARCH="$(uname -m)"
+if [[ -n "$RUST_TARGET" ]]; then
+  case "$RUST_TARGET" in
+    aarch64-apple-darwin) ARCH_SLUG="arm64" ;;
+    x86_64-apple-darwin)  ARCH_SLUG="x86_64" ;;
+    *)
+      echo "[package-release][ERROR] Unsupported target: $RUST_TARGET" >&2
+      exit 1
+      ;;
+  esac
+else
+  case "$NATIVE_ARCH" in
+    arm64)  ARCH_SLUG="arm64" ;;
+    x86_64) ARCH_SLUG="x86_64" ;;
+    *)
+      echo "[package-release][ERROR] Unsupported architecture: $NATIVE_ARCH" >&2
+      exit 1
+      ;;
+  esac
+fi
 
-(
-  cd "$APP_DIR"
-  pnpm run typecheck
-  pnpm run build
-)
+echo "[package-release] Tag=$TAG Version=$VERSION Arch=$ARCH_SLUG Target=${RUST_TARGET:-native} Commit=$COMMIT BuiltAt=$BUILT_AT"
+
+if [[ "$SKIP_FRONTEND" != "1" ]]; then
+  (
+    cd "$FRONTEND_DIR"
+    pnpm run typecheck
+    pnpm run build
+  )
+fi
+
+if [[ ! -f "$FRONTEND_DIR/dist/index.html" ]]; then
+  echo "[package-release][ERROR] Missing $FRONTEND_DIR/dist/index.html (build frontend first or omit --skip-frontend)" >&2
+  exit 1
+fi
+
+if [[ -n "$RUST_TARGET" ]]; then
+  (
+    cd "$BACKEND_DIR"
+    cargo build --release --target "$RUST_TARGET" --bin mhm
+  )
+  BIN_SRC="$BACKEND_DIR/target/${RUST_TARGET}/release/mhm"
+else
+  (
+    cd "$BACKEND_DIR"
+    cargo build --release --bin mhm
+  )
+  BIN_SRC="$BACKEND_DIR/target/release/mhm"
+fi
+
+if [[ ! -x "$BIN_SRC" ]]; then
+  echo "[package-release][ERROR] Missing built Rust binary at $BIN_SRC" >&2
+  exit 1
+fi
 
 STAGE_ROOT="$(mktemp -d)"
 trap 'rm -rf "$STAGE_ROOT"' EXIT
 
-PKG_DIR="$STAGE_ROOT/mac-host-monitor-${TAG}-dist"
-mkdir -p "$PKG_DIR"
+PKG_NAME="mac-host-monitor-${TAG}-darwin-${ARCH_SLUG}"
+PKG_DIR="$STAGE_ROOT/$PKG_NAME"
+mkdir -p "$PKG_DIR/bin"
 
-cp "$APP_DIR/dist/server.mjs" "$PKG_DIR/server.mjs"
-cp "$APP_DIR/dist/mhm.mjs" "$PKG_DIR/mhm.mjs"
-cp -R "$APP_DIR/dist/web" "$PKG_DIR/web"
+cp "$BIN_SRC" "$PKG_DIR/bin/mhm"
+chmod 755 "$PKG_DIR/bin/mhm"
+cp -R "$FRONTEND_DIR/dist" "$PKG_DIR/web"
 
 if [[ -d "$REPO_DIR/skills/mac-host-monitor" ]]; then
   mkdir -p "$PKG_DIR/skills"
@@ -40,20 +127,28 @@ cat > "$PKG_DIR/build-meta.json" <<EOF
   "tag": "${TAG}",
   "commit": "${COMMIT}",
   "builtAt": "${BUILT_AT}",
-  "source": "release-dist"
+  "source": "release-dist",
+  "arch": "${ARCH_SLUG}"
 }
 EOF
 
+if [[ "$ARCH_SLUG" == "$NATIVE_ARCH" ]]; then
+  echo "[package-release] Smoke-testing native binary..."
+  env -u MONITOR_DATA_DIR "$PKG_DIR/bin/mhm" version --json >/dev/null
+fi
+
 mkdir -p "$OUT_DIR"
-TARBALL="mac-host-monitor-${TAG}-dist.tar.gz"
-tar -C "$STAGE_ROOT" -czf "$OUT_DIR/$TARBALL" "mac-host-monitor-${TAG}-dist"
+TARBALL="${PKG_NAME}.tar.gz"
+tar -C "$STAGE_ROOT" -czf "$OUT_DIR/$TARBALL" "$PKG_NAME"
 
 (
   cd "$OUT_DIR"
+  shopt -s nullglob
+  tarballs=(mac-host-monitor-"${TAG}"-darwin-*.tar.gz)
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$TARBALL" > SHA256SUMS.txt
+    sha256sum "${tarballs[@]}" > SHA256SUMS.txt
   else
-    shasum -a 256 "$TARBALL" > SHA256SUMS.txt
+    shasum -a 256 "${tarballs[@]}" > SHA256SUMS.txt
   fi
 )
 

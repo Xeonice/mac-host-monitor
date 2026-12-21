@@ -15,7 +15,7 @@
 #   MHM_INSTALL_DIR   Target clone directory (default: ~/mac-host-monitor)
 #   MHM_HOST_NAME     Override display hostname (default: current Mac hostname)
 #   MHM_REPO_URL      Custom git clone URL (default: https://github.com/Xeonice/mac-host-monitor.git)
-#   MHM_VERSION       Pin a specific GitHub Release tag (e.g. v1.3.0)
+#   MHM_VERSION       Pin a specific GitHub Release tag (e.g. v2.0.0)
 #   MHM_BRANCH        Override git branch (disables latest Release lookup, e.g. main)
 #   MHM_WITH_BESZEL   Set to 1 to also install beszel/beszel-agent on Hub
 #   MHM_SKIP_BREW     Set to 1 to skip brew install checks
@@ -39,12 +39,6 @@ Paired Sub-Node Mac:
 EOF
 }
 
-node_meets_min() {
-  local bin="$1"
-  [[ -x "$bin" ]] || return 1
-  "$bin" -e 'const [maj, min] = process.versions.node.split(".").map(Number); process.exit(maj > 22 || (maj === 22 && min >= 18) ? 0 : 1);' >/dev/null 2>&1
-}
-
 install_formula_if_missing() {
   local bin_name="$1"
   local formula="$2"
@@ -58,19 +52,30 @@ resolve_latest_release_tag() {
   local api_url="https://api.github.com/repos/Xeonice/mac-host-monitor/releases/latest"
   local tag=""
   tag="$(curl -fsSL --max-time 8 -H 'Accept: application/vnd.github+json' "$api_url" 2>/dev/null \
-    | node -e 'const fs = require("fs"); try { const d = JSON.parse(fs.readFileSync(0,"utf8")); if (d && typeof d.tag_name === "string" && /^v\d+\.\d+\.\d+/.test(d.tag_name)) process.stdout.write(d.tag_name); } catch {}' 2>/dev/null || true)"
+    | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v[0-9]+\.[0-9]+\.[0-9]+[^"]*"' \
+    | head -n 1 \
+    | sed -E 's/.*"([^"]+)"$/\1/' || true)"
   printf '%s' "$tag"
 }
 
 download_prebuilt_release() {
   local tag="$1"
   local out_dir="$2"
-  local tarball_name="mac-host-monitor-${tag}-dist.tar.gz"
+  local arch="$3"
   local base_url="https://github.com/Xeonice/mac-host-monitor/releases/download/${tag}"
-  local tarball_path="${out_dir}/${tarball_name}"
+  local arch_tarball="mac-host-monitor-${tag}-darwin-${arch}.tar.gz"
+  local legacy_tarball="mac-host-monitor-${tag}-dist.tar.gz"
+  local tarball_name=""
+  local tarball_path=""
   local sums_path="${out_dir}/SHA256SUMS.txt"
 
-  if ! curl -fsSL --max-time 45 "${base_url}/${tarball_name}" -o "$tarball_path" 2>/dev/null; then
+  if curl -fsSL --max-time 60 "${base_url}/${arch_tarball}" -o "${out_dir}/${arch_tarball}" 2>/dev/null; then
+    tarball_name="$arch_tarball"
+    tarball_path="${out_dir}/${arch_tarball}"
+  elif curl -fsSL --max-time 60 "${base_url}/${legacy_tarball}" -o "${out_dir}/${legacy_tarball}" 2>/dev/null; then
+    tarball_name="$legacy_tarball"
+    tarball_path="${out_dir}/${legacy_tarball}"
+  else
     return 1
   fi
 
@@ -176,7 +181,6 @@ main() {
       die "Homebrew is required. Install it from https://brew.sh and re-run this script."
     fi
 
-    install_formula_if_missing node node
     install_formula_if_missing vector vectordotdev/brew/vector
 
     if [[ "$NODE_MODE" != "1" ]]; then
@@ -194,20 +198,6 @@ main() {
           || warn "macmon install failed; continuing with degraded Apple Silicon telemetry"
       fi
     fi
-  fi
-
-  # Verify Node >= 22.18 (required for built-in node:sqlite)
-  local NODE_CUR
-  NODE_CUR="$(command -v node 2>/dev/null || true)"
-  if ! node_meets_min "$NODE_CUR"; then
-    if [[ "$SKIP_BREW" != "1" ]] && command -v brew >/dev/null 2>&1; then
-      log "Upgrading Node.js via Homebrew (requires >= 22.18 for node:sqlite)..."
-      NONINTERACTIVE=1 HOMEBREW_NO_AUTO_UPDATE=1 brew install node </dev/null || true
-      NODE_CUR="${BREW_PREFIX}/bin/node"
-    fi
-  fi
-  if ! node_meets_min "$NODE_CUR"; then
-    die "Node.js >= 22.18 is required (found $(node -v 2>/dev/null || echo none)). Run: brew install node"
   fi
 
   # Resolve official GitHub Release tag by default (unless MHM_BRANCH is explicitly set)
@@ -254,9 +244,9 @@ main() {
   if [[ "$IS_RELEASE_TAG" == "1" ]]; then
     _MHM_PREBUILT_TMP="$(mktemp -d)"
     trap '[[ -n "${_MHM_PREBUILT_TMP:-}" ]] && rm -rf "$_MHM_PREBUILT_TMP"' EXIT
-    log "Downloading prebuilt Release bundle (${TARGET_REF})..."
-    if PREBUILT_TARBALL="$(download_prebuilt_release "$TARGET_REF" "$_MHM_PREBUILT_TMP")"; then
-      log "Prebuilt Release verified (SHA256 OK); skipping local pnpm compile."
+    log "Downloading prebuilt Release bundle (${TARGET_REF}, darwin-${ARCH})..."
+    if PREBUILT_TARBALL="$(download_prebuilt_release "$TARGET_REF" "$_MHM_PREBUILT_TMP" "$ARCH")"; then
+      log "Prebuilt Release verified (SHA256 OK); zero Node.js/Rust compile required."
       export MHM_PREBUILT_TARBALL="$PREBUILT_TARBALL"
       export MHM_BUILD_SOURCE="release-dist"
       export MHM_BUILD_TAG="$TARGET_REF"
@@ -267,16 +257,33 @@ main() {
   fi
 
   if [[ -z "$PREBUILT_TARBALL" ]]; then
-    if [[ "$SKIP_BREW" != "1" ]]; then
-      install_formula_if_missing pnpm pnpm
+    export PATH="$HOME/.cargo/bin:$PATH"
+    if [[ -d "$INSTALL_DIR/frontend" ]]; then
+      command -v cargo >/dev/null 2>&1 || die "Rust toolchain (cargo) is required for source builds. Run: curl https://sh.rustup.rs -sSf | sh (or brew install rust)"
+      if [[ "$SKIP_BREW" != "1" ]]; then
+        install_formula_if_missing node node
+        install_formula_if_missing pnpm pnpm
+      fi
+      log "Installing frontend SPA dependencies..."
+      (
+        cd "$INSTALL_DIR/frontend"
+        COREPACK_ENABLE_STRICT=0 npm_config_manage_package_manager_versions=false \
+          pnpm install --frozen-lockfile </dev/null 2>/dev/null \
+          || COREPACK_ENABLE_STRICT=0 npm_config_manage_package_manager_versions=false pnpm install </dev/null
+      )
+    elif [[ -d "$INSTALL_DIR/app" ]]; then
+      if [[ "$SKIP_BREW" != "1" ]]; then
+        install_formula_if_missing node node
+        install_formula_if_missing pnpm pnpm
+      fi
+      log "Installing legacy dashboard dependencies..."
+      (
+        cd "$INSTALL_DIR/app"
+        COREPACK_ENABLE_STRICT=0 npm_config_manage_package_manager_versions=false \
+          pnpm install --frozen-lockfile </dev/null 2>/dev/null \
+          || COREPACK_ENABLE_STRICT=0 npm_config_manage_package_manager_versions=false pnpm install </dev/null
+      )
     fi
-    log "Installing dashboard dependencies..."
-    (
-      cd "$INSTALL_DIR/app"
-      COREPACK_ENABLE_STRICT=0 npm_config_manage_package_manager_versions=false \
-        pnpm install --frozen-lockfile </dev/null 2>/dev/null \
-        || COREPACK_ENABLE_STRICT=0 npm_config_manage_package_manager_versions=false pnpm install </dev/null
-    )
     if [[ "$IS_RELEASE_TAG" == "1" ]]; then
       export MHM_BUILD_SOURCE="release-source"
       export MHM_BUILD_TAG="$TARGET_REF"
@@ -294,10 +301,13 @@ main() {
       ./scripts/manage.sh install-node </dev/null
     )
 
-    local MHM_BIN="${HOME}/.local/bin/mhm"
-    if [[ ! -x "$MHM_BIN" ]]; then
-      MHM_BIN="$(command -v mhm || true)"
-    fi
+    local MHM_BIN=""
+    for cand in "${BREW_PREFIX}/bin/mhm" "${HOME}/.local/bin/mhm" "$(command -v mhm 2>/dev/null || true)"; do
+      if [[ -n "$cand" && -x "$cand" ]]; then
+        MHM_BIN="$cand"
+        break
+      fi
+    done
     [[ -x "$MHM_BIN" ]] || die "mhm CLI not found after install-node"
 
     log "Joining Hub at ${HUB_URL}..."

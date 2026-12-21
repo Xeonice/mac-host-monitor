@@ -7,7 +7,7 @@ License: GNU GPLv3
 ## 1. Architecture Overview
 
 Mac Host Monitor runs natively on macOS (Apple Silicon & Intel) via user LaunchAgents (`~/Library/LaunchAgents/local.monitor.*.plist`):
-- `local.monitor.web` (port 8095 + Node Gateway port 8096): Unified Apple-style web dashboard + Hono API + SQLite (`node:sqlite`, including 30-day hourly hardware & service rollups) + Sub-Node pairing/telemetry/SSE reverse-RPC gateway (`0.0.0.0:8096`) + probe scheduler + Telegram/Webhook alert engine (`node_offline` included) + optional Cloudflare Access RS256 JWT verifier + optional Streamable HTTP `/mcp` server.
+- `local.monitor.web` (port 8095 + Node Gateway port 8096): Decoupled React 19 SPA (`frontend/`) + native Rust Axum API (`backend/`, zero Node.js runtime) + embedded SQLite (`rusqlite`, including 30-day hourly hardware & service rollups) + Sub-Node pairing/telemetry/SSE reverse-RPC gateway (`0.0.0.0:8096`) + probe scheduler + Telegram/Webhook alert engine (`node_offline` included) + optional Cloudflare Access RS256 JWT verifier + optional Streamable HTTP `/mcp` server.
 - `local.monitor.node` (on paired Sub-Node Macs, zero open listening ports): Lightweight outbound daemon pushing telemetry every 3s, running local `services.d` probes every 30s, answering reverse-RPC queries, and configuring Vector to push logs to Hub `/api/node/logs/ingest` via per-node Bearer auth.
 - `local.monitor.victorialogs` (port 9428, Hub): Single-binary log database with LogsQL & vmui.
 - `local.monitor.vector`: Log collector watching Docker/K8s containers, `~/logs/<svc>/*.log`, and `~/.config/macmini-monitor/vector.d/*.yaml`.
@@ -27,7 +27,7 @@ All user configuration lives outside git in `~/.config/macmini-monitor/`:
 
 ## 2. Complete `mhm` CLI Reference
 
-Every command supports `--json` for pure structured machine output (zero Node ExperimentalWarning noise).
+Every command supports `--json` for pure structured machine output (native Rust binary, zero runtime warning noise).
 
 - `mhm nodes [--json]` — List central Hub, paired Mac sub-nodes, and any optional Beszel hosts.
 - `mhm join --hub <url> --token <code> [--name <name>] [--keep-local-web]` — Pair this Mac with a Hub using a one-time `MHM-XXXX-YYYY` token and install `local.monitor.node` + Vector log forwarding.

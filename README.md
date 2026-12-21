@@ -15,9 +15,9 @@
 
 ## 架构一眼看懂
 
-- **Hub Mac（中心节点）**：装在一台常开 Mac 上，提供 Web 面板（`127.0.0.1:8095`）、子机接入网关（`:8096`）、本地 SQLite（30 天硬件与 SLA 历史）及 VictoriaLogs 日志存储。
+- **Hub Mac（中心节点）**：装在一台常开 Mac 上，v2.0 采用**前后端彻底解耦架构**：独立 React 19 SPA（`frontend/`）+ **原生 Rust 单二进制**（`backend/`，零 Node.js 运行时），提供 Web 面板（`127.0.0.1:8095`）、子机接入网关（`:8096`）、本地 SQLite（30 天硬件与 SLA 历史）及 VictoriaLogs 日志存储。
 - **Sub-Node Mac（轻量子节点）**：其他 Mac 凭 Hub 生成的 15 分钟一次性配对码（`MHM-XXXX-YYYY`）**纯出站连接**，上报硬件、进程、探活与日志，本机**无需开放任何端口**。
-- **可选扩展**：零云端订阅；如需兼顾 Linux / NAS，安装时传入 `--with-beszel` 按需启用 Beszel 兼容层。
+- **多架构免编译分发**：GitHub Release 预构建 `darwin-arm64` / `darwin-x86_64` 包（SHA256 校验），安装与运行无需 Node.js、pnpm 或 Rust；如需兼顾 Linux / NAS，安装时传入 `--with-beszel` 按需启用 Beszel 兼容层。
 
 ---
 

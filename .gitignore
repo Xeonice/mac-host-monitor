@@ -8,8 +8,6 @@ config/monitor.env
 *.db
 *.db-wal
 *.db-shm
-app/node_modules/
-app/dist/
 release-dist/
 frontend/node_modules/
 frontend/dist/

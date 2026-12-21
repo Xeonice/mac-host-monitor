@@ -18,7 +18,7 @@ Optional flags / env vars:
 - `MHM_HOST_NAME="my-mac"` — override the default hostname shown in the dashboard.
 - `MHM_INSTALL_DIR="$HOME/mac-host-monitor"` — override clone directory.
 
-The Hub installer verifies macOS + Homebrew + Node >= 22.18, installs `node`, `vector`, `victoria-logs` (and `macmon` on Apple Silicon), preserves any existing files under `~/.config/macmini-monitor/`, deploys the runtime + global `mhm` CLI, and starts the Hub Web UI (`:8095`) + Node Gateway (`0.0.0.0:8096`).
+The Hub installer verifies macOS + Homebrew, downloads the prebuilt native Rust binary (`darwin-arm64` / `darwin-x86_64`, zero Node.js runtime required), installs `vector`, `victoria-logs` (and `macmon` on Apple Silicon), preserves any existing files under `~/.config/macmini-monitor/`, deploys the runtime + global `mhm` CLI, and starts the Hub Web UI (`:8095`) + Node Gateway (`0.0.0.0:8096`).
 
 ### Paired Sub-Node Mac (Lightweight Outbound Agent)
 
@@ -34,7 +34,7 @@ Or on a Mac where `mhm` is already installed:
 mhm join --hub http://<HUB_IP>:8096 --token <MHM-XXXX-YYYY>
 ```
 
-Sub-nodes install only `node`, `vector`, and `macmon` (zero listening ports), pushing hardware telemetry + Vector logs outbound and handling live service discovery/probes via persistent SSE reverse-RPC.
+Sub-nodes install only the native `mhm` binary, `vector`, and `macmon` (zero Node.js runtime, zero listening ports), pushing hardware telemetry + Vector logs outbound and handling live service discovery/probes via persistent SSE reverse-RPC.
 
 ## Step 2: Verify Installation Health
 

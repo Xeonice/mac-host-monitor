@@ -38,14 +38,14 @@ struct Cli {
 enum Commands {
     /// Run the dual-port HTTP/SSE server (:8095 management + :8096 node gateway)
     Serve {
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        #[arg(long, default_value_t = 8095)]
-        port: u16,
-        #[arg(long, default_value = "0.0.0.0")]
-        gateway_host: String,
-        #[arg(long, default_value_t = 8096)]
-        gateway_port: u16,
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        gateway_host: Option<String>,
+        #[arg(long)]
+        gateway_port: Option<u16>,
         #[arg(long)]
         web_dir: Option<PathBuf>,
     },
@@ -601,6 +601,32 @@ async fn run_cli() -> Result<()> {
             gateway_port,
             web_dir,
         } => {
+            let resolved_host = host
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| std::env::var("HOST").ok().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| "127.0.0.1".to_string());
+            let resolved_port = port
+                .or_else(|| {
+                    std::env::var("PORT")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u16>().ok())
+                })
+                .unwrap_or(8095);
+            let resolved_gateway_host = gateway_host
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("NODE_GATEWAY_HOST")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| "0.0.0.0".to_string());
+            let resolved_gateway_port = gateway_port
+                .or_else(|| {
+                    std::env::var("NODE_GATEWAY_PORT")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u16>().ok())
+                })
+                .unwrap_or(8096);
             let resolved_web_dir = web_dir
                 .or_else(|| {
                     std::env::var("WEB_DIR")
@@ -608,14 +634,24 @@ async fn run_cli() -> Result<()> {
                         .filter(|s| !s.trim().is_empty())
                         .map(PathBuf::from)
                 })
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|exe| exe.parent()?.parent().map(|p| p.join("web")))
+                        .filter(|p| p.join("index.html").is_file())
+                })
+                .or_else(|| {
+                    let cwd_web = PathBuf::from("web");
+                    cwd_web.join("index.html").is_file().then_some(cwd_web)
+                })
                 .unwrap_or_else(|| PathBuf::from("frontend/dist"));
             run_server(
                 cfg,
                 ServerOptions {
-                    host,
-                    port,
-                    gateway_host,
-                    gateway_port,
+                    host: resolved_host,
+                    port: resolved_port,
+                    gateway_host: resolved_gateway_host,
+                    gateway_port: resolved_gateway_port,
                     web_dir: resolved_web_dir,
                     cors_origins: parse_cors_origins(),
                 },

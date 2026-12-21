@@ -45,6 +45,7 @@ CLOUDFLARED_LABEL="local.monitor.cloudflared"
 
 BREW_PREFIX="$(brew --prefix 2>/dev/null || ([ -d /opt/homebrew ] && echo /opt/homebrew || echo /usr/local))"
 SEARCH_PATH="${BREW_PREFIX}/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH="$HOME/.cargo/bin:${SEARCH_PATH}:$PATH"
 
 resolve_bin() {
   local name="$1"
@@ -55,50 +56,6 @@ resolve_bin() {
   fi
   for p in "${BREW_PREFIX}/bin/${name}" "/opt/homebrew/bin/${name}" "/usr/local/bin/${name}" "$(command -v "$name" 2>/dev/null || true)"; do
     if [[ -n "$p" && -x "$p" ]]; then
-      echo "$p"
-      return 0
-    fi
-  done
-  return 1
-}
-
-node_meets_min() {
-  local bin="$1"
-  [[ -n "$bin" && -x "$bin" ]] || return 1
-  "$bin" -e 'const [maj, min] = process.versions.node.split(".").map(Number); process.exit(maj > 22 || (maj === 22 && min >= 18) ? 0 : 1);' >/dev/null 2>&1
-}
-
-resolve_stable_node() {
-  local candidates=()
-  [[ -n "${NODE_BIN:-}" ]] && candidates+=("$NODE_BIN")
-  candidates+=(
-    "${BREW_PREFIX}/bin/node"
-    "/opt/homebrew/bin/node"
-    "/usr/local/bin/node"
-    "$HOME/.local/share/fnm/aliases/default/bin/node"
-  )
-  # Include stable fnm / nvm version paths (newest first), excluding ephemeral fnm_multishells
-  for p in \
-    "$HOME"/.local/share/fnm/node-versions/v2[2-9]*/installation/bin/node \
-    "$HOME"/.nvm/versions/node/v2[2-9]*/bin/node; do
-    [[ -x "$p" ]] && candidates+=("$p")
-  done
-  local cur_node
-  cur_node="$(command -v node 2>/dev/null || true)"
-  if [[ -n "$cur_node" && "$cur_node" != *"fnm_multishells"* ]]; then
-    candidates+=("$cur_node")
-  fi
-
-  # Prefer first stable binary meeting Node >= 22.18
-  for p in "${candidates[@]}"; do
-    if [[ -n "$p" && -x "$p" && "$p" != *"fnm_multishells"* ]] && node_meets_min "$p"; then
-      echo "$p"
-      return 0
-    fi
-  done
-  # Fallback to first stable binary so require_bins reports its actual version
-  for p in "${candidates[@]}"; do
-    if [[ -n "$p" && -x "$p" && "$p" != *"fnm_multishells"* ]]; then
       echo "$p"
       return 0
     fi
@@ -140,7 +97,6 @@ VICTORIALOGS_BIN="$(resolve_bin victoria-logs || true)"
 VECTOR_BIN="$(resolve_bin vector || true)"
 MACMON_BIN="$(resolve_bin macmon || true)"
 CLOUDFLARED_BIN="$(resolve_bin cloudflared || true)"
-NODE_BIN_RESOLVED="$(resolve_stable_node || true)"
 
 has_beszel() {
   [[ -n "$BESZEL_BIN" && -n "$BESZEL_AGENT_BIN" ]]
@@ -150,16 +106,10 @@ require_bins() {
   local missing=()
   [[ -z "$VICTORIALOGS_BIN" ]] && missing+=("victoria-logs (brew install victorialogs)")
   [[ -z "$VECTOR_BIN" ]] && missing+=("vector (brew install vectordotdev/brew/vector)")
-  [[ -z "$NODE_BIN_RESOLVED" ]] && missing+=("node >= 22.18 (brew install node)")
 
   if (( ${#missing[@]} > 0 )); then
     echo "缺少必要依赖（请先通过 Homebrew 安装）：" >&2
     printf '  - %s\n' "${missing[@]}" >&2
-    exit 1
-  fi
-
-  if ! node_meets_min "$NODE_BIN_RESOLVED"; then
-    echo "当前 Node 版本过低（$("$NODE_BIN_RESOLVED" -v 2>/dev/null || echo unknown)），需要 Node >= 22.18（内置 node:sqlite）。" >&2
     exit 1
   fi
 
@@ -169,14 +119,6 @@ require_bins() {
 }
 
 require_node_bins() {
-  if [[ -z "$NODE_BIN_RESOLVED" ]]; then
-    echo "缺少必要依赖：node >= 22.18 (brew install node)" >&2
-    exit 1
-  fi
-  if ! node_meets_min "$NODE_BIN_RESOLVED"; then
-    echo "当前 Node 版本过低（$("$NODE_BIN_RESOLVED" -v 2>/dev/null || echo unknown)），需要 Node >= 22.18（内置 node:sqlite）。" >&2
-    exit 1
-  fi
   if [[ -z "$VECTOR_BIN" ]]; then
     echo "[WARN] 未检测到 vector（建议 brew install vectordotdev/brew/vector 以启用向 Hub 转发日志）"
   fi
@@ -338,9 +280,8 @@ EOF
   <string>local.monitor.web</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${NODE_BIN_RESOLVED}</string>
-    <string>--no-warnings=ExperimentalWarning</string>
-    <string>${APP_RUNTIME_DIR}/server.mjs</string>
+    <string>${APP_RUNTIME_DIR}/bin/mhm</string>
+    <string>serve</string>
   </array>
   <key>WorkingDirectory</key>
   <string>${APP_RUNTIME_DIR}</string>
@@ -354,6 +295,8 @@ EOF
     <string>${NODE_GATEWAY_HOST}</string>
     <key>NODE_GATEWAY_PORT</key>
     <string>${NODE_GATEWAY_PORT}</string>
+    <key>WEB_DIR</key>
+    <string>${APP_RUNTIME_DIR}/web</string>
     <key>MONITOR_CONFIG_DIR</key>
     <string>${CONFIG_DIR}</string>
     <key>MONITOR_DATA_DIR</key>
@@ -661,10 +604,10 @@ build_and_stage_app() {
   local pkg_ver commit_sha built_at build_src build_tag
 
   rm -rf "$next_dir" "$prev_old"
-  mkdir -p "$next_dir"
+  mkdir -p "$next_dir/bin"
 
   if [[ -n "${MHM_PREBUILT_TARBALL:-}" && -f "${MHM_PREBUILT_TARBALL}" ]]; then
-    echo ">>> 使用官方预构建 Release 产物（免本地编译）..."
+    echo ">>> 使用官方预构建 Rust Release 产物（免本地编译，零 Node 运行时）..."
     local extract_tmp
     extract_tmp="$(mktemp -d)"
     tar -xzf "$MHM_PREBUILT_TARBALL" -C "$extract_tmp"
@@ -672,19 +615,31 @@ build_and_stage_app() {
     pkg_root="$(find "$extract_tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
     [[ -z "$pkg_root" ]] && pkg_root="$extract_tmp"
 
-    if [[ ! -f "$pkg_root/server.mjs" || ! -f "$pkg_root/mhm.mjs" || ! -f "$pkg_root/web/index.html" ]]; then
+    local bin_src=""
+    if [[ -f "$pkg_root/bin/mhm" ]]; then
+      bin_src="$pkg_root/bin/mhm"
+    elif [[ -f "$pkg_root/mhm" ]]; then
+      bin_src="$pkg_root/mhm"
+    fi
+
+    if [[ -z "$bin_src" || ! -f "$pkg_root/web/index.html" ]]; then
       rm -rf "$extract_tmp"
-      echo "预构建包缺少必要运行文件（server.mjs / mhm.mjs / web/index.html）" >&2
+      echo "预构建包缺少必要运行文件（bin/mhm 或 web/index.html）" >&2
       exit 1
     fi
 
-    cp "$pkg_root/server.mjs" "$next_dir/server.mjs"
-    cp "$pkg_root/mhm.mjs" "$next_dir/mhm.mjs"
+    cp "$bin_src" "$next_dir/bin/mhm"
+    chmod 755 "$next_dir/bin/mhm"
     cp -R "$pkg_root/web" "$next_dir/web"
+    if [[ -d "$pkg_root/skills/mac-host-monitor" ]]; then
+      mkdir -p "$next_dir/skills"
+      cp -R "$pkg_root/skills/mac-host-monitor" "$next_dir/skills/mac-host-monitor"
+    fi
+
     if [[ -f "$pkg_root/build-meta.json" ]]; then
       cp "$pkg_root/build-meta.json" "$next_dir/build-meta.json"
     else
-      pkg_ver="$("$NODE_BIN_RESOLVED" -p "require('$REPO_DIR/app/package.json').version" 2>/dev/null || echo "1.2.3")"
+      pkg_ver="$(awk -F'"' '/^version = / {print $2; exit}' "$REPO_DIR/backend/Cargo.toml" 2>/dev/null || echo "2.0.0")"
       built_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
       cat > "$next_dir/build-meta.json" <<EOF
 {
@@ -696,25 +651,41 @@ build_and_stage_app() {
 }
 EOF
     fi
-    pkg_ver="$("$NODE_BIN_RESOLVED" -p "require('$next_dir/build-meta.json').version" 2>/dev/null || echo "release")"
-    commit_sha="$("$NODE_BIN_RESOLVED" -p "require('$next_dir/build-meta.json').commit" 2>/dev/null || echo "release")"
+    pkg_ver="$(awk -F'"' '/"version"/ {print $4; exit}' "$next_dir/build-meta.json" 2>/dev/null || echo "release")"
+    commit_sha="$(awk -F'"' '/"commit"/ {print $4; exit}' "$next_dir/build-meta.json" 2>/dev/null || echo "release")"
     rm -rf "$extract_tmp"
   else
-    echo ">>> 构建一体化监控前端、服务端与 mhm CLI..."
+    command -v cargo >/dev/null 2>&1 || { echo "缺少 Rust 工具链 (cargo)，请先安装 rustup 或使用官方预构建 Release 包。" >&2; exit 1; }
+    command -v pnpm >/dev/null 2>&1 || { echo "缺少 pnpm（用于构建 frontend/ 静态资源），请先执行 brew install pnpm。" >&2; exit 1; }
+
+    echo ">>> 构建独立前端 SPA (frontend/)..."
     (
-      cd "$REPO_DIR/app"
+      cd "$REPO_DIR/frontend"
+      if [[ ! -d node_modules ]]; then
+        COREPACK_ENABLE_STRICT=0 npm_config_manage_package_manager_versions=false pnpm install --frozen-lockfile
+      fi
       COREPACK_ENABLE_STRICT=0 npm_config_manage_package_manager_versions=false pnpm run build
     )
 
-    pkg_ver="$("$NODE_BIN_RESOLVED" -p "require('$REPO_DIR/app/package.json').version" 2>/dev/null || echo "1.2.3")"
+    echo ">>> 构建原生 Rust 后端与 mhm CLI (backend/)..."
+    (
+      cd "$REPO_DIR/backend"
+      cargo build --release --bin mhm
+    )
+
+    pkg_ver="$(awk -F'"' '/^version = / {print $2; exit}' "$REPO_DIR/backend/Cargo.toml" 2>/dev/null || echo "2.0.0")"
     commit_sha="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo "local")"
     built_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
     build_src="${MHM_BUILD_SOURCE:-local-build}"
     build_tag="${MHM_BUILD_TAG:-v${pkg_ver}}"
 
-    cp "$REPO_DIR/app/dist/server.mjs" "$next_dir/server.mjs"
-    cp "$REPO_DIR/app/dist/mhm.mjs" "$next_dir/mhm.mjs"
-    cp -R "$REPO_DIR/app/dist/web" "$next_dir/web"
+    cp "$REPO_DIR/backend/target/release/mhm" "$next_dir/bin/mhm"
+    chmod 755 "$next_dir/bin/mhm"
+    cp -R "$REPO_DIR/frontend/dist" "$next_dir/web"
+    if [[ -d "$REPO_DIR/skills/mac-host-monitor" ]]; then
+      mkdir -p "$next_dir/skills"
+      cp -R "$REPO_DIR/skills/mac-host-monitor" "$next_dir/skills/mac-host-monitor"
+    fi
     cat > "$next_dir/build-meta.json" <<EOF
 {
   "version": "${pkg_ver}",
@@ -725,6 +696,9 @@ EOF
 }
 EOF
   fi
+
+  echo ">>> 校验待切换二进制 (mhm version --json)..."
+  env -u MONITOR_DATA_DIR "$next_dir/bin/mhm" version --json >/dev/null
 
   if [[ -d "$prev_dir" ]]; then
     mv "$prev_dir" "$prev_old"
@@ -744,7 +718,12 @@ cmd_build() {
   ensure_dirs
   build_and_stage_app
   echo ">>> 平滑重启一体化监控台 (local.monitor.web)..."
-  launchctl kickstart -k "gui/${UID_NUM}/local.monitor.web" >/dev/null 2>&1 || bootstrap_label "local.monitor.web"
+  if [[ ! -f "$LAUNCH_AGENTS_DIR/local.monitor.web.plist" ]] || grep -q "server\.mjs" "$LAUNCH_AGENTS_DIR/local.monitor.web.plist"; then
+    write_plists
+    bootstrap_label "local.monitor.web"
+  else
+    launchctl kickstart -k "gui/${UID_NUM}/local.monitor.web" >/dev/null 2>&1 || bootstrap_label "local.monitor.web"
+  fi
   for _ in $(seq 1 20); do
     if curl -fsS "http://127.0.0.1:${WEB_PORT}/api/health" >/dev/null 2>&1; then
       break
@@ -774,7 +753,7 @@ install_mhm_wrapper() {
   fi
   cat > "${bin_dir}/mhm" <<EOF
 #!/usr/bin/env bash
-exec "${NODE_BIN_RESOLVED}" --no-warnings=ExperimentalWarning "${APP_RUNTIME_DIR}/mhm.mjs" "\$@"
+exec "${APP_RUNTIME_DIR}/bin/mhm" "\$@"
 EOF
   chmod 755 "${bin_dir}/mhm"
   echo "[OK] 已安装全局 CLI 命令：${bin_dir}/mhm"

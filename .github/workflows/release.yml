@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to package and publish (e.g. v1.2.0)'
+        description: 'Release tag to package and publish (e.g. v2.0.0)'
         required: true
         type: string
 
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: macos-14
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -31,32 +31,51 @@ jobs:
         with:
           node-version: '22'
           cache: 'pnpm'
-          cache-dependency-path: app/pnpm-lock.yaml
+          cache-dependency-path: frontend/pnpm-lock.yaml
 
-      - name: Install dependencies
-        working-directory: app
-        run: pnpm install --frozen-lockfile
+      - name: Setup Rust toolchain (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
-      - name: Build and package dist tarball
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+
+      - name: Install and build frontend SPA
+        working-directory: frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm run build
+
+      - name: Run Rust workspace tests
+        working-directory: backend
+        run: cargo test --workspace
+
+      - name: Package darwin-arm64 and darwin-x86_64 tarballs
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
           TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
           echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
           chmod +x scripts/package-release.sh
-          ./scripts/package-release.sh "$TAG"
+          ./scripts/package-release.sh "$TAG" --target aarch64-apple-darwin --skip-frontend
+          ./scripts/package-release.sh "$TAG" --target x86_64-apple-darwin --skip-frontend
 
       - name: Publish GitHub Release with prebuilt assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${RELEASE_TAG}"
-          TARBALL="release-dist/mac-host-monitor-${TAG}-dist.tar.gz"
+          ARM64_TAR="release-dist/mac-host-monitor-${TAG}-darwin-arm64.tar.gz"
+          X64_TAR="release-dist/mac-host-monitor-${TAG}-darwin-x86_64.tar.gz"
           CHECKSUMS="release-dist/SHA256SUMS.txt"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$TARBALL" "$CHECKSUMS" --clobber
+            gh release upload "$TAG" "$ARM64_TAR" "$X64_TAR" "$CHECKSUMS" --clobber
           else
-            gh release create "$TAG" "$TARBALL" "$CHECKSUMS" \
+            gh release create "$TAG" "$ARM64_TAR" "$X64_TAR" "$CHECKSUMS" \
               --title "Mac Host Monitor ${TAG}" \
               --generate-notes
           fi
