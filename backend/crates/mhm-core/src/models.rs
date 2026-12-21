@@ -236,6 +236,50 @@ pub struct ServiceCheckHourlyRow {
     pub last_incident_layers_json: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct LatestServiceCheckRow {
+    pub ts: i64,
+    pub service_id: String,
+    pub status: String,
+    pub latency_ms: i64,
+    pub summary: String,
+    pub layers_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletePairingDbInput {
+    pub token_row_id: String,
+    pub default_node_id: String,
+    pub node_name: String,
+    pub node_token_hash: String,
+    pub chip: String,
+    pub os_version: String,
+    pub arch: String,
+    pub core_count: i64,
+    pub memory_gb: f64,
+    pub lan_ip: String,
+    pub tailscale_ip: String,
+    pub agent_version: String,
+    pub agent_commit: String,
+    pub agent_built_at: String,
+    pub now_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PairedNodeTelemetryDbPatch {
+    pub chip: String,
+    pub os_version: String,
+    pub arch: String,
+    pub core_count: i64,
+    pub memory_gb: f64,
+    pub lan_ip: String,
+    pub tailscale_ip: String,
+    pub agent_version: String,
+    pub agent_commit: String,
+    pub agent_built_at: String,
+    pub last_seen_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeLayer {
     pub text: String,

@@ -2,10 +2,10 @@ pub mod auth;
 
 use anyhow::Result;
 use axum::{
-    body::Body,
-    extract::{Path as AxumPath, Query, Request, State},
-    http::{header, HeaderValue, Method, StatusCode, Uri},
-    middleware,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    middleware::{self, Next},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Redirect, Response,
@@ -14,12 +14,15 @@ use axum::{
     Json, Router,
 };
 use chrono::Utc;
+use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::convert::Infallible;
+use std::io::Read;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tower_http::{
@@ -37,20 +40,38 @@ use mhm_core::beszel::{
 };
 use mhm_core::config::AppConfig;
 use mhm_core::discovery::{discover_local_services, get_node_onboarding_info};
+use mhm_core::fleet::{
+    ensure_hub_local_token, verify_hub_local_token, CompletePairingInput, NodeRegistry,
+    NodeTelemetryPayload, RpcResponse, RpcStreamMsg,
+};
 use mhm_core::logs::{
     get_victoria_logs_tail_url, list_log_hosts, list_log_services, normalize_level,
     normalize_log_host, query_logs, LogQueryParams,
 };
-use mhm_core::models::{AlertRulePatch, HealthPayload, HostSummary, LogEntry, VersionPayload};
+use mhm_core::models::{AlertRulePatch, HealthPayload, HostSummary, LogEntry};
 use mhm_core::probes::{
     delete_dropin_service, normalize_service_range, save_dropin_service, test_service_definition,
     ProbeScheduler, ServiceDef,
 };
 use mhm_core::store::MonitorStore;
 use mhm_core::telemetry::{CollectorSnapshot, LocalCollector};
-use mhm_core::version::{get_build_meta, BuildMeta, RELEASES_PAGE_URL, REPO_SLUG};
+use mhm_core::updater::{
+    job_signature, read_update_job_state, start_background_web_update, ReleaseWatcher,
+};
+use mhm_core::version::{get_build_meta, BuildMeta};
 
 use crate::auth::{cf_access_middleware, AuthState};
+
+static READONLY_RPC_METHODS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    HashSet::from([
+        "discover_services",
+        "list_services",
+        "get_doctor",
+        "list_log_sources",
+        "check_updates",
+        "list_workloads",
+    ])
+});
 
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -69,11 +90,16 @@ pub struct AppState {
     pub collector: Arc<LocalCollector>,
     pub probes: Arc<ProbeScheduler>,
     pub alerts: Arc<AlertEngine>,
+    pub fleet: Arc<NodeRegistry>,
+    pub release_watcher: Arc<ReleaseWatcher>,
     pub http: reqwest::Client,
     pub auth: AuthState,
     pub boot_meta: BuildMeta,
     pub started_at: Instant,
     pub web_dir: PathBuf,
+    pub port: u16,
+    pub gateway_enabled: bool,
+    pub gateway_port: u16,
 }
 
 fn round_to(val: f64, places: i32) -> f64 {
@@ -121,155 +147,9 @@ fn compute_cpu_pct(snap: &CollectorSnapshot, beszel_latest: Option<&Value>, is_l
 
 impl AppState {
     pub async fn list_managed_hosts(&self) -> Vec<HostSummary> {
-        let local_name = get_local_host_name(&self.config);
-        let snap = self.collector.snapshot().await;
-        let beszel_hosts = list_beszel_hosts(&self.config);
-        let local_beszel = beszel_hosts.iter().find(|b| b.is_local);
-        let local_beszel_stats =
-            local_beszel.and_then(|b| get_beszel_latest_stats(&self.config, &b.id));
-        let local_cpu = compute_cpu_pct(&snap, local_beszel_stats.as_ref(), true);
-
-        let mut hosts = vec![HostSummary {
-            id: local_beszel
-                .map(|b| b.id.clone())
-                .unwrap_or_else(|| "local".to_string()),
-            name: local_name.clone(),
-            host: if !snap.meta.tailscale_ip.is_empty() {
-                snap.meta.tailscale_ip.clone()
-            } else {
-                snap.meta.lan_ip.clone()
-            },
-            port: "8095".to_string(),
-            status: "up".to_string(),
-            is_local: true,
-            info: local_beszel
-                .map(|b| b.info.clone())
-                .unwrap_or_else(|| json!({})),
-            role: Some("hub".to_string()),
-            source: Some("local".to_string()),
-            chip: Some(snap.meta.chip.clone()),
-            memory_gb: if snap.meta.memory_gb > 0.0 {
-                Some(snap.meta.memory_gb)
-            } else {
-                None
-            },
-            os_version: Some(snap.meta.os_version.clone()),
-            arch: Some(snap.meta.arch.clone()),
-            core_count: Some(snap.meta.core_count),
-            lan_ip: Some(snap.meta.lan_ip.clone()),
-            tailscale_ip: if snap.meta.tailscale_ip.is_empty() {
-                None
-            } else {
-                Some(snap.meta.tailscale_ip.clone())
-            },
-            agent_version: Some(self.boot_meta.tag.clone()),
-            last_seen_at: Some(Utc::now().timestamp_millis()),
-            rpc_connected: Some(true),
-            cpu_pct: Some(local_cpu),
-        }];
-
-        if let Ok(paired) = self.store.list_paired_nodes() {
-            for n in paired {
-                let ip = if !n.tailscale_ip.is_empty() {
-                    n.tailscale_ip.clone()
-                } else if !n.lan_ip.is_empty() {
-                    n.lan_ip.clone()
-                } else {
-                    "node".to_string()
-                };
-                hosts.push(HostSummary {
-                    id: n.id,
-                    name: n.name,
-                    host: ip,
-                    port: "node".to_string(),
-                    status: normalize_host_status(&n.status),
-                    is_local: false,
-                    info: serde_json::from_str(&n.meta_json).unwrap_or_else(|_| json!({})),
-                    role: Some("node".to_string()),
-                    source: Some("paired".to_string()),
-                    chip: if n.chip.is_empty() {
-                        None
-                    } else {
-                        Some(n.chip)
-                    },
-                    memory_gb: if n.memory_gb > 0.0 {
-                        Some(n.memory_gb)
-                    } else {
-                        None
-                    },
-                    os_version: if n.os_version.is_empty() {
-                        None
-                    } else {
-                        Some(n.os_version)
-                    },
-                    arch: if n.arch.is_empty() {
-                        None
-                    } else {
-                        Some(n.arch)
-                    },
-                    core_count: if n.core_count > 0 {
-                        Some(n.core_count)
-                    } else {
-                        None
-                    },
-                    lan_ip: if n.lan_ip.is_empty() {
-                        None
-                    } else {
-                        Some(n.lan_ip)
-                    },
-                    tailscale_ip: if n.tailscale_ip.is_empty() {
-                        None
-                    } else {
-                        Some(n.tailscale_ip)
-                    },
-                    agent_version: if n.agent_version.is_empty() {
-                        None
-                    } else {
-                        Some(n.agent_version)
-                    },
-                    last_seen_at: if n.last_seen_at > 0 {
-                        Some(n.last_seen_at)
-                    } else {
-                        None
-                    },
-                    rpc_connected: None,
-                    cpu_pct: None,
-                });
-            }
-        }
-
-        for b in beszel_hosts {
-            if b.is_local || b.name.eq_ignore_ascii_case(&local_name) {
-                continue;
-            }
-            if hosts.iter().any(|h| h.name.eq_ignore_ascii_case(&b.name)) {
-                continue;
-            }
-            hosts.push(HostSummary {
-                id: b.id,
-                name: b.name,
-                host: b.host,
-                port: b.port,
-                status: normalize_host_status(&b.status),
-                is_local: false,
-                info: b.info,
-                role: Some("beszel".to_string()),
-                source: Some("beszel".to_string()),
-                chip: None,
-                memory_gb: None,
-                os_version: None,
-                arch: None,
-                core_count: None,
-                lan_ip: None,
-                tailscale_ip: None,
-                agent_version: None,
-                last_seen_at: None,
-                rpc_connected: None,
-                cpu_pct: None,
-            });
-        }
-
-        hosts
+        self.fleet
+            .list_managed_hosts(&self.config, &self.store, &self.collector, &self.boot_meta)
+            .await
     }
 
     pub async fn build_overview(
@@ -277,6 +157,13 @@ impl AppState {
         host_param: Option<&str>,
         range_param: Option<&str>,
     ) -> Value {
+        if let Some(node) = self.fleet.resolve_paired_node(&self.store, host_param) {
+            return self
+                .fleet
+                .build_paired_node_overview(&self.store, &node, range_param)
+                .await;
+        }
+
         let range = match range_param {
             Some("24h") => "24h",
             Some("7d") => "7d",
@@ -286,87 +173,6 @@ impl AppState {
         let snap = self.collector.snapshot().await;
         let beszel_hosts = list_beszel_hosts(&self.config);
         let fallback_local_name = get_local_host_name(&self.config);
-
-        // Paired node overview fallback until Phase 4 wires live paired-node telemetry registry.
-        if let Some(hp) = host_param.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(paired) = self.store.list_paired_nodes() {
-                if let Some(node) = paired
-                    .into_iter()
-                    .find(|n| n.name.eq_ignore_ascii_case(hp) || n.id == hp)
-                {
-                    let node_ip = if !node.tailscale_ip.is_empty() {
-                        node.tailscale_ip.clone()
-                    } else {
-                        node.lan_ip.clone()
-                    };
-                    return json!({
-                        "ts": Utc::now().timestamp_millis(),
-                        "range": range,
-                        "host": {
-                            "id": node.id,
-                            "name": node.name,
-                            "status": normalize_host_status(&node.status),
-                            "isLocal": false,
-                            "meta": {
-                                "hostname": node.name,
-                                "chip": if node.chip.is_empty() { "Mac" } else { &node.chip },
-                                "osVersion": node.os_version,
-                                "arch": node.arch,
-                                "coreCount": node.core_count,
-                                "lanIp": node.lan_ip,
-                                "tailscaleIp": node_ip,
-                            },
-                            "uptimeSec": 0,
-                        },
-                        "cpu": {
-                            "pct": 0.0,
-                            "breakdown": { "user": 0.0, "system": 0.0, "idle": 100.0 },
-                            "loadAvg": [0.0, 0.0, 0.0],
-                            "pFreqMhz": 0,
-                            "sFreqMhz": 0,
-                            "powerW": 0.0,
-                            "activeRatioPct": 0.0,
-                            "cores": [],
-                        },
-                        "memory": {
-                            "totalGb": node.memory_gb,
-                            "usedGb": 0.0,
-                            "pct": 0.0,
-                            "pressurePct": 0,
-                            "pressureLevel": 0,
-                            "swapTotalGb": 0.0,
-                            "swapUsedGb": 0.0,
-                            "powerW": 0.0,
-                            "breakdown": Value::Null,
-                        },
-                        "gpu": {
-                            "name": "Apple GPU",
-                            "pct": 0.0,
-                            "freqMhz": 0,
-                            "memUsedGb": 0.0,
-                            "memAllocGb": 0.0,
-                            "powerW": 0.0,
-                        },
-                        "power": {
-                            "sysW": 0.0, "chipW": 0.0, "dcInW": 0.0,
-                            "cpuW": 0.0, "gpuW": 0.0, "aneW": 0.0, "ramDcsW": 0.0,
-                        },
-                        "thermal": {
-                            "cpuAvg": 0.0, "gpuAvg": 0.0, "maxTemp": 0.0,
-                            "fanRpm": 0, "fanMaxRpm": 4900, "sensors": [],
-                        },
-                        "disk": {
-                            "totalGb": 0.0, "usedGb": 0.0, "pct": 0.0,
-                            "readMb": 0.0, "writeMb": 0.0,
-                            "totalReadTb": 0.0, "totalWriteTb": 0.0, "nandTemp": 0.0,
-                        },
-                        "network": { "inMb": 0.0, "outMb": 0.0, "interfaces": [] },
-                        "history": [],
-                        "services": [],
-                    });
-                }
-            }
-        }
 
         let selected = host_param
             .and_then(|hp| {
@@ -1009,12 +815,72 @@ pub fn build_cors_layer(origins: &[String]) -> Option<CorsLayer> {
     }
 }
 
+fn register_node_protocol_routes(router: Router<AppState>) -> Router<AppState> {
+    router
+        .route("/api/node/ping", get(node_ping_handler))
+        .route(
+            "/api/nodes/pair/complete",
+            post(nodes_pair_complete_handler),
+        )
+        .route("/api/node/telemetry", post(node_telemetry_handler))
+        .route(
+            "/api/node/logs/ingest",
+            post(node_logs_ingest_handler).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route("/api/node/rpc/stream", get(node_rpc_stream_handler))
+        .route("/api/node/rpc/result", post(node_rpc_result_handler))
+}
+
+async fn internal_ipc_guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let headers = req.headers();
+    let via_cf = headers.contains_key("cf-ray") || headers.contains_key("cf-connecting-ip");
+    if via_cf {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Forbidden: internal loopback endpoint" })),
+        )
+            .into_response();
+    }
+    let supplied = headers
+        .get("x-hub-local-token")
+        .and_then(|v| v.to_str().ok());
+    if !verify_hub_local_token(&state.config.data_dir, supplied) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized internal IPC call" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
 pub fn build_management_router(state: AppState, cors_origins: &[String]) -> Router {
     let assets_dir = state.web_dir.join("assets");
-    let router = Router::new()
+    let internal_router = Router::new()
+        .route("/nodes", get(internal_nodes_handler))
+        .route("/nodes/overview", get(internal_nodes_overview_handler))
+        .route("/nodes/workloads", get(internal_nodes_workloads_handler))
+        .route("/nodes/services", get(internal_nodes_services_handler))
+        .route("/nodes/{id}/rpc", post(internal_node_rpc_handler))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            internal_ipc_guard,
+        ));
+
+    let base_router = Router::new()
         .route("/api/health", get(health_handler))
         .route("/api/version", get(version_handler))
         .route("/api/update/status", get(update_status_handler))
+        .route("/api/update/start", post(update_start_handler))
+        .route("/api/nodes", get(nodes_list_handler))
+        .route("/api/nodes/pair", post(nodes_pair_create_handler))
+        .route("/api/nodes/pair/{id}", delete(nodes_pair_revoke_handler))
+        .route(
+            "/api/nodes/{id}/rotate-token",
+            post(nodes_rotate_token_handler),
+        )
+        .route("/api/nodes/{id}/update", post(nodes_trigger_update_handler))
+        .route("/api/nodes/{id}", delete(nodes_unpair_handler))
         .route("/api/hosts", get(hosts_handler))
         .route("/api/overview", get(overview_handler))
         .route("/api/stream", get(stream_handler))
@@ -1048,8 +914,11 @@ pub fn build_management_router(state: AppState, cors_origins: &[String]) -> Rout
             get(|| async { Redirect::temporary("/select/vmui/") }),
         )
         .route("/select/{*path}", any(victoria_proxy_handler))
+        .nest("/api/internal", internal_router)
         .nest_service("/assets", ServeDir::new(assets_dir))
-        .fallback(spa_fallback_handler)
+        .fallback(spa_fallback_handler);
+
+    let router = register_node_protocol_routes(base_router)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             cf_access_middleware,
@@ -1063,21 +932,8 @@ pub fn build_management_router(state: AppState, cors_origins: &[String]) -> Rout
     }
 }
 
-pub fn build_node_gateway_router(boot_meta: BuildMeta) -> Router {
-    Router::new()
-        .route(
-            "/api/node/ping",
-            get(move || {
-                let tag = boot_meta.tag.clone();
-                async move {
-                    Json(json!({
-                        "ok": true,
-                        "role": "node-gateway",
-                        "version": tag,
-                    }))
-                }
-            }),
-        )
+pub fn build_node_gateway_router(state: AppState) -> Router {
+    register_node_protocol_routes(Router::new())
         .fallback(|| async {
             (
                 StatusCode::NOT_FOUND,
@@ -1086,10 +942,12 @@ pub fn build_node_gateway_router(boot_meta: BuildMeta) -> Router {
                 })),
             )
         })
+        .with_state(state)
 }
 
 pub async fn run_server(cfg: AppConfig, opts: ServerOptions) -> Result<()> {
     let store = MonitorStore::open(&cfg.data_dir)?;
+    let _ = ensure_hub_local_token(&cfg.data_dir)?;
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .build()?;
@@ -1104,6 +962,20 @@ pub async fn run_server(cfg: AppConfig, opts: ServerOptions) -> Result<()> {
         store.clone(),
         Arc::clone(&alerts),
     );
+    let fleet = NodeRegistry::new();
+    fleet.start_watchdog(
+        http.clone(),
+        cfg.clone(),
+        store.clone(),
+        Arc::clone(&alerts),
+    );
+    let release_watcher = ReleaseWatcher::new(&cfg.data_dir, &boot_meta);
+    release_watcher.start(http.clone(), cfg.clone(), boot_meta.clone());
+
+    let gateway_enabled = std::env::var("NODE_GATEWAY_ENABLED")
+        .map(|v| !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+        && opts.gateway_port != opts.port;
 
     let state = AppState {
         config: cfg,
@@ -1111,11 +983,16 @@ pub async fn run_server(cfg: AppConfig, opts: ServerOptions) -> Result<()> {
         collector: Arc::clone(&collector),
         probes: Arc::clone(&probes),
         alerts: Arc::clone(&alerts),
+        fleet: Arc::clone(&fleet),
+        release_watcher: Arc::clone(&release_watcher),
         http,
         auth: AuthState::default(),
         boot_meta: boot_meta.clone(),
         started_at: Instant::now(),
         web_dir: opts.web_dir.clone(),
+        port: opts.port,
+        gateway_enabled,
+        gateway_port: opts.gateway_port,
     };
 
     let hw_state = state.clone();
@@ -1179,9 +1056,9 @@ pub async fn run_server(cfg: AppConfig, opts: ServerOptions) -> Result<()> {
         state.config.victoria_logs_url
     );
 
-    if opts.gateway_port != opts.port {
+    if gateway_enabled {
         let gw_addr = format!("{}:{}", opts.gateway_host, opts.gateway_port);
-        let gw_app = build_node_gateway_router(boot_meta);
+        let gw_app = build_node_gateway_router(state.clone());
         let gw_listener = tokio::net::TcpListener::bind(&gw_addr).await?;
         tracing::info!("Node gateway listening on http://{}", gw_addr);
         tokio::select! {
@@ -1196,6 +1073,8 @@ pub async fn run_server(cfg: AppConfig, opts: ServerOptions) -> Result<()> {
 
     hw_task.abort();
     prune_task.abort();
+    release_watcher.stop();
+    fleet.stop_watchdog();
     probes.stop();
     collector.stop();
     Ok(())
@@ -1239,25 +1118,626 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthPayload> {
     })
 }
 
-async fn version_handler(State(state): State<AppState>) -> Json<VersionPayload> {
-    Json(VersionPayload {
-        ok: true,
-        checked_at: Utc::now().to_rfc3339(),
-        cached: true,
-        repo: REPO_SLUG.to_string(),
-        releases_url: RELEASES_PAGE_URL.to_string(),
-        current: state.boot_meta.clone(),
-        latest: None,
-        update_available: false,
-        job: None,
-    })
+#[derive(Deserialize)]
+struct VersionQuery {
+    refresh: Option<String>,
+    force: Option<String>,
+}
+
+async fn version_handler(
+    State(state): State<AppState>,
+    Query(q): Query<VersionQuery>,
+) -> Json<Value> {
+    let force = q.refresh.as_deref() == Some("1") || q.force.as_deref() == Some("1");
+    let check = state
+        .release_watcher
+        .refresh(&state.http, &state.config, &state.boot_meta, force)
+        .await;
+    let job = read_update_job_state(&state.config.data_dir);
+    let mut val = serde_json::to_value(check).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "current".to_string(),
+            serde_json::to_value(&state.boot_meta).unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "job".to_string(),
+            job.and_then(|j| serde_json::to_value(j).ok())
+                .unwrap_or(Value::Null),
+        );
+    }
+    Json(val)
 }
 
 async fn update_status_handler(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "boot": state.boot_meta,
-        "job": Value::Null,
+        "job": read_update_job_state(&state.config.data_dir),
     }))
+}
+
+#[derive(Deserialize, Default)]
+struct UpdateStartBody {
+    version: Option<String>,
+}
+
+async fn update_start_handler(
+    State(state): State<AppState>,
+    body: Option<Json<UpdateStartBody>>,
+) -> Response {
+    let ver = body
+        .and_then(|Json(b)| b.version)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match start_background_web_update(&state.http, &state.config, ver.as_deref()).await {
+        Ok(res) => {
+            state.release_watcher.notify();
+            (StatusCode::ACCEPTED, Json(json!(res))).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// ==================== SHARED SUB-NODE PROTOCOL HANDLERS ====================
+
+async fn node_ping_handler(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "role": "node-gateway",
+        "version": state.boot_meta.version,
+    }))
+}
+
+async fn nodes_pair_complete_handler(
+    State(state): State<AppState>,
+    body: Result<Json<CompletePairingInput>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(input)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid pairing payload" })),
+        )
+            .into_response();
+    };
+    match state
+        .fleet
+        .complete_pairing(&state.config, &state.store, input)
+        .await
+    {
+        Ok(issued) => (StatusCode::OK, Json(json!(issued))).into_response(),
+        Err(err) => {
+            let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST);
+            (status, Json(json!({ "error": err.message }))).into_response()
+        }
+    }
+}
+
+async fn node_telemetry_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<NodeTelemetryPayload>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let Some(node) = state.fleet.authenticate_node_bearer(&state.store, auth) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized node token" })),
+        )
+            .into_response();
+    };
+    let Ok(Json(payload)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid telemetry payload" })),
+        )
+            .into_response();
+    };
+    state
+        .fleet
+        .ingest_telemetry(
+            &state.http,
+            &state.config,
+            &state.store,
+            &state.alerts,
+            &node,
+            payload,
+        )
+        .await;
+    Json(json!({
+        "ok": true,
+        "ts": Utc::now().timestamp_millis(),
+    }))
+    .into_response()
+}
+
+async fn node_logs_ingest_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let Some(node) = state.fleet.authenticate_node_bearer(&state.store, auth) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized node token" })),
+        )
+            .into_response();
+    };
+
+    let ce = headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    let is_gzip = ce.contains("gzip") || (body.len() >= 2 && body[0] == 0x1f && body[1] == 0x8b);
+    let raw_bytes: Vec<u8> = if is_gzip {
+        let mut decoder = GzDecoder::new(&body[..]);
+        let mut out = Vec::new();
+        if decoder.read_to_end(&mut out).is_err() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Invalid gzip log payload" })),
+            )
+                .into_response();
+        }
+        out
+    } else {
+        body.to_vec()
+    };
+
+    let text = String::from_utf8_lossy(&raw_bytes).trim().to_string();
+    if text.is_empty() {
+        return Json(json!({ "ok": true, "ingested": 0 })).into_response();
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut push_obj = |val: Value| {
+        if let Value::Object(mut map) = val {
+            map.insert("host".to_string(), Value::String(node.name.clone()));
+            if let Ok(line) = serde_json::to_string(&Value::Object(map)) {
+                out_lines.push(line);
+            }
+        }
+    };
+
+    if text.starts_with('[') {
+        match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Array(arr)) => {
+                for item in arr {
+                    push_obj(item);
+                }
+            }
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "Invalid JSON array log payload" })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                push_obj(val);
+            }
+        }
+    }
+
+    if out_lines.is_empty() {
+        return Json(json!({ "ok": true, "ingested": 0 })).into_response();
+    }
+
+    let target_url = format!(
+        "{}/insert/jsonline?_stream_fields=host,source_type,service&_msg_field=message&_time_field=timestamp",
+        state.config.victoria_logs_url
+    );
+    let mut payload = out_lines.join("\n");
+    payload.push('\n');
+    match state
+        .http
+        .post(&target_url)
+        .timeout(Duration::from_secs(8))
+        .header(header::CONTENT_TYPE, "application/x-ndjson")
+        .body(payload)
+        .send()
+        .await
+    {
+        Ok(upstream) if upstream.status().is_success() => Json(json!({
+            "ok": true,
+            "ingested": out_lines.len(),
+        }))
+        .into_response(),
+        Ok(upstream) => {
+            let status = upstream.status().as_u16();
+            let msg = upstream.text().await.unwrap_or_default();
+            let snippet: String = msg.chars().take(160).collect();
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("VictoriaLogs ingest HTTP {status}: {snippet}") })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("VictoriaLogs unreachable: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn node_rpc_stream_handler(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let Some(node) = state.fleet.authenticate_node_bearer(&state.store, auth) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized node token" })),
+        )
+            .into_response();
+    };
+
+    let (stream_id, mut rpc_rx) = state.fleet.register_rpc_stream(&node.id).await;
+    let fleet = Arc::clone(&state.fleet);
+    let node_id = node.id.clone();
+    let node_name = node.name.clone();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
+
+    tokio::spawn(async move {
+        let connected = json!({
+            "nodeId": node_id,
+            "nodeName": node_name,
+            "ts": Utc::now().timestamp_millis(),
+        });
+        if tx
+            .send(Ok(Event::default()
+                .event("connected")
+                .data(connected.to_string())))
+            .is_ok()
+        {
+            let mut ping_ticker = tokio::time::interval(Duration::from_secs(20));
+            ping_ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => break,
+                    _ = ping_ticker.tick() => {
+                        if tx
+                            .send(Ok(Event::default()
+                                .event("ping")
+                                .data(Utc::now().timestamp_millis().to_string())))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    msg = rpc_rx.recv() => match msg {
+                        Some(RpcStreamMsg::Request(req)) => {
+                            if let Ok(data) = serde_json::to_string(&req) {
+                                if tx
+                                    .send(Ok(Event::default().event("rpc").data(data)))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        Some(RpcStreamMsg::Close) | None => break,
+                    }
+                }
+            }
+        }
+        fleet.unregister_rpc_stream(&node_id, &stream_id).await;
+    });
+
+    Sse::new(UnboundedReceiverStream::new(rx))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(20))
+                .text("ping"),
+        )
+        .into_response()
+}
+
+async fn node_rpc_result_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<RpcResponse>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let Some(node) = state.fleet.authenticate_node_bearer(&state.store, auth) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "Unauthorized node token" })),
+        )
+            .into_response();
+    };
+    let Ok(Json(res)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid RPC result" })),
+        )
+            .into_response();
+    };
+    let matched = state.fleet.resolve_rpc_result(&node.id, res).await;
+    Json(json!({ "ok": true, "matched": matched })).into_response()
+}
+
+// ==================== LOOPBACK INTERNAL IPC HANDLERS ====================
+
+async fn internal_nodes_handler(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({ "hosts": state.list_managed_hosts().await }))
+}
+
+async fn internal_nodes_overview_handler(
+    State(state): State<AppState>,
+    Query(q): Query<OverviewQuery>,
+) -> Response {
+    let Some(node) = state
+        .fleet
+        .resolve_paired_node(&state.store, q.host.as_deref())
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Paired node not found" })),
+        )
+            .into_response();
+    };
+    let ov = state
+        .fleet
+        .build_paired_node_overview(&state.store, &node, q.range.as_deref())
+        .await;
+    Json(ov).into_response()
+}
+
+async fn internal_nodes_workloads_handler(
+    State(state): State<AppState>,
+    Query(q): Query<HostOnlyQuery>,
+) -> Response {
+    let Some(node) = state
+        .fleet
+        .resolve_paired_node(&state.store, q.host.as_deref())
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Paired node not found" })),
+        )
+            .into_response();
+    };
+    Json(json!({
+        "host": node.name,
+        "containers": state.fleet.get_node_containers(&node.id).await,
+        "processes": state.fleet.get_node_processes(&node.id).await,
+    }))
+    .into_response()
+}
+
+async fn internal_nodes_services_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ServicesQuery>,
+) -> Response {
+    let range = normalize_service_range(q.range.as_deref());
+    let Some(node) = state
+        .fleet
+        .resolve_paired_node(&state.store, q.host.as_deref())
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Paired node not found" })),
+        )
+            .into_response();
+    };
+    let services = state
+        .fleet
+        .get_node_services_for_range(&state.store, &node, range)
+        .await;
+    Json(json!({
+        "host": node.name,
+        "range": range,
+        "services": services,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct InternalRpcBody {
+    method: Option<String>,
+    params: Option<Value>,
+}
+
+async fn internal_node_rpc_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<InternalRpcBody>>,
+) -> Response {
+    let Some(Json(req_body)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Invalid RPC request body" })),
+        )
+            .into_response();
+    };
+    let method = req_body.method.unwrap_or_default();
+    if !READONLY_RPC_METHODS.contains(method.as_str()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": format!("Forbidden: RPC method \"{method}\" is not allowed on read-only internal IPC")
+            })),
+        )
+            .into_response();
+    }
+    let params = req_body.params.unwrap_or_else(|| json!({}));
+    match state
+        .fleet
+        .call_node_rpc(&state.store, &id, &method, params, 15_000)
+        .await
+    {
+        Ok(result) => Json(json!({ "ok": true, "result": result })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// ==================== ADMIN MULTI-NODE MANAGEMENT HANDLERS ====================
+
+async fn nodes_list_handler(State(state): State<AppState>) -> Json<Value> {
+    let hosts = state.list_managed_hosts().await;
+    let snap = state.collector.snapshot().await;
+    let meta = snap.meta;
+    let preferred_host = if !meta.tailscale_ip.is_empty() {
+        meta.tailscale_ip.as_str()
+    } else if !meta.lan_ip.is_empty() && meta.lan_ip != "127.0.0.1" {
+        meta.lan_ip.as_str()
+    } else {
+        "127.0.0.1"
+    };
+    let recommended_port = if state.gateway_enabled {
+        state.gateway_port
+    } else {
+        state.port
+    };
+    let active_tokens = state.store.list_active_pairing_tokens().unwrap_or_default();
+    Json(json!({
+        "hubName": get_local_host_name(&state.config),
+        "hubVersion": state.boot_meta.tag,
+        "hosts": hosts,
+        "gateway": {
+            "enabled": state.gateway_enabled,
+            "port": state.gateway_port,
+            "tailscaleIp": meta.tailscale_ip,
+            "lanIp": meta.lan_ip,
+            "recommendedUrl": format!("http://{preferred_host}:{recommended_port}"),
+            "cfAccessEnabled": state.config.load_access_config().enabled,
+        },
+        "activeTokens": active_tokens,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PairCreateBody {
+    hub_url: Option<String>,
+    ttl_minutes: Option<i64>,
+}
+
+async fn nodes_pair_create_handler(
+    State(state): State<AppState>,
+    body: Option<Json<PairCreateBody>>,
+) -> Response {
+    let b = body.map(|Json(v)| v).unwrap_or_default();
+    let hub_url = if let Some(u) = b.hub_url.filter(|s| !s.trim().is_empty()) {
+        u
+    } else {
+        let snap = state.collector.snapshot().await;
+        let preferred_host = if !snap.meta.tailscale_ip.is_empty() {
+            snap.meta.tailscale_ip.as_str()
+        } else if !snap.meta.lan_ip.is_empty() && snap.meta.lan_ip != "127.0.0.1" {
+            snap.meta.lan_ip.as_str()
+        } else {
+            "127.0.0.1"
+        };
+        let p = if state.gateway_enabled {
+            state.gateway_port
+        } else {
+            state.port
+        };
+        format!("http://{preferred_host}:{p}")
+    };
+    match state
+        .fleet
+        .create_pairing_token(&state.store, &hub_url, b.ttl_minutes)
+    {
+        Ok(issued) => (StatusCode::CREATED, Json(json!(issued))).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn nodes_pair_revoke_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Json<Value> {
+    let revoked = state.fleet.revoke_pairing_token(&state.store, &id);
+    Json(json!({ "revoked": revoked }))
+}
+
+async fn nodes_rotate_token_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.fleet.rotate_node_token(&state.store, &id).await {
+        Ok(res) => Json(json!(res)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn nodes_trigger_update_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<UpdateStartBody>>,
+) -> Response {
+    let ver = body
+        .and_then(|Json(b)| b.version)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let params = match ver {
+        Some(v) => json!({ "version": v }),
+        None => json!({}),
+    };
+    match state
+        .fleet
+        .call_node_rpc(&state.store, &id, "trigger_update", params, 15_000)
+        .await
+    {
+        Ok(res) => (StatusCode::ACCEPTED, Json(res)).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn nodes_unpair_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let res = state
+        .fleet
+        .unpair_node(&state.http, &state.config, &state.store, &state.alerts, &id)
+        .await;
+    if !res.deleted {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Paired node not found" })),
+        )
+            .into_response();
+    }
+    Json(json!(res)).into_response()
 }
 
 async fn hosts_handler(State(state): State<AppState>) -> Json<Value> {
@@ -1290,6 +1770,8 @@ async fn stream_handler(
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
     let host = q.host;
     let range = q.range.or_else(|| Some("1h".to_string()));
+    let mut ver_rx = state.release_watcher.subscribe();
+    let mut nodes_rx = state.fleet.subscribe();
 
     tokio::spawn(async move {
         let initial_ov = state
@@ -1303,15 +1785,15 @@ async fn stream_handler(
         {
             return;
         }
-        let init_version = json!({
-            "boot": state.boot_meta,
-            "version": Value::Null,
-            "job": Value::Null,
-        });
+        let init_ver = state
+            .release_watcher
+            .get_snapshot(&state.boot_meta, &state.config.data_dir)
+            .await;
+        let mut last_job_sig = job_signature(init_ver.job.as_ref());
         if tx
             .send(Ok(Event::default()
                 .event("version")
-                .data(init_version.to_string())))
+                .data(json!(init_ver).to_string())))
             .is_err()
         {
             return;
@@ -1329,18 +1811,76 @@ async fn stream_handler(
         let mut ticker = tokio::time::interval(Duration::from_millis(2500));
         ticker.tick().await;
         loop {
-            ticker.tick().await;
-            if tx.is_closed() {
-                break;
-            }
-            let ov = state
-                .build_overview(host.as_deref(), range.as_deref())
-                .await;
-            if tx
-                .send(Ok(Event::default().event("overview").data(ov.to_string())))
-                .is_err()
-            {
-                break;
+            tokio::select! {
+                _ = tx.closed() => break,
+                _ = ticker.tick() => {
+                    let ov = state
+                        .build_overview(host.as_deref(), range.as_deref())
+                        .await;
+                    if tx
+                        .send(Ok(Event::default().event("overview").data(ov.to_string())))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let cur_job = read_update_job_state(&state.config.data_dir);
+                    let cur_sig = job_signature(cur_job.as_ref());
+                    if cur_sig != last_job_sig {
+                        last_job_sig = cur_sig;
+                        let snap = state
+                            .release_watcher
+                            .get_snapshot(&state.boot_meta, &state.config.data_dir)
+                            .await;
+                        if tx
+                            .send(Ok(Event::default()
+                                .event("version")
+                                .data(json!(snap).to_string())))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                res = ver_rx.recv() => {
+                    if matches!(res, Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) {
+                        let snap = state
+                            .release_watcher
+                            .get_snapshot(&state.boot_meta, &state.config.data_dir)
+                            .await;
+                        last_job_sig = job_signature(snap.job.as_ref());
+                        if tx
+                            .send(Ok(Event::default()
+                                .event("version")
+                                .data(json!(snap).to_string())))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else if res.is_err() {
+                        break;
+                    }
+                }
+                res = nodes_rx.recv() => {
+                    let meta = match res {
+                        Ok(ev) => Some(ev.meta),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => None,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    };
+                    let mut payload = json!({ "hosts": state.list_managed_hosts().await });
+                    if let (Some(obj), Some(Value::Object(m))) = (payload.as_object_mut(), meta) {
+                        for (k, v) in m {
+                            obj.insert(k, v);
+                        }
+                    }
+                    if tx
+                        .send(Ok(Event::default()
+                            .event("nodes")
+                            .data(payload.to_string())))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -1362,19 +1902,12 @@ async fn containers_handler(
     Query(q): Query<HostOnlyQuery>,
 ) -> Json<Value> {
     let host_param = q.host.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    if let Some(hp) = host_param {
-        if let Ok(paired) = state.store.list_paired_nodes() {
-            if let Some(node) = paired
-                .into_iter()
-                .find(|n| n.name.eq_ignore_ascii_case(hp) || n.id == hp)
-            {
-                return Json(json!({
-                    "host": node.name,
-                    "containers": [],
-                    "processes": [],
-                }));
-            }
-        }
+    if let Some(node) = state.fleet.resolve_paired_node(&state.store, host_param) {
+        return Json(json!({
+            "host": node.name,
+            "containers": state.fleet.get_node_containers(&node.id).await,
+            "processes": state.fleet.get_node_processes(&node.id).await,
+        }));
     }
 
     let hosts = list_beszel_hosts(&state.config);
@@ -1417,6 +1950,21 @@ async fn services_get_handler(
     Query(q): Query<ServicesQuery>,
 ) -> Json<Value> {
     let range = normalize_service_range(q.range.as_deref());
+    if let Some(node) = state
+        .fleet
+        .resolve_paired_node(&state.store, q.host.as_deref())
+    {
+        let checked_at = state.fleet.get_node_live_checked_at(&node).await;
+        let items = state
+            .fleet
+            .get_node_services_for_range(&state.store, &node, range)
+            .await;
+        return Json(json!({
+            "checkedAt": checked_at,
+            "range": range,
+            "services": items,
+        }));
+    }
     let (checked_at, items) = state
         .probes
         .get_snapshots_for_range(&state.store, range, q.host.as_deref())
@@ -1431,8 +1979,67 @@ async fn services_get_handler(
 async fn services_refresh_handler(
     State(state): State<AppState>,
     Query(q): Query<ServicesQuery>,
-) -> Json<Value> {
+) -> Response {
     let range = normalize_service_range(q.range.as_deref());
+    if let Some(node) = state
+        .fleet
+        .resolve_paired_node(&state.store, q.host.as_deref())
+    {
+        match state
+            .fleet
+            .call_node_rpc(
+                &state.store,
+                &node.id,
+                "refresh_services",
+                json!({}),
+                15_000,
+            )
+            .await
+        {
+            Ok(rpc_res) => {
+                let checked_at = rpc_res
+                    .get("checkedAt")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or_else(|| Utc::now().timestamp_millis());
+                if let Some(svcs_val) = rpc_res.get("services") {
+                    if let Ok(svcs) = serde_json::from_value(svcs_val.clone()) {
+                        state
+                            .fleet
+                            .ingest_telemetry(
+                                &state.http,
+                                &state.config,
+                                &state.store,
+                                &state.alerts,
+                                &node,
+                                NodeTelemetryPayload {
+                                    services: Some(svcs),
+                                    services_checked_at: Some(checked_at),
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                    }
+                }
+                let items = state
+                    .fleet
+                    .get_node_services_for_range(&state.store, &node, range)
+                    .await;
+                return Json(json!({
+                    "checkedAt": checked_at,
+                    "range": range,
+                    "services": items,
+                }))
+                .into_response();
+            }
+            Err(err) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+    }
     let _ = state
         .probes
         .run_cycle(&state.http, &state.config, &state.store, &state.alerts)
@@ -1446,23 +2053,92 @@ async fn services_refresh_handler(
         "range": range,
         "services": items,
     }))
+    .into_response()
 }
 
-async fn services_definitions_handler(State(state): State<AppState>) -> Json<Value> {
+async fn services_definitions_handler(
+    State(state): State<AppState>,
+    Query(q): Query<HostOnlyQuery>,
+) -> Response {
+    if let Some(node) = state
+        .fleet
+        .resolve_paired_node(&state.store, q.host.as_deref())
+    {
+        match state
+            .fleet
+            .call_node_rpc(&state.store, &node.id, "list_services", json!({}), 12_000)
+            .await
+        {
+            Ok(res) => {
+                let defs = res
+                    .get("definitions")
+                    .or_else(|| res.get("services"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                return Json(json!({
+                    "definitions": defs,
+                    "interval_seconds": res.get("interval_seconds"),
+                }))
+                .into_response();
+            }
+            Err(err) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "error": err.to_string(),
+                        "definitions": [],
+                        "services": [],
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
     let defs = state
         .probes
         .definitions_without_source_file(&state.config)
         .await;
-    Json(json!({ "definitions": defs }))
+    Json(json!({ "definitions": defs })).into_response()
 }
 
-async fn services_discover_handler(State(state): State<AppState>) -> Json<Value> {
+async fn services_discover_handler(
+    State(state): State<AppState>,
+    Query(q): Query<HostOnlyQuery>,
+) -> Response {
+    if let Some(node) = state
+        .fleet
+        .resolve_paired_node(&state.store, q.host.as_deref())
+    {
+        return match state
+            .fleet
+            .call_node_rpc(
+                &state.store,
+                &node.id,
+                "discover_services",
+                json!({}),
+                15_000,
+            )
+            .await
+        {
+            Ok(res) => Json(res).into_response(),
+            Err(err) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "error": err.to_string(),
+                    "scannedAt": Utc::now().timestamp_millis(),
+                    "candidates": [],
+                })),
+            )
+                .into_response(),
+        };
+    }
     let blob = state.probes.definitions_blob(&state.config).await;
-    Json(discover_local_services(&blob).await)
+    Json(discover_local_services(&blob).await).into_response()
 }
 
 async fn services_test_handler(
     State(state): State<AppState>,
+    Query(q): Query<HostOnlyQuery>,
     body: Result<Json<ServiceDef>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let Ok(Json(def)) = body else {
@@ -1481,6 +2157,24 @@ async fn services_test_handler(
         )
             .into_response();
     }
+    let host_target = q.host.as_deref().or(def.host.as_deref());
+    if let Some(node) = state.fleet.resolve_paired_node(&state.store, host_target) {
+        let mut local_def = def;
+        local_def.host = Some("local".to_string());
+        let params = serde_json::to_value(&local_def).unwrap_or_else(|_| json!({}));
+        return match state
+            .fleet
+            .call_node_rpc(&state.store, &node.id, "test_service", params, 15_000)
+            .await
+        {
+            Ok(res) => Json(res).into_response(),
+            Err(err) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response(),
+        };
+    }
     let result = test_service_definition(&state.http, &state.config, &def).await;
     Json(result).into_response()
 }
@@ -1498,6 +2192,54 @@ async fn services_upsert_handler(
             .into_response();
     };
     let range = normalize_service_range(q.range.as_deref());
+    let host_target = q.host.as_deref().or(def.host.as_deref());
+    if let Some(node) = state.fleet.resolve_paired_node(&state.store, host_target) {
+        let mut local_def = def;
+        local_def.host = Some("local".to_string());
+        let params = serde_json::to_value(&local_def).unwrap_or_else(|_| json!({}));
+        return match state
+            .fleet
+            .call_node_rpc(&state.store, &node.id, "upsert_service", params, 15_000)
+            .await
+        {
+            Ok(res) => {
+                if let Some(svcs_val) = res.get("services") {
+                    if let Ok(svcs) = serde_json::from_value(svcs_val.clone()) {
+                        state
+                            .fleet
+                            .ingest_telemetry(
+                                &state.http,
+                                &state.config,
+                                &state.store,
+                                &state.alerts,
+                                &node,
+                                NodeTelemetryPayload {
+                                    services: Some(svcs),
+                                    services_checked_at: Some(Utc::now().timestamp_millis()),
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                    }
+                }
+                let items = state
+                    .fleet
+                    .get_node_services_for_range(&state.store, &node, range)
+                    .await;
+                Json(json!({
+                    "saved": res.get("saved").cloned().unwrap_or(Value::Null),
+                    "range": range,
+                    "services": items,
+                }))
+                .into_response()
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response(),
+        };
+    }
     let saved = match save_dropin_service(&state.config, &def) {
         Ok(s) => s,
         Err(err) => {
@@ -1530,6 +2272,68 @@ async fn services_delete_handler(
     Query(q): Query<ServicesQuery>,
 ) -> Response {
     let range = normalize_service_range(q.range.as_deref());
+    if let Some(node) = state
+        .fleet
+        .resolve_paired_node(&state.store, q.host.as_deref())
+    {
+        return match state
+            .fleet
+            .call_node_rpc(
+                &state.store,
+                &node.id,
+                "remove_service",
+                json!({ "id": id }),
+                15_000,
+            )
+            .await
+        {
+            Ok(res) => {
+                if res.get("deleted").and_then(|v| v.as_bool()) != Some(true) {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({
+                            "error": "仅支持删除子节点 services.d/ 中添加的服务"
+                        })),
+                    )
+                        .into_response();
+                }
+                if let Some(svcs_val) = res.get("services") {
+                    if let Ok(svcs) = serde_json::from_value(svcs_val.clone()) {
+                        state
+                            .fleet
+                            .ingest_telemetry(
+                                &state.http,
+                                &state.config,
+                                &state.store,
+                                &state.alerts,
+                                &node,
+                                NodeTelemetryPayload {
+                                    services: Some(svcs),
+                                    services_checked_at: Some(Utc::now().timestamp_millis()),
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                    }
+                }
+                let items = state
+                    .fleet
+                    .get_node_services_for_range(&state.store, &node, range)
+                    .await;
+                Json(json!({
+                    "deleted": true,
+                    "range": range,
+                    "services": items,
+                }))
+                .into_response()
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response(),
+        };
+    }
     let res = delete_dropin_service(&state.config, &id);
     if !res.deleted {
         return (
@@ -1903,8 +2707,7 @@ mod tests {
         format!("http://{}", addr)
     }
 
-    #[tokio::test]
-    async fn node_gateway_isolates_non_node_routes() {
+    fn make_test_state(dir: &std::path::Path, cfg: AppConfig) -> AppState {
         let meta = BuildMeta {
             version: "2.0.0-alpha.1".into(),
             tag: "v2.0.0-alpha.1".into(),
@@ -1912,7 +2715,42 @@ mod tests {
             built_at: "".into(),
             source: "local-build".into(),
         };
-        let base = spawn_router(build_node_gateway_router(meta)).await;
+        let _ = ensure_hub_local_token(&cfg.data_dir);
+        AppState {
+            store: MonitorStore::open(&cfg.data_dir).unwrap(),
+            collector: LocalCollector::new(),
+            probes: ProbeScheduler::new(),
+            alerts: AlertEngine::new(),
+            fleet: NodeRegistry::new(),
+            release_watcher: ReleaseWatcher::new(&cfg.data_dir, &meta),
+            config: cfg,
+            http: reqwest::Client::new(),
+            auth: AuthState::default(),
+            boot_meta: meta,
+            started_at: Instant::now(),
+            web_dir: dir.to_path_buf(),
+            port: 8095,
+            gateway_enabled: true,
+            gateway_port: 8096,
+        }
+    }
+
+    #[tokio::test]
+    async fn node_gateway_isolates_non_node_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AppConfig {
+            config_dir: dir.path().to_path_buf(),
+            data_dir: dir.path().join("data"),
+            node_env_file: dir.path().join("node.env"),
+            access_env_file: dir.path().join("access.env"),
+            mcp_env_file: dir.path().join("mcp.env"),
+            alerts_env_file: dir.path().join("alerts.env"),
+            services_config_file: None,
+            services_d_dir: dir.path().join("services.d"),
+            victoria_logs_url: "http://127.0.0.1:9".into(),
+            beszel_db_path: dir.path().join("beszel.db"),
+        };
+        let base = spawn_router(build_node_gateway_router(make_test_state(dir.path(), cfg))).await;
         let client = reqwest::Client::new();
 
         let ping = client
@@ -1930,6 +2768,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied.status(), 404);
+
+        let denied_nodes = client
+            .get(format!("{base}/api/nodes"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied_nodes.status(), 404);
     }
 
     #[tokio::test]
@@ -1953,24 +2798,7 @@ mod tests {
             victoria_logs_url: "http://127.0.0.1:9428".into(),
             beszel_db_path: dir.path().join("beszel.db"),
         };
-        let state = AppState {
-            store: MonitorStore::open(dir.path()).unwrap(),
-            collector: LocalCollector::new(),
-            probes: ProbeScheduler::new(),
-            alerts: AlertEngine::new(),
-            config: cfg,
-            http: reqwest::Client::new(),
-            auth: AuthState::default(),
-            boot_meta: BuildMeta {
-                version: "2.0.0-alpha.1".into(),
-                tag: "v2.0.0-alpha.1".into(),
-                commit: "test".into(),
-                built_at: "".into(),
-                source: "local-build".into(),
-            },
-            started_at: Instant::now(),
-            web_dir: dir.path().to_path_buf(),
-        };
+        let state = make_test_state(dir.path(), cfg);
         let base = spawn_router(build_management_router(state, &[])).await;
         let client = reqwest::Client::new();
 
@@ -2005,6 +2833,60 @@ mod tests {
         assert_eq!(cf_internal.status(), 403);
     }
 
+    #[tokio::test]
+    async fn internal_ipc_enforces_token_and_readonly_rpc_allowlist() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AppConfig {
+            config_dir: dir.path().to_path_buf(),
+            data_dir: dir.path().join("data"),
+            node_env_file: dir.path().join("node.env"),
+            access_env_file: dir.path().join("access.env"),
+            mcp_env_file: dir.path().join("mcp.env"),
+            alerts_env_file: dir.path().join("alerts.env"),
+            services_config_file: None,
+            services_d_dir: dir.path().join("services.d"),
+            victoria_logs_url: "http://127.0.0.1:9".into(),
+            beszel_db_path: dir.path().join("beszel.db"),
+        };
+        let state = make_test_state(dir.path(), cfg.clone());
+        let token = ensure_hub_local_token(&cfg.data_dir).unwrap();
+        let base = spawn_router(build_management_router(state, &[])).await;
+        let client = reqwest::Client::new();
+
+        let no_tok = client
+            .get(format!("{base}/api/internal/nodes"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_tok.status(), 401);
+
+        let cf_hdr = client
+            .get(format!("{base}/api/internal/nodes"))
+            .header("cf-ray", "xyz")
+            .header("x-hub-local-token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cf_hdr.status(), 403);
+
+        let ok_nodes = client
+            .get(format!("{base}/api/internal/nodes"))
+            .header("x-hub-local-token", &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_nodes.status(), 200);
+
+        let forbidden_rpc = client
+            .post(format!("{base}/api/internal/nodes/node-1/rpc"))
+            .header("x-hub-local-token", &token)
+            .json(&json!({ "method": "upsert_service", "params": {} }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden_rpc.status(), 403);
+    }
+
     #[test]
     fn normalizes_paired_node_status_strings() {
         assert_eq!(normalize_host_status("online"), "up");
@@ -2028,24 +2910,7 @@ mod tests {
             victoria_logs_url: "http://127.0.0.1:9".into(),
             beszel_db_path: dir.path().join("beszel.db"),
         };
-        let state = AppState {
-            store: MonitorStore::open(&cfg.data_dir).unwrap(),
-            collector: LocalCollector::new(),
-            probes: ProbeScheduler::new(),
-            alerts: AlertEngine::new(),
-            config: cfg,
-            http: reqwest::Client::new(),
-            auth: AuthState::default(),
-            boot_meta: BuildMeta {
-                version: "2.0.0-alpha.1".into(),
-                tag: "v2.0.0-alpha.1".into(),
-                commit: "test".into(),
-                built_at: "".into(),
-                source: "local-build".into(),
-            },
-            started_at: Instant::now(),
-            web_dir: dir.path().to_path_buf(),
-        };
+        let state = make_test_state(dir.path(), cfg);
         let base = spawn_router(build_management_router(state, &[])).await;
         let client = reqwest::Client::new();
 

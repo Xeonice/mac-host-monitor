@@ -5,9 +5,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::models::{
-    AlertEventRow, AlertRulePatch, AlertRuleRow, MacmonHourlyPoint, MacmonSampleInput,
-    NewAlertEvent, PairedNodeRow, PairingTokenRow, ServiceCheckHourlyInput, ServiceCheckHourlyRow,
-    ServiceCheckRow,
+    AlertEventRow, AlertRulePatch, AlertRuleRow, CompletePairingDbInput, LatestServiceCheckRow,
+    MacmonHourlyPoint, MacmonSampleInput, NewAlertEvent, PairedNodeRow, PairedNodeTelemetryDbPatch,
+    PairingTokenRow, ServiceCheckHourlyInput, ServiceCheckHourlyRow, ServiceCheckRow,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -781,6 +781,207 @@ impl MonitorStore {
                 hub_url: r.get(2)?,
                 created_at: r.get(3)?,
                 expires_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn insert_pairing_token(
+        &self,
+        id: &str,
+        token_hash: &str,
+        code_hint: &str,
+        hub_url: &str,
+        created_at: i64,
+        expires_at: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("monitor db mutex poisoned");
+        conn.execute(
+            "INSERT INTO pairing_tokens (id, token_hash, code_hint, hub_url, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, token_hash, code_hint, hub_url, created_at, expires_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_active_pairing_token_hashes(&self, now_ms: i64) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().expect("monitor db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, token_hash
+             FROM pairing_tokens
+             WHERE used_at IS NULL AND revoked_at IS NULL AND expires_at > ?1",
+        )?;
+        let rows = stmt.query_map(params![now_ms], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn revoke_pairing_token(&self, id: &str, now_ms: i64) -> Result<bool> {
+        let conn = self.conn.lock().expect("monitor db mutex poisoned");
+        let changes = conn.execute(
+            "UPDATE pairing_tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+            params![now_ms, id],
+        )?;
+        Ok(changes > 0)
+    }
+
+    pub fn complete_pairing_tx(&self, input: &CompletePairingDbInput) -> Result<String> {
+        let mut conn = self.conn.lock().expect("monitor db mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM paired_nodes WHERE lower(name) = lower(?1)",
+                params![input.node_name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let node_id = existing_id
+            .clone()
+            .unwrap_or_else(|| input.default_node_id.clone());
+
+        let consumed = tx.execute(
+            "UPDATE pairing_tokens
+             SET used_at = ?1, used_by_node_id = ?2
+             WHERE id = ?3 AND used_at IS NULL AND revoked_at IS NULL",
+            params![input.now_ms, node_id, input.token_row_id],
+        )?;
+        if consumed == 0 {
+            return Err(anyhow::anyhow!("Pairing token has already been used"));
+        }
+
+        if existing_id.is_some() {
+            tx.execute(
+                "UPDATE paired_nodes SET
+                   name = ?1, token_hash = ?2, chip = ?3, os_version = ?4, arch = ?5,
+                   core_count = ?6, memory_gb = ?7, lan_ip = ?8, tailscale_ip = ?9,
+                   agent_version = ?10, agent_commit = ?11, agent_built_at = ?12,
+                   status = 'online', last_seen_at = ?13
+                 WHERE id = ?14",
+                params![
+                    input.node_name,
+                    input.node_token_hash,
+                    input.chip,
+                    input.os_version,
+                    input.arch,
+                    input.core_count,
+                    input.memory_gb,
+                    input.lan_ip,
+                    input.tailscale_ip,
+                    input.agent_version,
+                    input.agent_commit,
+                    input.agent_built_at,
+                    input.now_ms,
+                    node_id,
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT INTO paired_nodes (
+                   id, name, token_hash, chip, os_version, arch, core_count, memory_gb,
+                   lan_ip, tailscale_ip, agent_version, agent_commit, agent_built_at,
+                   status, last_seen_at, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'online', ?14, ?14)",
+                params![
+                    node_id,
+                    input.node_name,
+                    input.node_token_hash,
+                    input.chip,
+                    input.os_version,
+                    input.arch,
+                    input.core_count,
+                    input.memory_gb,
+                    input.lan_ip,
+                    input.tailscale_ip,
+                    input.agent_version,
+                    input.agent_commit,
+                    input.agent_built_at,
+                    input.now_ms,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(node_id)
+    }
+
+    pub fn update_paired_node_telemetry(
+        &self,
+        node_id: &str,
+        patch: &PairedNodeTelemetryDbPatch,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("monitor db mutex poisoned");
+        conn.execute(
+            "UPDATE paired_nodes SET
+               chip = ?1, os_version = ?2, arch = ?3, core_count = ?4, memory_gb = ?5,
+               lan_ip = ?6, tailscale_ip = ?7, agent_version = ?8, agent_commit = ?9, agent_built_at = ?10,
+               status = 'online', last_seen_at = ?11
+             WHERE id = ?12",
+            params![
+                patch.chip,
+                patch.os_version,
+                patch.arch,
+                patch.core_count,
+                patch.memory_gb,
+                patch.lan_ip,
+                patch.tailscale_ip,
+                patch.agent_version,
+                patch.agent_commit,
+                patch.agent_built_at,
+                patch.last_seen_at,
+                node_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_paired_node_offline(&self, node_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("monitor db mutex poisoned");
+        let changes = conn.execute(
+            "UPDATE paired_nodes SET status = 'offline' WHERE id = ?1 AND status = 'online'",
+            params![node_id],
+        )?;
+        Ok(changes > 0)
+    }
+
+    pub fn update_paired_node_token_hash(&self, node_id: &str, next_hash: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("monitor db mutex poisoned");
+        let changes = conn.execute(
+            "UPDATE paired_nodes SET token_hash = ?1 WHERE id = ?2",
+            params![next_hash, node_id],
+        )?;
+        Ok(changes > 0)
+    }
+
+    pub fn delete_paired_node(&self, node_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("monitor db mutex poisoned");
+        let changes = conn.execute("DELETE FROM paired_nodes WHERE id = ?1", params![node_id])?;
+        Ok(changes > 0)
+    }
+
+    pub fn get_latest_service_checks_for_host(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<LatestServiceCheckRow>> {
+        let conn = self.conn.lock().expect("monitor db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT sc.ts, sc.service_id, sc.status, sc.latency_ms, sc.summary, sc.layers_json
+             FROM service_checks sc
+             INNER JOIN (
+               SELECT service_id, MAX(ts) AS max_ts
+               FROM service_checks
+               WHERE host_id = ?1
+               GROUP BY service_id
+             ) latest ON sc.service_id = latest.service_id AND sc.ts = latest.max_ts
+             WHERE sc.host_id = ?1
+             ORDER BY sc.service_id ASC",
+        )?;
+        let rows = stmt.query_map(params![host_id], |r| {
+            Ok(LatestServiceCheckRow {
+                ts: r.get(0)?,
+                service_id: r.get(1)?,
+                status: r.get(2)?,
+                latency_ms: r.get(3)?,
+                summary: r.get(4)?,
+                layers_json: r.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

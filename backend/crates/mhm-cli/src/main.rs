@@ -8,9 +8,11 @@ use mhm_core::alerts::{
 };
 use mhm_core::beszel::{get_beszel_containers, get_local_host_name, list_beszel_hosts};
 use mhm_core::config::{expand_home, AppConfig};
-use mhm_core::discovery::discover_local_services;
+use mhm_core::discovery::{discover_local_services, get_node_onboarding_info};
+use mhm_core::fleet::{query_hub_internal, NodeRegistry};
 use mhm_core::logs::{list_log_hosts, list_log_services, query_logs, LogQueryParams};
 use mhm_core::models::AlertRulePatch;
+use mhm_core::node_agent::{join_hub, leave_hub, run_node_agent, JoinHubOpts};
 use mhm_core::probes::{
     delete_dropin_service, format_service_overview_item, load_services_config,
     normalize_service_range, probe_all_read_only, sanitize_id, save_dropin_service,
@@ -18,6 +20,9 @@ use mhm_core::probes::{
 };
 use mhm_core::store::MonitorStore;
 use mhm_core::telemetry::{sample_all_host_processes, sample_docker_containers, LocalCollector};
+use mhm_core::updater::{
+    check_for_updates, run_atomic_update, ReleaseWatcher, RunAtomicUpdateOptions,
+};
 use mhm_core::version::get_build_meta;
 use mhm_server::{run_server, AppState, ServerOptions};
 
@@ -129,6 +134,64 @@ enum Commands {
     Alerts {
         #[command(subcommand)]
         action: AlertsAction,
+    },
+    /// Pair this Mac as a lightweight outbound-only sub-node to a Hub
+    Join {
+        #[arg(long)]
+        hub: String,
+        #[arg(long)]
+        token: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        cf_client_id: Option<String>,
+        #[arg(long)]
+        cf_client_secret: Option<String>,
+        #[arg(long)]
+        keep_local_web: bool,
+        #[arg(long)]
+        skip_launchd: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unpair this Mac from its Hub and stop the local node-agent
+    Leave {
+        #[arg(long)]
+        skip_launchd: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the outbound-only sub-node telemetry & reverse-RPC daemon
+    #[command(name = "node-agent")]
+    NodeAgent,
+    /// List Hub and paired/Beszel managed nodes
+    Nodes {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check for GitHub Releases or run an atomic binary + web upgrade
+    Update {
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        run_job: bool,
+        #[arg(long)]
+        job_id: Option<String>,
+        #[arg(long)]
+        local_tarball: Option<PathBuf>,
+        #[arg(long)]
+        skip_restart: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show Hub/node onboarding information
+    Onboarding {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -509,17 +572,24 @@ async fn main() -> Result<()> {
         } => {
             let store = MonitorStore::open(&cfg.data_dir)?;
             let collector = LocalCollector::new();
+            let boot_meta = get_build_meta(&cfg.data_dir);
+            let release_watcher = ReleaseWatcher::new(&cfg.data_dir, &boot_meta);
             let state = AppState {
-                boot_meta: get_build_meta(&cfg.data_dir),
+                boot_meta,
                 collector,
                 probes: ProbeScheduler::new(),
                 alerts: AlertEngine::new(),
+                fleet: NodeRegistry::new(),
+                release_watcher,
                 config: cfg,
                 store,
                 http: reqwest::Client::new(),
                 auth: Default::default(),
                 started_at: std::time::Instant::now(),
                 web_dir: PathBuf::from("frontend/dist"),
+                port: 8095,
+                gateway_enabled: true,
+                gateway_port: 8096,
             };
             let mut ov = state
                 .build_overview(host.as_deref(), Some(range.as_str()))
@@ -1225,6 +1295,230 @@ async fn main() -> Result<()> {
                     if !res.delivered {
                         std::process::exit(1);
                     }
+                }
+            }
+        }
+        Commands::Join {
+            hub,
+            token,
+            name,
+            cf_client_id,
+            cf_client_secret,
+            keep_local_web,
+            skip_launchd,
+            json: as_json,
+        } => {
+            let http = reqwest::Client::new();
+            let res = join_hub(
+                &http,
+                &cfg,
+                JoinHubOpts {
+                    hub_url: hub,
+                    token,
+                    name,
+                    cf_client_id,
+                    cf_client_secret,
+                    keep_local_web,
+                    skip_launchd,
+                },
+            )
+            .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "[OK] 已配对至 Hub {} ({}) — 节点 {} (id={})",
+                    res.hub_name, res.hub_url, res.node_name, res.node_id
+                );
+                println!("  配置:   {}", res.node_env_file);
+                if !res.node_plist.is_empty() {
+                    println!(
+                        "  Agent:  {} ({})",
+                        mhm_core::node_agent::NODE_AGENT_LABEL,
+                        res.node_plist
+                    );
+                }
+                if res.vector_configured {
+                    println!("  Vector: 已配置转发日志至 Hub (/api/node/logs/ingest)");
+                }
+            }
+        }
+        Commands::Leave {
+            skip_launchd,
+            json: as_json,
+        } => {
+            let res = leave_hub(&cfg, skip_launchd).await;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "[OK] 已退出配对（原节点：{}）",
+                    res.previous_node.as_deref().unwrap_or("none")
+                );
+            }
+        }
+        Commands::NodeAgent => {
+            let store = MonitorStore::open(&cfg.data_dir)?;
+            let http = reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .build()?;
+            run_node_agent(http, cfg, store).await?;
+        }
+        Commands::Nodes { json: as_json } => {
+            if let Some(node) = cfg.load_node_config() {
+                let payload = json!({
+                    "role": "node",
+                    "node": {
+                        "id": node.node_id,
+                        "name": node.node_name,
+                        "hubUrl": node.hub_url,
+                    }
+                });
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&payload)?);
+                } else {
+                    println!(
+                        "Role: sub-node ({}, id={}) -> Hub {}",
+                        node.node_name, node.node_id, node.hub_url
+                    );
+                }
+            } else {
+                let http = reqwest::Client::new();
+                let hosts =
+                    match query_hub_internal(&cfg, &http, "/api/internal/nodes", "GET", None, 4000)
+                        .await
+                    {
+                        Ok(Some(v)) => v
+                            .get("hosts")
+                            .and_then(|h| h.as_array())
+                            .cloned()
+                            .unwrap_or_default(),
+                        _ => {
+                            let store = MonitorStore::open(&cfg.data_dir)?;
+                            let collector = LocalCollector::new();
+                            let fleet = NodeRegistry::new();
+                            let boot_meta = get_build_meta(&cfg.data_dir);
+                            let list = fleet
+                                .list_managed_hosts(&cfg, &store, &collector, &boot_meta)
+                                .await;
+                            list.into_iter()
+                                .map(|h| serde_json::to_value(h).unwrap_or(Value::Null))
+                                .collect()
+                        }
+                    };
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "role": "hub",
+                            "hosts": hosts,
+                        }))?
+                    );
+                } else {
+                    println!("Managed Nodes ({}):", hosts.len());
+                    for h in &hosts {
+                        let status = h["status"].as_str().unwrap_or("off").to_uppercase();
+                        let role = h["role"].as_str().unwrap_or("host");
+                        let name = h["name"].as_str().unwrap_or("");
+                        let ver = h["agentVersion"].as_str().unwrap_or("");
+                        let cpu = h["cpuPct"]
+                            .as_f64()
+                            .map(|c| format!("{c:.1}%"))
+                            .unwrap_or_else(|| "-".to_string());
+                        println!(
+                            "  [{status:<3}] {:<24} ({role:<6})  CPU={cpu:<6}  {ver}",
+                            name
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Update {
+            check,
+            version,
+            force,
+            run_job,
+            job_id,
+            local_tarball,
+            skip_restart,
+            json: as_json,
+        } => {
+            let http = reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .build()?;
+            if check && !run_job && local_tarball.is_none() {
+                let res = check_for_updates(&http, &cfg, force, None).await;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else if let Some(latest) = &res.latest {
+                    let note = if res.update_available {
+                        "UPDATE AVAILABLE"
+                    } else {
+                        "UP TO DATE"
+                    };
+                    println!(
+                        "Current: {}  Latest: {}  [{note}]",
+                        res.current.tag, latest.tag
+                    );
+                } else if let Some(err) = &res.error {
+                    println!("Current: {}  Check failed: {err}", res.current.tag);
+                } else {
+                    println!("Current: {}  No releases found", res.current.tag);
+                }
+                if !res.ok {
+                    std::process::exit(1);
+                }
+            } else {
+                let st = run_atomic_update(
+                    &http,
+                    &cfg,
+                    RunAtomicUpdateOptions {
+                        target_version: version,
+                        job_id,
+                        force,
+                        local_dist_tarball: local_tarball,
+                        skip_restart,
+                    },
+                )
+                .await?;
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "[{}] {} ({}%)",
+                        st.phase.to_uppercase(),
+                        st.message,
+                        st.progress
+                    );
+                }
+                if st.phase != "completed" {
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Onboarding { json: as_json } => {
+            let collector = LocalCollector::new();
+            let snap = collector.snapshot().await;
+            let info = get_node_onboarding_info(&cfg, &snap.meta).await;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!(
+                    "Host: {}  Hub IP: {}  Beszel Key: {}",
+                    snap.meta.hostname,
+                    if snap.meta.tailscale_ip.is_empty() {
+                        &snap.meta.lan_ip
+                    } else {
+                        &snap.meta.tailscale_ip
+                    },
+                    if info["beszelPublicKey"].as_str().unwrap_or("").is_empty() {
+                        "not configured"
+                    } else {
+                        "present"
+                    }
+                );
+                if let Some(cmd) = info["command"].as_str() {
+                    println!("  {cmd}");
                 }
             }
         }
