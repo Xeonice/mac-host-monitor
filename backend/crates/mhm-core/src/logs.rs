@@ -451,6 +451,9 @@ mod tests {
             node_env_file: p.join("node.env"),
             access_env_file: p.join("access.env"),
             mcp_env_file: p.join("mcp.env"),
+            alerts_env_file: p.join("alerts.env"),
+            services_config_file: None,
+            services_d_dir: p.join("services.d"),
             victoria_logs_url: "http://127.0.0.1:9428".to_string(),
             beszel_db_path: PathBuf::from("/nonexistent/beszel.db"),
         }

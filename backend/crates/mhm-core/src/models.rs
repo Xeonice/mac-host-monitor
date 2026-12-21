@@ -211,6 +211,91 @@ pub struct ServiceCheckHourlyInput {
     pub layers_json: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct ServiceCheckRow {
+    pub ts: i64,
+    pub status: String,
+    pub latency_ms: i64,
+    pub summary: String,
+    pub layers_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServiceCheckHourlyRow {
+    pub hour_ts: i64,
+    pub total_count: i64,
+    pub up_count: i64,
+    pub warn_count: i64,
+    pub down_count: i64,
+    pub latency_sum: i64,
+    pub latency_count: i64,
+    pub latency_max: i64,
+    pub last_incident_ts: Option<i64>,
+    pub last_incident_status: Option<String>,
+    pub last_incident_summary: Option<String>,
+    pub last_incident_layers_json: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeLayer {
+    pub text: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceBucketIncident {
+    pub ts: i64,
+    pub status: String,
+    pub summary: String,
+    pub failed_layers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceBucket {
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub status: String,
+    pub total: i64,
+    pub up_count: i64,
+    pub warn_count: i64,
+    pub down_count: i64,
+    pub uptime_pct: Option<f64>,
+    pub avg_latency_ms: i64,
+    pub max_latency_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incident: Option<ServiceBucketIncident>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceStatusSnapshot {
+    pub id: String,
+    pub badge: String,
+    pub host: String,
+    pub group: String,
+    pub name: String,
+    pub status: String,
+    pub latency_ms: i64,
+    pub summary: String,
+    pub layers: Vec<ProbeLayer>,
+    pub log_service: String,
+    pub force_direct_telegram: bool,
+    pub source: String,
+    pub editable: bool,
+    pub checked_at: i64,
+    #[serde(rename = "uptime24h")]
+    pub uptime_24h: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uptime_pct: Option<f64>,
+    pub strip: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buckets: Option<Vec<ServiceBucket>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionPayload {

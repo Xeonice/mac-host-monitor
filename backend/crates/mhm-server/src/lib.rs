@@ -10,7 +10,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Redirect, Response,
     },
-    routing::{any, get, patch},
+    routing::{any, delete, get, patch, post},
     Json, Router,
 };
 use chrono::Utc;
@@ -27,6 +27,10 @@ use tower_http::{
     services::ServeDir,
 };
 
+use mhm_core::alerts::{
+    dispatch_notification, get_alert_channels_status, AlertEngine, DispatchNotificationOpts,
+    HardwareAlertMetrics,
+};
 use mhm_core::beszel::{
     get_beszel_containers, get_beszel_history, get_beszel_latest_stats, get_local_host_name,
     list_beszel_hosts,
@@ -38,6 +42,10 @@ use mhm_core::logs::{
     normalize_log_host, query_logs, LogQueryParams,
 };
 use mhm_core::models::{AlertRulePatch, HealthPayload, HostSummary, LogEntry, VersionPayload};
+use mhm_core::probes::{
+    delete_dropin_service, normalize_service_range, save_dropin_service, test_service_definition,
+    ProbeScheduler, ServiceDef,
+};
 use mhm_core::store::MonitorStore;
 use mhm_core::telemetry::{CollectorSnapshot, LocalCollector};
 use mhm_core::version::{get_build_meta, BuildMeta, RELEASES_PAGE_URL, REPO_SLUG};
@@ -59,6 +67,8 @@ pub struct AppState {
     pub config: AppConfig,
     pub store: MonitorStore,
     pub collector: Arc<LocalCollector>,
+    pub probes: Arc<ProbeScheduler>,
+    pub alerts: Arc<AlertEngine>,
     pub http: reqwest::Client,
     pub auth: AuthState,
     pub boot_meta: BuildMeta,
@@ -880,6 +890,15 @@ impl AppState {
             1,
         );
 
+        let services: Vec<Value> = self
+            .probes
+            .snapshots()
+            .await
+            .into_iter()
+            .filter(|s| s.host == sel_name)
+            .map(|s| serde_json::to_value(s).unwrap_or(Value::Null))
+            .collect();
+
         json!({
             "ts": Utc::now().timestamp_millis(),
             "range": range,
@@ -957,7 +976,7 @@ impl AppState {
                 "interfaces": interfaces,
             },
             "history": history,
-            "services": [],
+            "services": services,
         })
     }
 }
@@ -1000,7 +1019,18 @@ pub fn build_management_router(state: AppState, cors_origins: &[String]) -> Rout
         .route("/api/overview", get(overview_handler))
         .route("/api/stream", get(stream_handler))
         .route("/api/containers", get(containers_handler))
+        .route(
+            "/api/services",
+            get(services_get_handler).post(services_upsert_handler),
+        )
+        .route("/api/services/refresh", post(services_refresh_handler))
+        .route(
+            "/api/services/definitions",
+            get(services_definitions_handler),
+        )
         .route("/api/services/discover", get(services_discover_handler))
+        .route("/api/services/test", post(services_test_handler))
+        .route("/api/services/{id}", delete(services_delete_handler))
         .route("/api/nodes/onboarding", get(nodes_onboarding_handler))
         .route("/api/logs/services", get(logs_services_handler))
         .route("/api/logs/hosts", get(logs_hosts_handler))
@@ -1008,6 +1038,7 @@ pub fn build_management_router(state: AppState, cors_origins: &[String]) -> Rout
         .route("/api/logs/tail", get(logs_tail_handler))
         .route("/api/alerts", get(alerts_handler))
         .route("/api/alerts/rules/{id}", patch(alerts_rule_patch_handler))
+        .route("/api/alerts/test", post(alerts_test_handler))
         .route(
             "/vmui",
             get(|| async { Redirect::temporary("/select/vmui/") }),
@@ -1065,17 +1096,77 @@ pub async fn run_server(cfg: AppConfig, opts: ServerOptions) -> Result<()> {
     let boot_meta = get_build_meta(&cfg.data_dir);
     let collector = LocalCollector::new();
     collector.start(cfg.clone(), store.clone());
+    let probes = ProbeScheduler::new();
+    let alerts = AlertEngine::new();
+    probes.start(
+        http.clone(),
+        cfg.clone(),
+        store.clone(),
+        Arc::clone(&alerts),
+    );
 
     let state = AppState {
         config: cfg,
         store,
         collector: Arc::clone(&collector),
+        probes: Arc::clone(&probes),
+        alerts: Arc::clone(&alerts),
         http,
         auth: AuthState::default(),
         boot_meta: boot_meta.clone(),
         started_at: Instant::now(),
         web_dir: opts.web_dir.clone(),
     };
+
+    let hw_state = state.clone();
+    let hw_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let hosts = hw_state.list_managed_hosts().await;
+            let online_names: Vec<String> = hosts
+                .into_iter()
+                .filter(|h| h.status == "up")
+                .map(|h| h.name)
+                .collect();
+            let names = if online_names.is_empty() {
+                vec![get_local_host_name(&hw_state.config)]
+            } else {
+                online_names
+            };
+            for name in names {
+                let ov = hw_state.build_overview(Some(&name), Some("1h")).await;
+                let host_id = ov["host"]["name"].as_str().unwrap_or(&name).to_string();
+                let metrics = HardwareAlertMetrics {
+                    host_id,
+                    cpu_pct: ov["cpu"]["pct"].as_f64().unwrap_or(0.0),
+                    mem_pct: ov["memory"]["pct"].as_f64().unwrap_or(0.0),
+                    max_temp: ov["thermal"]["maxTemp"].as_f64().unwrap_or(0.0),
+                    disk_pct: ov["disk"]["pct"].as_f64().unwrap_or(0.0),
+                };
+                hw_state
+                    .alerts
+                    .evaluate_hardware_alerts(
+                        &hw_state.http,
+                        &hw_state.config,
+                        &hw_state.store,
+                        &metrics,
+                    )
+                    .await;
+            }
+        }
+    });
+
+    let prune_store = state.store.clone();
+    let prune_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(6 * 3600));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let _ = prune_store.prune_old_data();
+        }
+    });
 
     let mgmt_app = build_management_router(state.clone(), &opts.cors_origins);
     let mgmt_addr = format!("{}:{}", opts.host, opts.port);
@@ -1103,6 +1194,9 @@ pub async fn run_server(cfg: AppConfig, opts: ServerOptions) -> Result<()> {
             .await?;
     }
 
+    hw_task.abort();
+    prune_task.abort();
+    probes.stop();
     collector.stop();
     Ok(())
 }
@@ -1130,6 +1224,7 @@ async fn shutdown_signal() {
 async fn health_handler(State(state): State<AppState>) -> Json<HealthPayload> {
     let access = state.config.load_access_config();
     let mcp_http = state.config.load_mcp_http_config();
+    let (services_monitored, last_probe_at) = state.probes.meta().await;
     Json(HealthPayload {
         status: "ok".to_string(),
         version: state.boot_meta.version.clone(),
@@ -1137,8 +1232,8 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthPayload> {
         built_at: state.boot_meta.built_at.clone(),
         uptime_sec: state.started_at.elapsed().as_secs(),
         macmon_live: state.collector.is_macmon_live().await,
-        services_monitored: 0,
-        last_probe_at: 0,
+        services_monitored,
+        last_probe_at,
         cf_access_enabled: access.enabled,
         mcp_http_enabled: mcp_http.enabled,
     })
@@ -1311,8 +1406,154 @@ async fn containers_handler(
     }))
 }
 
-async fn services_discover_handler() -> Json<Value> {
-    Json(discover_local_services("").await)
+#[derive(Deserialize)]
+struct ServicesQuery {
+    host: Option<String>,
+    range: Option<String>,
+}
+
+async fn services_get_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ServicesQuery>,
+) -> Json<Value> {
+    let range = normalize_service_range(q.range.as_deref());
+    let (checked_at, items) = state
+        .probes
+        .get_snapshots_for_range(&state.store, range, q.host.as_deref())
+        .await;
+    Json(json!({
+        "checkedAt": checked_at,
+        "range": range,
+        "services": items,
+    }))
+}
+
+async fn services_refresh_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ServicesQuery>,
+) -> Json<Value> {
+    let range = normalize_service_range(q.range.as_deref());
+    let _ = state
+        .probes
+        .run_cycle(&state.http, &state.config, &state.store, &state.alerts)
+        .await;
+    let (checked_at, items) = state
+        .probes
+        .get_snapshots_for_range(&state.store, range, q.host.as_deref())
+        .await;
+    Json(json!({
+        "checkedAt": checked_at,
+        "range": range,
+        "services": items,
+    }))
+}
+
+async fn services_definitions_handler(State(state): State<AppState>) -> Json<Value> {
+    let defs = state
+        .probes
+        .definitions_without_source_file(&state.config)
+        .await;
+    Json(json!({ "definitions": defs }))
+}
+
+async fn services_discover_handler(State(state): State<AppState>) -> Json<Value> {
+    let blob = state.probes.definitions_blob(&state.config).await;
+    Json(discover_local_services(&blob).await)
+}
+
+async fn services_test_handler(
+    State(state): State<AppState>,
+    body: Result<Json<ServiceDef>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(def)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "请提供有效的探测配置" })),
+        )
+            .into_response();
+    };
+    let has_checks = def.checks.as_ref().map(|c| !c.is_empty()).unwrap_or(false);
+    let has_type = !def.svc_type.as_deref().unwrap_or("").trim().is_empty();
+    if !has_checks && !has_type {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "请提供有效的探测配置" })),
+        )
+            .into_response();
+    }
+    let result = test_service_definition(&state.http, &state.config, &def).await;
+    Json(result).into_response()
+}
+
+async fn services_upsert_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ServicesQuery>,
+    body: Result<Json<ServiceDef>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(def)) = body else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "无效请求体" })),
+        )
+            .into_response();
+    };
+    let range = normalize_service_range(q.range.as_deref());
+    let saved = match save_dropin_service(&state.config, &def) {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let _ = state
+        .probes
+        .run_cycle(&state.http, &state.config, &state.store, &state.alerts)
+        .await;
+    let (_, items) = state
+        .probes
+        .get_snapshots_for_range(&state.store, range, q.host.as_deref())
+        .await;
+    Json(json!({
+        "saved": saved.without_source_file(),
+        "range": range,
+        "services": items,
+    }))
+    .into_response()
+}
+
+async fn services_delete_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<ServicesQuery>,
+) -> Response {
+    let range = normalize_service_range(q.range.as_deref());
+    let res = delete_dropin_service(&state.config, &id);
+    if !res.deleted {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": "仅支持删除通过页面或 services.d/ 添加的服务（主配置请在 services.yaml 中修改）"
+            })),
+        )
+            .into_response();
+    }
+    let _ = state
+        .probes
+        .run_cycle(&state.http, &state.config, &state.store, &state.alerts)
+        .await;
+    let (_, items) = state
+        .probes
+        .get_snapshots_for_range(&state.store, range, q.host.as_deref())
+        .await;
+    Json(json!({
+        "deleted": true,
+        "range": range,
+        "services": items,
+    }))
+    .into_response()
 }
 
 async fn nodes_onboarding_handler(State(state): State<AppState>) -> Json<Value> {
@@ -1503,12 +1744,10 @@ async fn alerts_handler(State(state): State<AppState>) -> Response {
                 .into_response()
         }
     };
+    let channels = get_alert_channels_status(&state.http, &state.config).await;
     let events = state.store.get_recent_alert_events(40).unwrap_or_default();
     Json(json!({
-        "channels": {
-            "hermes": { "configured": false, "healthy": false, "endpoint": "" },
-            "telegramDirect": { "configured": false, "chatId": Value::Null },
-        },
+        "channels": channels,
         "rules": rules,
         "events": events,
     }))
@@ -1521,10 +1760,10 @@ async fn alerts_rule_patch_handler(
     Json(patch): Json<AlertRulePatch>,
 ) -> Response {
     match state.store.update_alert_rule(&id, &patch) {
-        Ok(Some(rule)) => Json(rule).into_response(),
+        Ok(Some(rule)) => Json(json!({ "rule": rule })).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "Alert rule not found" })),
+            Json(json!({ "error": "Rule not found" })),
         )
             .into_response(),
         Err(e) => (
@@ -1533,6 +1772,53 @@ async fn alerts_rule_patch_handler(
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize, Default)]
+struct AlertTestBody {
+    mode: Option<String>,
+}
+
+async fn alerts_test_handler(
+    State(state): State<AppState>,
+    body: Option<Json<AlertTestBody>>,
+) -> Json<Value> {
+    let force_direct = body
+        .and_then(|Json(b)| b.mode)
+        .map(|m| m == "direct")
+        .unwrap_or(false);
+    let host_id = get_local_host_name(&state.config);
+    let target = if force_direct {
+        "Telegram 直发通道"
+    } else {
+        "Webhook 告警通道"
+    };
+    let title = if force_direct {
+        "测试告警（Telegram 直发）"
+    } else {
+        "Test Alert"
+    };
+    let message = if force_direct {
+        format!("这是一条来自 {host_id} 主机监控台的 Telegram 直发测试消息。")
+    } else {
+        format!("This is a test notification from {host_id} Host Monitor.")
+    };
+    let res = dispatch_notification(
+        &state.http,
+        &state.config,
+        &state.store,
+        DispatchNotificationOpts {
+            host_id: &host_id,
+            rule_id: "manual_test",
+            target,
+            severity: "info",
+            title,
+            message: &message,
+            force_direct,
+        },
+    )
+    .await;
+    Json(json!(res))
 }
 
 async fn victoria_proxy_handler(State(state): State<AppState>, uri: Uri, req: Request) -> Response {
@@ -1661,12 +1947,17 @@ mod tests {
             node_env_file: dir.path().join("node.env"),
             access_env_file: access_file,
             mcp_env_file: dir.path().join("mcp.env"),
+            alerts_env_file: dir.path().join("alerts.env"),
+            services_config_file: None,
+            services_d_dir: dir.path().join("services.d"),
             victoria_logs_url: "http://127.0.0.1:9428".into(),
             beszel_db_path: dir.path().join("beszel.db"),
         };
         let state = AppState {
             store: MonitorStore::open(dir.path()).unwrap(),
             collector: LocalCollector::new(),
+            probes: ProbeScheduler::new(),
+            alerts: AlertEngine::new(),
             config: cfg,
             http: reqwest::Client::new(),
             auth: AuthState::default(),
@@ -1720,5 +2011,72 @@ mod tests {
         assert_eq!(normalize_host_status("up"), "up");
         assert_eq!(normalize_host_status("offline"), "off");
         assert_eq!(normalize_host_status(""), "off");
+    }
+
+    #[tokio::test]
+    async fn phase3_services_and_alerts_routes_validate_and_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AppConfig {
+            config_dir: dir.path().to_path_buf(),
+            data_dir: dir.path().join("data"),
+            node_env_file: dir.path().join("node.env"),
+            access_env_file: dir.path().join("access.env"),
+            mcp_env_file: dir.path().join("mcp.env"),
+            alerts_env_file: dir.path().join("alerts.env"),
+            services_config_file: None,
+            services_d_dir: dir.path().join("services.d"),
+            victoria_logs_url: "http://127.0.0.1:9".into(),
+            beszel_db_path: dir.path().join("beszel.db"),
+        };
+        let state = AppState {
+            store: MonitorStore::open(&cfg.data_dir).unwrap(),
+            collector: LocalCollector::new(),
+            probes: ProbeScheduler::new(),
+            alerts: AlertEngine::new(),
+            config: cfg,
+            http: reqwest::Client::new(),
+            auth: AuthState::default(),
+            boot_meta: BuildMeta {
+                version: "2.0.0-alpha.1".into(),
+                tag: "v2.0.0-alpha.1".into(),
+                commit: "test".into(),
+                built_at: "".into(),
+                source: "local-build".into(),
+            },
+            started_at: Instant::now(),
+            web_dir: dir.path().to_path_buf(),
+        };
+        let base = spawn_router(build_management_router(state, &[])).await;
+        let client = reqwest::Client::new();
+
+        // PATCH /api/alerts/rules/{id} returns { rule: ... }
+        let patched = client
+            .patch(format!("{base}/api/alerts/rules/cpu_high"))
+            .json(&json!({ "enabled": false, "threshold": 82.0 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(patched.status(), 200);
+        let p_body: Value = patched.json().await.unwrap();
+        assert_eq!(p_body["rule"]["id"], "cpu_high");
+        assert_eq!(p_body["rule"]["enabled"], 0);
+        assert_eq!(p_body["rule"]["threshold"], 82.0);
+
+        // POST /api/services/test rejects empty definition
+        let bad_test = client
+            .post(format!("{base}/api/services/test"))
+            .json(&json!({ "id": "empty", "name": "Empty" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_test.status(), 400);
+
+        // DELETE /api/services/{id} returns 404 on non-dropin service
+        let bad_del = client
+            .delete(format!("{base}/api/services/monitor-stack"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_del.status(), 404);
     }
 }

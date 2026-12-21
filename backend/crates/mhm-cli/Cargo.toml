@@ -16,6 +16,7 @@ mhm-core = { path = "../mhm-core" }
 mhm-server = { path = "../mhm-server" }
 reqwest.workspace = true
 serde_json.workspace = true
+serde_yaml.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

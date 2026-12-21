@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::models::{
     AlertEventRow, AlertRulePatch, AlertRuleRow, MacmonHourlyPoint, MacmonSampleInput,
-    NewAlertEvent, PairedNodeRow, PairingTokenRow, ServiceCheckHourlyInput,
+    NewAlertEvent, PairedNodeRow, PairingTokenRow, ServiceCheckHourlyInput, ServiceCheckHourlyRow,
+    ServiceCheckRow,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -469,6 +470,87 @@ impl MonitorStore {
                 message: r.get(7)?,
                 channel_used: r.get(8)?,
                 delivered: r.get(9)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn record_service_check(&self, row: &ServiceCheckHourlyInput) -> Result<()> {
+        let conn = self.conn.lock().expect("monitor db mutex poisoned");
+        conn.execute(
+            "INSERT INTO service_checks (ts, host_id, service_id, status, latency_ms, summary, layers_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                row.ts,
+                row.host_id,
+                row.service_id,
+                row.status,
+                row.latency_ms,
+                row.summary,
+                row.layers_json,
+            ],
+        )?;
+        let mut stmt = conn.prepare(UPSERT_SERVICE_HOURLY_SQL)?;
+        exec_service_hourly_stmt(&mut stmt, row)?;
+        Ok(())
+    }
+
+    pub fn query_service_checks(
+        &self,
+        host_id: &str,
+        service_id: &str,
+        start_ts: i64,
+        end_ts: i64,
+    ) -> Result<Vec<ServiceCheckRow>> {
+        let conn = self.conn.lock().expect("monitor db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT ts, status, latency_ms, summary, layers_json
+             FROM service_checks
+             WHERE host_id = ?1 AND service_id = ?2 AND ts >= ?3 AND ts < ?4
+             ORDER BY ts ASC",
+        )?;
+        let rows = stmt.query_map(params![host_id, service_id, start_ts, end_ts], |r| {
+            Ok(ServiceCheckRow {
+                ts: r.get(0)?,
+                status: r.get(1)?,
+                latency_ms: r.get(2)?,
+                summary: r.get(3)?,
+                layers_json: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn query_service_checks_hourly(
+        &self,
+        host_id: &str,
+        service_id: &str,
+        start_ts: i64,
+        end_ts: i64,
+    ) -> Result<Vec<ServiceCheckHourlyRow>> {
+        let conn = self.conn.lock().expect("monitor db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT hour_ts, total_count, up_count, warn_count, down_count,
+                    latency_sum, latency_count, latency_max,
+                    last_incident_ts, last_incident_status, last_incident_summary, last_incident_layers_json
+             FROM service_checks_hourly
+             WHERE host_id = ?1 AND service_id = ?2 AND hour_ts >= ?3 AND hour_ts < ?4
+             ORDER BY hour_ts ASC",
+        )?;
+        let rows = stmt.query_map(params![host_id, service_id, start_ts, end_ts], |r| {
+            Ok(ServiceCheckHourlyRow {
+                hour_ts: r.get(0)?,
+                total_count: r.get(1)?,
+                up_count: r.get(2)?,
+                warn_count: r.get(3)?,
+                down_count: r.get(4)?,
+                latency_sum: r.get(5)?,
+                latency_count: r.get(6)?,
+                latency_max: r.get(7)?,
+                last_incident_ts: r.get(8)?,
+                last_incident_status: r.get(9)?,
+                last_incident_summary: r.get(10)?,
+                last_incident_layers_json: r.get(11)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

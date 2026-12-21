@@ -1,12 +1,21 @@
-use anyhow::Result;
-use clap::{Parser, Subcommand};
+use anyhow::{anyhow, Result};
+use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use mhm_core::alerts::{
+    dispatch_notification, get_alert_channels_status, AlertEngine, DispatchNotificationOpts,
+};
 use mhm_core::beszel::{get_beszel_containers, get_local_host_name, list_beszel_hosts};
-use mhm_core::config::AppConfig;
+use mhm_core::config::{expand_home, AppConfig};
 use mhm_core::discovery::discover_local_services;
 use mhm_core::logs::{list_log_hosts, list_log_services, query_logs, LogQueryParams};
+use mhm_core::models::AlertRulePatch;
+use mhm_core::probes::{
+    delete_dropin_service, format_service_overview_item, load_services_config,
+    normalize_service_range, probe_all_read_only, sanitize_id, save_dropin_service,
+    test_service_definition, AtomicCheckDef, JsonAssertion, ProbeScheduler, ServiceDef,
+};
 use mhm_core::store::MonitorStore;
 use mhm_core::telemetry::{sample_all_host_processes, sample_docker_containers, LocalCollector};
 use mhm_core::version::get_build_meta;
@@ -65,6 +74,17 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Probe all services read-only and summarize SLA + incidents for a range
+    Status {
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long, default_value = "24h")]
+        range: String,
+        #[arg(long)]
+        incidents_only: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Scan local listening ports, Docker/K8s containers, and LaunchAgents
     Discover {
         #[arg(long)]
@@ -73,6 +93,11 @@ enum Commands {
         unmonitored_only: bool,
         #[arg(long)]
         json: bool,
+    },
+    /// Manage composable service probe definitions
+    Service {
+        #[command(subcommand)]
+        action: Box<ServiceAction>,
     },
     /// Query VictoriaLogs entries with Hub host-alias normalization
     Logs {
@@ -107,15 +132,315 @@ enum Commands {
     },
 }
 
+#[derive(Args, Debug, Clone)]
+struct ProbeFlags {
+    #[arg(long)]
+    file: Option<String>,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long)]
+    id: Option<String>,
+    #[arg(long)]
+    badge: Option<String>,
+    #[arg(long)]
+    host: Option<String>,
+    #[arg(long)]
+    group: Option<String>,
+    #[arg(long)]
+    log_service: Option<String>,
+    #[arg(long)]
+    force_direct_telegram: bool,
+    #[arg(long)]
+    severity: Option<String>,
+    #[arg(long)]
+    label: Option<String>,
+    #[arg(long)]
+    expect_status: Option<u16>,
+    #[arg(long)]
+    exact: bool,
+    #[arg(long)]
+    socket_http_path: Option<String>,
+    #[arg(long)]
+    http: Vec<String>,
+    #[arg(long = "assert")]
+    assertions: Vec<String>,
+    #[arg(long)]
+    tcp: Vec<String>,
+    #[arg(long)]
+    unix_socket: Vec<String>,
+    #[arg(long)]
+    process: Vec<String>,
+    #[arg(long)]
+    launchd: Vec<String>,
+    #[arg(long)]
+    docker: Vec<String>,
+    #[arg(long)]
+    k8s_pod: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// List configured service probe definitions (config / dropin)
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Dry-run a composable probe without persisting to disk
+    Test {
+        #[command(flatten)]
+        flags: ProbeFlags,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or update a drop-in service definition in services.d/
+    Add {
+        #[command(flatten)]
+        flags: ProbeFlags,
+        #[arg(long)]
+        test: bool,
+        #[arg(long)]
+        allow_unhealthy: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a drop-in service definition from services.d/
+    #[command(alias = "rm", alias = "delete")]
+    Remove {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum AlertsAction {
-    /// List alert rules and recent events from SQLite
+    /// List redacted alert channels, rules, and recent events
     List {
         #[arg(long, default_value_t = 20)]
         limit: i64,
         #[arg(long)]
         json: bool,
     },
+    /// Update an alert rule's enabled state, threshold, or sustain duration
+    RuleSet {
+        id: String,
+        #[arg(long)]
+        enabled: Option<String>,
+        #[arg(long)]
+        threshold: Option<f64>,
+        #[arg(long)]
+        duration: Option<i64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send a test alert (default webhook + fallback; --direct forces Telegram direct)
+    Test {
+        #[arg(long)]
+        direct: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn parse_assertion(raw: &str) -> JsonAssertion {
+    let Some((path, val_raw)) = raw.split_once('=') else {
+        return JsonAssertion {
+            path: raw.trim().to_string(),
+            equals: None,
+            exists: None,
+            not_empty: Some(true),
+        };
+    };
+    let trimmed = val_raw.trim();
+    let val = if trimmed == "true" {
+        Value::Bool(true)
+    } else if trimmed == "false" {
+        Value::Bool(false)
+    } else if let Ok(i) = trimmed.parse::<i64>() {
+        json!(i)
+    } else if let Ok(f) = trimmed.parse::<f64>() {
+        json!(f)
+    } else {
+        Value::String(trimmed.to_string())
+    };
+    JsonAssertion {
+        path: path.trim().to_string(),
+        equals: Some(val),
+        exists: None,
+        not_empty: None,
+    }
+}
+
+fn build_service_from_flags(flags: &ProbeFlags) -> Result<ServiceDef> {
+    if let Some(file_flag) = flags.file.as_deref() {
+        let p = expand_home(file_flag);
+        let raw = std::fs::read_to_string(&p)?;
+        let def: ServiceDef = serde_yaml::from_str(&raw)?;
+        return Ok(def);
+    }
+
+    let severity = if flags.severity.as_deref() == Some("warn") {
+        "warn"
+    } else {
+        "critical"
+    }
+    .to_string();
+    let assertions: Vec<JsonAssertion> = flags
+        .assertions
+        .iter()
+        .map(|s| parse_assertion(s))
+        .collect();
+    let mut checks: Vec<AtomicCheckDef> = Vec::new();
+
+    for url in &flags.http {
+        let short: String = url
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .chars()
+            .take(28)
+            .collect();
+        checks.push(AtomicCheckDef {
+            check_type: "http".to_string(),
+            url: Some(url.clone()),
+            label: Some(
+                flags
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| format!("HTTP {short}")),
+            ),
+            severity: Some(severity.clone()),
+            expect_status: flags.expect_status,
+            assert_json: if assertions.is_empty() {
+                None
+            } else {
+                Some(assertions.clone())
+            },
+            ..Default::default()
+        });
+    }
+
+    for tcp_spec in &flags.tcp {
+        let (host, port_str) = if let Some((h, p)) = tcp_spec.rsplit_once(':') {
+            (if h.is_empty() { "127.0.0.1" } else { h }, p)
+        } else {
+            ("127.0.0.1", tcp_spec.as_str())
+        };
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| anyhow!("Invalid --tcp target: {tcp_spec}"))?;
+        if port == 0 {
+            return Err(anyhow!("Invalid --tcp target: {tcp_spec}"));
+        }
+        checks.push(AtomicCheckDef {
+            check_type: "tcp".to_string(),
+            host: Some(host.to_string()),
+            port: Some(port),
+            label: Some(format!("TCP :{port}")),
+            severity: Some(severity.clone()),
+            ..Default::default()
+        });
+    }
+
+    for sock in &flags.unix_socket {
+        let expanded = expand_home(sock);
+        let base = Path::new(sock)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| sock.clone());
+        checks.push(AtomicCheckDef {
+            check_type: "unix_socket".to_string(),
+            path: Some(expanded.to_string_lossy().into_owned()),
+            http_path: flags.socket_http_path.clone(),
+            label: Some(format!("Socket {base}")),
+            severity: Some(severity.clone()),
+            ..Default::default()
+        });
+    }
+
+    for m in &flags.process {
+        checks.push(AtomicCheckDef {
+            check_type: "process".to_string(),
+            match_pattern: Some(m.clone()),
+            exact: Some(flags.exact),
+            label: Some(format!("进程 {m}")),
+            severity: Some(severity.clone()),
+            ..Default::default()
+        });
+    }
+
+    for label in &flags.launchd {
+        let short = label.rsplit('.').next().unwrap_or(label);
+        checks.push(AtomicCheckDef {
+            check_type: "launchd".to_string(),
+            launchd_label: Some(label.clone()),
+            label: Some(format!("Launchd {short}")),
+            severity: Some(severity.clone()),
+            ..Default::default()
+        });
+    }
+
+    for ctr in &flags.docker {
+        checks.push(AtomicCheckDef {
+            check_type: "docker".to_string(),
+            container: Some(ctr.clone()),
+            label: Some(format!("Docker {ctr}")),
+            severity: Some(severity.clone()),
+            ..Default::default()
+        });
+    }
+
+    for pod_spec in &flags.k8s_pod {
+        let (ns, prefix) = if let Some((n, p)) = pod_spec.split_once('/') {
+            (n, p)
+        } else {
+            ("default", pod_spec.as_str())
+        };
+        checks.push(AtomicCheckDef {
+            check_type: "k8s_pod".to_string(),
+            namespace: Some(ns.to_string()),
+            prefix: Some(prefix.to_string()),
+            label: Some(format!("Pod {ns}/{prefix}")),
+            severity: Some(severity.clone()),
+            ..Default::default()
+        });
+    }
+
+    if checks.is_empty() {
+        return Err(anyhow!(
+            "至少需要提供一个检查参数：--http <url> | --tcp <host:port> | --unix-socket <path> | --process <match> | --launchd <label> | --docker <name> | --k8s-pod <ns/prefix> 或 --file <yaml>"
+        ));
+    }
+
+    let name = flags
+        .name
+        .clone()
+        .or_else(|| flags.id.clone())
+        .unwrap_or_else(|| "Custom Service".to_string());
+    let id = sanitize_id(flags.id.as_deref().unwrap_or(&name));
+    let group = match flags.group.as_deref() {
+        Some("k8s") => "k8s",
+        Some("monitor") => "monitor",
+        _ => "host",
+    }
+    .to_string();
+
+    Ok(ServiceDef {
+        id,
+        name,
+        badge: flags.badge.clone(),
+        host: Some(flags.host.clone().unwrap_or_else(|| "local".to_string())),
+        group: Some(group),
+        svc_type: Some("composite".to_string()),
+        checks: Some(checks),
+        log_service: Some(
+            flags
+                .log_service
+                .clone()
+                .unwrap_or_else(|| "all".to_string()),
+        ),
+        force_direct_telegram: Some(flags.force_direct_telegram),
+        ..Default::default()
+    })
 }
 
 fn parse_cors_origins() -> Vec<String> {
@@ -187,6 +512,8 @@ async fn main() -> Result<()> {
             let state = AppState {
                 boot_meta: get_build_meta(&cfg.data_dir),
                 collector,
+                probes: ProbeScheduler::new(),
+                alerts: AlertEngine::new(),
                 config: cfg,
                 store,
                 http: reqwest::Client::new(),
@@ -346,12 +673,123 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Status {
+            host,
+            range,
+            incidents_only,
+            json: as_json,
+        } => {
+            let norm_range = normalize_service_range(Some(range.as_str()));
+            let store = MonitorStore::open(&cfg.data_dir)?;
+            let http = reqwest::Client::new();
+            let snaps = probe_all_read_only(&http, &cfg, &store).await;
+            let host_q = host.as_deref().unwrap_or("").trim();
+            let filtered = if !host_q.is_empty() && !host_q.eq_ignore_ascii_case("all") {
+                snaps
+                    .into_iter()
+                    .filter(|s| s.host == host_q)
+                    .collect::<Vec<_>>()
+            } else {
+                snaps
+            };
+            let detailed: Vec<Value> = filtered
+                .iter()
+                .map(|s| format_service_overview_item(&store, s, norm_range))
+                .collect();
+            let total = detailed.len();
+            let up = detailed
+                .iter()
+                .filter(|d| d["status"].as_str() == Some("up"))
+                .count();
+            let warn = detailed
+                .iter()
+                .filter(|d| d["status"].as_str() == Some("warn"))
+                .count();
+            let down = detailed
+                .iter()
+                .filter(|d| d["status"].as_str() == Some("down"))
+                .count();
+            let with_incidents = detailed
+                .iter()
+                .filter(|d| {
+                    d["incidents"]
+                        .as_array()
+                        .map(|a| !a.is_empty())
+                        .unwrap_or(false)
+                })
+                .count();
+            let out_services: Vec<Value> = if incidents_only {
+                detailed
+                    .into_iter()
+                    .filter(|d| {
+                        d["status"].as_str() != Some("up")
+                            || d["incidents"]
+                                .as_array()
+                                .map(|a| !a.is_empty())
+                                .unwrap_or(false)
+                    })
+                    .collect()
+            } else {
+                detailed
+            };
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "range": norm_range,
+                        "summary": {
+                            "total": total,
+                            "up": up,
+                            "warn": warn,
+                            "down": down,
+                            "withIncidentsInRange": with_incidents,
+                        },
+                        "services": out_services,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Services ({norm_range}): {up}/{total} UP (warn={warn}, down={down}, withIncidents={with_incidents})"
+                );
+                for s in &out_services {
+                    let st = s["status"].as_str().unwrap_or("warn");
+                    let icon = match st {
+                        "up" => "OK  ",
+                        "warn" => "WARN",
+                        _ => "DOWN",
+                    };
+                    let inc_len = s["incidents"].as_array().map(|a| a.len()).unwrap_or(0);
+                    let inc_note = if inc_len > 0 {
+                        format!(" ({inc_len} incident window(s))")
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "  [{icon}] {} ({}, {}) — {} · {norm_range} {}%{inc_note}",
+                        s["name"].as_str().unwrap_or(""),
+                        s["id"].as_str().unwrap_or(""),
+                        s["source"].as_str().unwrap_or(""),
+                        s["summary"].as_str().unwrap_or(""),
+                        s["uptimePct"].as_f64().unwrap_or(100.0),
+                    );
+                }
+            }
+            if down > 0 {
+                std::process::exit(1);
+            }
+        }
         Commands::Discover {
             kind,
             unmonitored_only,
             json: as_json,
         } => {
-            let mut result = discover_local_services("").await;
+            let defs: Vec<ServiceDef> = load_services_config(&cfg)
+                .services
+                .into_iter()
+                .map(|d| d.without_source_file())
+                .collect();
+            let blob = serde_json::to_string(&defs).unwrap_or_default();
+            let mut result = discover_local_services(&blob).await;
             if let Some(arr) = result.get_mut("candidates").and_then(|v| v.as_array_mut()) {
                 if let Some(k) = kind.as_deref() {
                     arr.retain(|item| item["kind"].as_str() == Some(k));
@@ -374,6 +812,138 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Commands::Service { action } => match *action {
+            ServiceAction::List { json: as_json } => {
+                let scfg = load_services_config(&cfg);
+                let list: Vec<ServiceDef> = scfg
+                    .services
+                    .into_iter()
+                    .map(|d| d.without_source_file())
+                    .collect();
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "total": list.len(),
+                            "services": list,
+                        }))?
+                    );
+                } else {
+                    for s in &list {
+                        println!(
+                            "  {:<26} [{:<6}] {} ({})",
+                            s.id,
+                            s.source.as_deref().unwrap_or("config"),
+                            s.name,
+                            s.group.as_deref().unwrap_or("host")
+                        );
+                    }
+                }
+            }
+            ServiceAction::Test {
+                flags,
+                json: as_json,
+            } => {
+                let def = build_service_from_flags(&flags)?;
+                let http = reqwest::Client::new();
+                let result = test_service_definition(&http, &cfg, &def).await;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "definition": def,
+                            "result": result,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "[{}] {} — {} ({} ms)",
+                        result.status.to_uppercase(),
+                        def.name,
+                        result.summary,
+                        result.latency_ms
+                    );
+                    for l in &result.layers {
+                        println!("  - ({}) {}", l.state, l.text);
+                    }
+                }
+                if result.status == "down" {
+                    std::process::exit(2);
+                }
+            }
+            ServiceAction::Add {
+                flags,
+                test,
+                allow_unhealthy,
+                json: as_json,
+            } => {
+                let def = build_service_from_flags(&flags)?;
+                let probe_result = if test {
+                    let http = reqwest::Client::new();
+                    let res = test_service_definition(&http, &cfg, &def).await;
+                    if res.status == "down" && !allow_unhealthy {
+                        if as_json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "saved": false,
+                                    "error": "Probe failed before saving (use --allow-unhealthy to persist anyway)",
+                                    "definition": def,
+                                    "probeResult": res,
+                                }))?
+                            );
+                        } else {
+                            eprintln!("[FAIL] 探测未通过，未写入配置：{}", res.summary);
+                            for l in &res.layers {
+                                eprintln!("  - ({}) {}", l.state, l.text);
+                            }
+                        }
+                        std::process::exit(2);
+                    }
+                    Some(res)
+                } else {
+                    None
+                };
+                let saved = save_dropin_service(&cfg, &def)?;
+                let file_str = saved.source_file.clone();
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "saved": true,
+                            "service": saved.without_source_file(),
+                            "file": file_str,
+                            "probeResult": probe_result,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "[OK] 已写入 {}（30 秒内热生效）",
+                        file_str.unwrap_or_default()
+                    );
+                    if let Some(pr) = &probe_result {
+                        println!(
+                            "     探测结果：{} · {}",
+                            pr.status.to_uppercase(),
+                            pr.summary
+                        );
+                    }
+                }
+            }
+            ServiceAction::Remove { id, json: as_json } => {
+                let res = delete_dropin_service(&cfg, &id);
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else if res.deleted {
+                    println!("[OK] 已移除 {}", res.file.unwrap_or_default());
+                } else {
+                    eprintln!("未找到可删除的 drop-in 服务：{id}");
+                }
+                if !res.deleted {
+                    std::process::exit(1);
+                }
+            }
+        },
         Commands::Logs {
             host,
             service,
@@ -463,38 +1033,201 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Alerts { action } => match action {
-            AlertsAction::List { limit, json } => {
-                let store = MonitorStore::open(&cfg.data_dir)?;
-                let rules = store.get_alert_rules()?;
-                let events = store.get_recent_alert_events(limit)?;
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "rules": rules,
-                            "events": events,
-                        }))?
-                    );
-                } else {
-                    println!("Alert Rules ({}):", rules.len());
-                    for r in rules {
+        Commands::Alerts { action } => {
+            match action {
+                AlertsAction::List { limit, json } => {
+                    let store = MonitorStore::open(&cfg.data_dir)?;
+                    let http = reqwest::Client::new();
+                    let channels = get_alert_channels_status(&http, &cfg).await;
+                    let rules = store.get_alert_rules()?;
+                    let events = store.get_recent_alert_events(limit.clamp(1, 100))?;
+                    if json {
+                        let rule_vals: Vec<Value> = rules
+                            .iter()
+                            .map(|r| {
+                                json!({
+                                    "id": r.id,
+                                    "name": r.name,
+                                    "kind": r.kind,
+                                    "threshold": r.threshold,
+                                    "duration_mins": r.duration_mins,
+                                    "channel": r.channel,
+                                    "enabled": r.enabled != 0,
+                                    "description": r.description,
+                                })
+                            })
+                            .collect();
+                        let event_vals: Vec<Value> = events
+                            .iter()
+                            .map(|ev| {
+                                let ts_iso = chrono::DateTime::from_timestamp_millis(ev.ts)
+                                    .map(|d| d.to_rfc3339())
+                                    .unwrap_or_default();
+                                json!({
+                                    "id": ev.id,
+                                    "ts": ts_iso,
+                                    "host": ev.host_id,
+                                    "ruleId": ev.rule_id,
+                                    "target": ev.target,
+                                    "severity": ev.severity,
+                                    "title": ev.title,
+                                    "message": ev.message,
+                                    "channel": ev.channel_used,
+                                    "delivered": ev.delivered != 0,
+                                })
+                            })
+                            .collect();
                         println!(
-                            "  [{}] {:<16} {} (threshold={}, {}m)",
-                            if r.enabled == 1 { "ON " } else { "OFF" },
-                            r.id,
-                            r.name,
-                            r.threshold,
-                            r.duration_mins
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "channels": {
+                                    "webhook": channels.hermes,
+                                    "telegramDirect": {
+                                        "configured": channels.telegram_direct.configured,
+                                        "chatIdMasked": channels.telegram_direct.chat_id,
+                                    },
+                                },
+                                "rules": rule_vals,
+                                "events": event_vals,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "Channels: Webhook={}  TelegramDirect={}",
+                            if channels.hermes.configured {
+                                if channels.hermes.healthy {
+                                    "ONLINE"
+                                } else {
+                                    "UNREACHABLE"
+                                }
+                            } else {
+                                "OFF"
+                            },
+                            if channels.telegram_direct.configured {
+                                format!(
+                                    "READY ({})",
+                                    channels.telegram_direct.chat_id.as_deref().unwrap_or("")
+                                )
+                            } else {
+                                "OFF".to_string()
+                            }
+                        );
+                        println!("Alert Rules ({}):", rules.len());
+                        for r in rules {
+                            println!(
+                                "  [{}] {:<18} {} (threshold={}, duration={}m)",
+                                if r.enabled == 1 { "ON " } else { "OFF" },
+                                r.id,
+                                r.name,
+                                r.threshold,
+                                r.duration_mins
+                            );
+                        }
+                        println!("Recent Events ({}):", events.len());
+                        for ev in events.iter().take(10) {
+                            println!(
+                                "  [{}] {} -> {} ({})",
+                                ev.severity.to_uppercase(),
+                                ev.target,
+                                ev.title,
+                                ev.channel_used
+                            );
+                        }
+                    }
+                }
+                AlertsAction::RuleSet {
+                    id,
+                    enabled,
+                    threshold,
+                    duration,
+                    json: as_json,
+                } => {
+                    let store = MonitorStore::open(&cfg.data_dir)?;
+                    let patch = AlertRulePatch {
+                        enabled: enabled.as_deref().map(|s| s == "true" || s == "1"),
+                        threshold,
+                        duration_mins: duration,
+                    };
+                    let updated = store
+                        .update_alert_rule(&id, &patch)?
+                        .ok_or_else(|| anyhow!("未找到告警规则：{id}"))?;
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "updated": true,
+                                "rule": {
+                                    "id": updated.id,
+                                    "name": updated.name,
+                                    "kind": updated.kind,
+                                    "threshold": updated.threshold,
+                                    "duration_mins": updated.duration_mins,
+                                    "channel": updated.channel,
+                                    "enabled": updated.enabled != 0,
+                                    "description": updated.description,
+                                }
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "[OK] 规则已更新：{} (enabled={}, threshold={}, duration={}m)",
+                            updated.id,
+                            updated.enabled != 0,
+                            updated.threshold,
+                            updated.duration_mins
                         );
                     }
-                    println!("Recent Events ({}):", events.len());
-                    for ev in events {
-                        println!("  [{}] {} -> {}", ev.severity, ev.target, ev.title);
+                }
+                AlertsAction::Test {
+                    direct,
+                    json: as_json,
+                } => {
+                    let store = MonitorStore::open(&cfg.data_dir)?;
+                    let http = reqwest::Client::new();
+                    let host_id = get_local_host_name(&cfg);
+                    let target = if direct {
+                        "Telegram 直发通道"
+                    } else {
+                        "Webhook 告警通道"
+                    };
+                    let title = if direct {
+                        "测试告警（Telegram 直发）"
+                    } else {
+                        "Test Alert"
+                    };
+                    let message = if direct {
+                        format!("这是一条来自 {host_id} 主机监控台的 Telegram 直发测试消息（via CLI/MCP）。")
+                    } else {
+                        format!("This is a test notification from {host_id} Host Monitor (via CLI/MCP).")
+                    };
+                    let res = dispatch_notification(
+                        &http,
+                        &cfg,
+                        &store,
+                        DispatchNotificationOpts {
+                            host_id: &host_id,
+                            rule_id: "manual_test",
+                            target,
+                            severity: "info",
+                            title,
+                            message: &message,
+                            force_direct: direct,
+                        },
+                    )
+                    .await;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    } else if res.delivered {
+                        println!("[OK] 测试通知已送达（通道：{}）", res.channel);
+                    } else {
+                        println!("[FAIL] 测试通知发送失败（尝试通道：{}）", res.channel);
+                    }
+                    if !res.delivered {
+                        std::process::exit(1);
                     }
                 }
             }
-        },
+        }
     }
 
     Ok(())

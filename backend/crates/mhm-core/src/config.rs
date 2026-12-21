@@ -36,6 +36,9 @@ pub struct AppConfig {
     pub node_env_file: PathBuf,
     pub access_env_file: PathBuf,
     pub mcp_env_file: PathBuf,
+    pub alerts_env_file: PathBuf,
+    pub services_config_file: Option<PathBuf>,
+    pub services_d_dir: PathBuf,
     pub victoria_logs_url: String,
     pub beszel_db_path: PathBuf,
 }
@@ -68,6 +71,17 @@ impl AppConfig {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| config_dir.join("mcp.env"));
+        let alerts_env_file = std::env::var("ALERTS_ENV_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| config_dir.join("alerts.env"));
+        let services_config_file = std::env::var("SERVICES_CONFIG")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let services_d_dir = config_dir.join("services.d");
         let victoria_logs_url = std::env::var("VICTORIALOGS_URL")
             .ok()
             .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -85,9 +99,27 @@ impl AppConfig {
             node_env_file,
             access_env_file,
             mcp_env_file,
+            alerts_env_file,
+            services_config_file,
+            services_d_dir,
             victoria_logs_url,
             beszel_db_path,
         }
+    }
+
+    /// Returns the optional Hermes config directory only when explicitly overridden or running
+    /// against the live default monitor config directory (prevents isolated tests from touching `~/.hermes`).
+    pub fn hermes_dir(&self) -> Option<PathBuf> {
+        if let Ok(raw) = std::env::var("HERMES_CONFIG_DIR") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        if should_skip_launchd(false, &self.config_dir) {
+            return None;
+        }
+        dirs::home_dir().map(|h| h.join(".hermes"))
     }
 
     pub fn monitor_env(&self) -> HashMap<String, String> {
