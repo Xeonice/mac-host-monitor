@@ -358,6 +358,16 @@ export interface UpdateJobStatePayload {
   logs: string[];
 }
 
+export interface NodeUpdateStatusPayload {
+  nodeId: string;
+  nodeName: string;
+  status: string;
+  agentVersion: string;
+  rpcConnected: boolean;
+  legacyNode?: boolean;
+  job: UpdateJobStatePayload | null;
+}
+
 export interface VersionPayload {
   ok: boolean;
   checkedAt: string;

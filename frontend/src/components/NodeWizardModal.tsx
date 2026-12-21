@@ -83,7 +83,23 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
 
   const [menuNodeId, setMenuNodeId] = useState<string | null>(null);
   const [confirmUnpairId, setConfirmUnpairId] = useState<string | null>(null);
-  const [updatingIds, setUpdatingIds] = useState<Record<string, boolean>>({});
+  const [nodeUpdates, setNodeUpdates] = useState<
+    Record<
+      string,
+      {
+        nodeName: string;
+        targetVersion: string;
+        startedAt: number;
+        active: boolean;
+        phase: string;
+        progress: number;
+        restarting: boolean;
+        error?: string | null;
+      }
+    >
+  >({});
+  const nodeUpdatesRef = useRef(nodeUpdates);
+  nodeUpdatesRef.current = nodeUpdates;
   const [showBeszelNote, setShowBeszelNote] = useState(false);
   const [onboarding, setOnboarding] = useState<NodeOnboardingInfo | null>(null);
 
@@ -242,14 +258,172 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
     [effectiveHosts],
   );
 
+  const targetTag = latestVersion || nodesPayload?.hubVersion || '';
+
+  const hasActiveUpdates = useMemo(
+    () => Object.values(nodeUpdates).some((u) => u.active),
+    [nodeUpdates],
+  );
+
+  useEffect(() => {
+    if (!hasActiveUpdates) return;
+    let cancelled = false;
+
+    const pollOnce = async () => {
+      const activeEntries = Object.entries(nodeUpdatesRef.current).filter(([, u]) => u.active);
+      if (activeEntries.length === 0) return;
+
+      void loadNodes();
+
+      for (const [nodeId, track] of activeEntries) {
+        if (cancelled) return;
+        if (Date.now() - track.startedAt > 120_000) {
+          setNodeUpdates((prev) => {
+            const cur = prev[nodeId];
+            if (!cur || !cur.active) return prev;
+            return {
+              ...prev,
+              [nodeId]: {
+                ...cur,
+                active: false,
+                restarting: false,
+                error: wz.updateTimeoutErr,
+              },
+            };
+          });
+          onToast(wz.toastUpdateFailed(track.nodeName, wz.updateTimeoutErr));
+          continue;
+        }
+
+        try {
+          const res = await api.getNodeUpdateStatus(nodeId);
+          if (cancelled) return;
+
+          if (
+            res.status === 'up' &&
+            res.agentVersion &&
+            track.targetVersion &&
+            !isVersionOlder(res.agentVersion, track.targetVersion)
+          ) {
+            setNodeUpdates((prev) => {
+              const next = { ...prev };
+              delete next[nodeId];
+              return next;
+            });
+            void loadNodes();
+            onHostsChanged();
+            onToast(wz.toastUpdateDone(track.nodeName, res.agentVersion));
+            continue;
+          }
+
+          if (res.job && (res.job.phase === 'failed' || res.job.phase === 'rolled_back')) {
+            const jobMs = Date.parse(res.job.startedAt || res.job.updatedAt || '');
+            const matchesTrigger = !Number.isFinite(jobMs) || jobMs >= track.startedAt - 15_000;
+            if (matchesTrigger) {
+              const reason = res.job.error || res.job.message || 'Update failed';
+              setNodeUpdates((prev) => {
+                const cur = prev[nodeId];
+                if (!cur) return prev;
+                return {
+                  ...prev,
+                  [nodeId]: {
+                    ...cur,
+                    active: false,
+                    restarting: false,
+                    phase: res.job!.phase,
+                    error: reason,
+                  },
+                };
+              });
+              onToast(wz.toastUpdateFailed(track.nodeName, reason));
+              continue;
+            }
+          }
+
+          const isBridgeHandoff = Boolean(
+            res.legacyNode &&
+              res.job?.phase === 'completed' &&
+              track.targetVersion &&
+              isVersionOlder(res.agentVersion, track.targetVersion),
+          );
+          const isRestarting = !res.rpcConnected || res.job?.phase === 'restarting' || isBridgeHandoff;
+          const nextProgress =
+            res.job && typeof res.job.progress === 'number' && res.job.progress > 0
+              ? res.job.progress
+              : track.progress;
+
+          setNodeUpdates((prev) => {
+            const cur = prev[nodeId];
+            if (!cur || !cur.active) return prev;
+            return {
+              ...prev,
+              [nodeId]: {
+                ...cur,
+                phase: res.job?.phase || cur.phase,
+                progress: nextProgress,
+                restarting: isRestarting,
+                error: null,
+              },
+            };
+          });
+        } catch {
+          // Transient error while restarting — keep polling until timeout.
+          setNodeUpdates((prev) => {
+            const cur = prev[nodeId];
+            if (!cur || !cur.active) return prev;
+            return {
+              ...prev,
+              [nodeId]: { ...cur, restarting: true },
+            };
+          });
+        }
+      }
+    };
+
+    const timer = setInterval(() => {
+      void pollOnce();
+    }, 2500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasActiveUpdates]);
+
   const handleTriggerNodeUpdate = async (node: HostSummary) => {
-    setUpdatingIds((p) => ({ ...p, [node.id]: true }));
+    const desired = targetTag || '';
+    setNodeUpdates((prev) => ({
+      ...prev,
+      [node.id]: {
+        nodeName: node.name,
+        targetVersion: desired,
+        startedAt: Date.now(),
+        active: true,
+        phase: 'queued',
+        progress: 5,
+        restarting: false,
+        error: null,
+      },
+    }));
     try {
-      await api.triggerNodeUpdate(node.id, latestVersion || undefined);
+      await api.triggerNodeUpdate(node.id, desired || undefined);
       onToast(wz.toastUpdateSent(node.name));
     } catch (e: any) {
-      onToast(e?.message || 'Update failed');
-      setUpdatingIds((p) => ({ ...p, [node.id]: false }));
+      const msg = e?.message || 'Update failed';
+      setNodeUpdates((prev) => ({
+        ...prev,
+        [node.id]: {
+          nodeName: node.name,
+          targetVersion: desired,
+          startedAt: Date.now(),
+          active: false,
+          phase: 'failed',
+          progress: 0,
+          restarting: false,
+          error: msg,
+        },
+      }));
+      onToast(wz.toastUpdateFailed(node.name, msg));
     }
   };
 
@@ -277,8 +451,6 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
       onToast(e?.message || 'Unpair failed');
     }
   };
-
-  const targetTag = latestVersion || nodesPayload?.hubVersion || '';
 
   return (
     <div className="modal-backdrop upd-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
@@ -477,9 +649,24 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
               {macNodes.map((h, rowIdx) => {
                 const isHub = h.isLocal || h.role === 'hub';
                 const isUp = h.status === 'up';
+                const updTrack = nodeUpdates[h.id];
+                const isUpdating = Boolean(updTrack?.active);
+                const updError = updTrack?.error || null;
                 const rawVer = (h.agentVersion || (isHub ? nodesPayload?.hubVersion : '') || '').replace(/^v/i, '');
-                const canUpdate = !isHub && isUp && Boolean(targetTag) && isVersionOlder(h.agentVersion, targetTag);
-                const isUpdating = Boolean(updatingIds[h.id]);
+                const canUpdate =
+                  !isHub &&
+                  (isUpdating ||
+                    Boolean(updError) ||
+                    (isUp && Boolean(targetTag) && isVersionOlder(h.agentVersion, targetTag)));
+                const updLabel = isUpdating
+                  ? updTrack?.restarting
+                    ? wz.restartingBtn
+                    : updTrack && updTrack.progress > 5
+                      ? wz.updatingPctBtn(updTrack.progress)
+                      : wz.updatingBtn
+                  : updError
+                    ? wz.retryUpdateBtn
+                    : wz.updateBtn;
                 const ipHint = h.tailscaleIp || (h.lanIp && h.lanIp !== '127.0.0.1' ? h.lanIp : '');
                 const chipTxt = h.chip || 'Apple Silicon';
                 const ramTxt = h.memoryGb ? `${h.memoryGb} GB` : 'macOS';
@@ -510,6 +697,7 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
                           {!isUp && <span className="nm-role-pill off">{wz.offlineBadge}</span>}
                         </div>
                         <div className="nm-node-sub">{metaLine}</div>
+                        {updError && <div className="nm-node-err">{updError}</div>}
                       </div>
                     </button>
 
@@ -525,7 +713,7 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
                               disabled={isUpdating}
                               onClick={() => void handleTriggerNodeUpdate(h)}
                             >
-                              {isUpdating ? wz.updatingBtn : wz.updateBtn}
+                              {updLabel}
                             </button>
                           )}
                           <div className="nm-more-wrap" onMouseDown={(e) => e.stopPropagation()}>

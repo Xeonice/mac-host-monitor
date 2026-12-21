@@ -54,7 +54,7 @@ jobs:
         working-directory: backend
         run: cargo test --workspace
 
-      - name: Package darwin-arm64 and darwin-x86_64 tarballs
+      - name: Package darwin-arm64, darwin-x86_64, and legacy v1->v2 bridge tarballs
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
@@ -63,6 +63,7 @@ jobs:
           chmod +x scripts/package-release.sh
           ./scripts/package-release.sh "$TAG" --target aarch64-apple-darwin --skip-frontend
           ./scripts/package-release.sh "$TAG" --target x86_64-apple-darwin --skip-frontend
+          ./scripts/package-release.sh "$TAG" --legacy-bridge --skip-frontend
 
       - name: Publish GitHub Release with prebuilt assets
         env:
@@ -71,11 +72,12 @@ jobs:
           TAG="${RELEASE_TAG}"
           ARM64_TAR="release-dist/mac-host-monitor-${TAG}-darwin-arm64.tar.gz"
           X64_TAR="release-dist/mac-host-monitor-${TAG}-darwin-x86_64.tar.gz"
+          BRIDGE_TAR="release-dist/mac-host-monitor-${TAG}-dist.tar.gz"
           CHECKSUMS="release-dist/SHA256SUMS.txt"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ARM64_TAR" "$X64_TAR" "$CHECKSUMS" --clobber
+            gh release upload "$TAG" "$ARM64_TAR" "$X64_TAR" "$BRIDGE_TAR" "$CHECKSUMS" --clobber
           else
-            gh release create "$TAG" "$ARM64_TAR" "$X64_TAR" "$CHECKSUMS" \
+            gh release create "$TAG" "$ARM64_TAR" "$X64_TAR" "$BRIDGE_TAR" "$CHECKSUMS" \
               --title "Mac Host Monitor ${TAG}" \
               --generate-notes
           fi

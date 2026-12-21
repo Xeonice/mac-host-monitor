@@ -2914,6 +2914,13 @@ html.dark .nm-pop {
   opacity: 0.6;
   cursor: default;
 }
+.nm-node-err {
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: #ff3b30;
+  word-break: break-word;
+}
 .nm-more-btn {
   width: 28px;
   height: 28px;

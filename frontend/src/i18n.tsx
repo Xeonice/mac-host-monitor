@@ -342,6 +342,9 @@ export interface AppMessages {
     offlineBadge: string;
     updateBtn: string;
     updatingBtn: string;
+    updatingPctBtn: (pct: number) => string;
+    restartingBtn: string;
+    retryUpdateBtn: string;
     viewDashboard: string;
     rotateToken: string;
     toastRotated: (name: string, live: boolean) => string;
@@ -351,6 +354,9 @@ export interface AppMessages {
     cancel: string;
     toastUnpaired: (name: string) => string;
     toastUpdateSent: (name: string) => string;
+    toastUpdateDone: (name: string, ver: string) => string;
+    toastUpdateFailed: (name: string, reason: string) => string;
+    updateTimeoutErr: string;
     toastRegenFailed: string;
     emptyNodesHint: string;
     beszelGroupTitle: string;
@@ -761,6 +767,9 @@ const MESSAGES: Record<Locale, AppMessages> = {
       offlineBadge: '离线',
       updateBtn: '更新',
       updatingBtn: '更新中…',
+      updatingPctBtn: (pct) => `更新中 ${pct}%`,
+      restartingBtn: '重启中…',
+      retryUpdateBtn: '重试更新',
       viewDashboard: '查看监控面板',
       rotateToken: '轮换节点凭证',
       toastRotated: (name, live) =>
@@ -771,6 +780,9 @@ const MESSAGES: Record<Locale, AppMessages> = {
       cancel: '取消',
       toastUnpaired: (name) => `已解绑节点：${name}`,
       toastUpdateSent: (name) => `已向 ${name} 下发后台更新`,
+      toastUpdateDone: (name, ver) => `${name} 已更新至 ${ver}`,
+      toastUpdateFailed: (name, reason) => `${name} 更新失败：${reason}`,
+      updateTimeoutErr: '更新等待超时，请检查子节点日志后重试',
       toastRegenFailed: '刷新配对码失败',
       emptyNodesHint: '当前仅本机 Hub，点击上方「配对新 Mac」接入更多 Mac。',
       beszelGroupTitle: 'Linux / NAS (Beszel)',
@@ -1190,6 +1202,9 @@ const MESSAGES: Record<Locale, AppMessages> = {
       offlineBadge: 'Offline',
       updateBtn: 'Update',
       updatingBtn: 'Updating…',
+      updatingPctBtn: (pct) => `Updating ${pct}%`,
+      restartingBtn: 'Restarting…',
+      retryUpdateBtn: 'Retry',
       viewDashboard: 'Open Dashboard',
       rotateToken: 'Rotate Node Credential',
       toastRotated: (name, live) =>
@@ -1200,6 +1215,9 @@ const MESSAGES: Record<Locale, AppMessages> = {
       cancel: 'Cancel',
       toastUnpaired: (name) => `Unpaired node: ${name}`,
       toastUpdateSent: (name) => `Triggered background update on ${name}`,
+      toastUpdateDone: (name, ver) => `${name} updated to ${ver}`,
+      toastUpdateFailed: (name, reason) => `${name} update failed: ${reason}`,
+      updateTimeoutErr: 'Update timed out — check sub-node logs and retry',
       toastRegenFailed: 'Failed to issue pairing code',
       emptyNodesHint: 'Only this Hub is connected. Switch to Pair New Mac to add sub-nodes.',
       beszelGroupTitle: 'Linux / NAS (Beszel)',
@@ -1619,6 +1637,9 @@ const MESSAGES: Record<Locale, AppMessages> = {
       offlineBadge: 'オフライン',
       updateBtn: '更新',
       updatingBtn: '更新中…',
+      updatingPctBtn: (pct) => `更新中 ${pct}%`,
+      restartingBtn: '再起動中…',
+      retryUpdateBtn: '再試行',
       viewDashboard: 'ダッシュボードを開く',
       rotateToken: '認証トークンをローテート',
       toastRotated: (name, live) =>
@@ -1629,6 +1650,9 @@ const MESSAGES: Record<Locale, AppMessages> = {
       cancel: 'キャンセル',
       toastUnpaired: (name) => `ノードを解除しました：${name}`,
       toastUpdateSent: (name) => `${name} へバックグラウンド更新を指示しました`,
+      toastUpdateDone: (name, ver) => `${name} を ${ver} に更新しました`,
+      toastUpdateFailed: (name, reason) => `${name} の更新に失敗：${reason}`,
+      updateTimeoutErr: '更新がタイムアウトしました。ログを確認して再試行してください',
       toastRegenFailed: 'コードの発行に失敗しました',
       emptyNodesHint: 'ローカル Hub のみ接続中です。「新規 Mac ペアリング」から追加できます。',
       beszelGroupTitle: 'Linux / NAS (Beszel)',

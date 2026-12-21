@@ -72,6 +72,7 @@ static READONLY_RPC_METHODS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| 
         "get_doctor",
         "list_log_sources",
         "check_updates",
+        "get_update_status",
         "list_workloads",
     ])
 });
@@ -883,6 +884,10 @@ pub fn build_management_router(state: AppState, cors_origins: &[String]) -> Rout
             post(nodes_rotate_token_handler),
         )
         .route("/api/nodes/{id}/update", post(nodes_trigger_update_handler))
+        .route(
+            "/api/nodes/{id}/update-status",
+            get(nodes_update_status_handler),
+        )
         .route("/api/nodes/{id}", delete(nodes_unpair_handler))
         .route("/api/hosts", get(hosts_handler))
         .route("/api/overview", get(overview_handler))
@@ -1729,6 +1734,118 @@ async fn nodes_trigger_update_handler(
         )
             .into_response(),
     }
+}
+
+async fn nodes_update_status_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let nodes = state.store.list_paired_nodes().unwrap_or_default();
+    let Some(node) = nodes.into_iter().find(|n| n.id == id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "Paired node not found" })),
+        )
+            .into_response();
+    };
+
+    let hosts = state.list_managed_hosts().await;
+    let live = hosts.iter().find(|h| h.id == id);
+    let status = live
+        .map(|h| h.status.clone())
+        .unwrap_or_else(|| node.status.clone());
+    let agent_version = live
+        .and_then(|h| h.agent_version.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| node.agent_version.clone());
+    let rpc_connected = live.and_then(|h| h.rpc_connected).unwrap_or(false);
+
+    if rpc_connected {
+        match state
+            .fleet
+            .call_node_rpc(&state.store, &id, "get_update_status", json!({}), 4_000)
+            .await
+        {
+            Ok(val) => {
+                let job = val.get("job").cloned().unwrap_or(Value::Null);
+                return Json(json!({
+                    "nodeId": node.id,
+                    "nodeName": node.name,
+                    "status": status,
+                    "agentVersion": agent_version,
+                    "rpcConnected": true,
+                    "legacyNode": false,
+                    "job": job,
+                }))
+                .into_response();
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("Unsupported RPC method") {
+                    // Legacy v1.3.x node: fall back to VictoriaLogs updater entries.
+                    let job = query_logs(
+                        &state.http,
+                        &state.config,
+                        &LogQueryParams {
+                            host: Some(&node.name),
+                            service: Some("updater"),
+                            level: None,
+                            source_type: None,
+                            q: None,
+                            since: Some("15m"),
+                            limit: Some(5),
+                        },
+                    )
+                    .await
+                    .ok()
+                    .and_then(|resp| {
+                        resp.entries.into_iter().find_map(|entry| {
+                            let parsed = serde_json::from_str::<Value>(entry.msg.trim()).ok()?;
+                            if parsed.get("phase").is_some() && parsed.get("jobId").is_some() {
+                                Some(parsed)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .unwrap_or(Value::Null);
+
+                    return Json(json!({
+                        "nodeId": node.id,
+                        "nodeName": node.name,
+                        "status": status,
+                        "agentVersion": agent_version,
+                        "rpcConnected": true,
+                        "legacyNode": true,
+                        "job": job,
+                    }))
+                    .into_response();
+                }
+
+                return Json(json!({
+                    "nodeId": node.id,
+                    "nodeName": node.name,
+                    "status": status,
+                    "agentVersion": agent_version,
+                    "rpcConnected": false,
+                    "legacyNode": false,
+                    "job": Value::Null,
+                }))
+                .into_response();
+            }
+        }
+    }
+
+    Json(json!({
+        "nodeId": node.id,
+        "nodeName": node.name,
+        "status": status,
+        "agentVersion": agent_version,
+        "rpcConnected": false,
+        "legacyNode": false,
+        "job": Value::Null,
+    }))
+    .into_response()
 }
 
 async fn nodes_unpair_handler(
@@ -2843,8 +2960,8 @@ mod tests {
 
     fn make_test_state(dir: &std::path::Path, cfg: AppConfig) -> AppState {
         let meta = BuildMeta {
-            version: "2.0.0".into(),
-            tag: "v2.0.0".into(),
+            version: "2.0.1".into(),
+            tag: "v2.0.1".into(),
             commit: "test".into(),
             built_at: "".into(),
             source: "local-build".into(),
@@ -3199,5 +3316,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_del.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn node_update_status_route_handles_unknown_and_paired_nodes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AppConfig {
+            config_dir: dir.path().to_path_buf(),
+            data_dir: dir.path().join("data"),
+            node_env_file: dir.path().join("node.env"),
+            access_env_file: dir.path().join("access.env"),
+            mcp_env_file: dir.path().join("mcp.env"),
+            alerts_env_file: dir.path().join("alerts.env"),
+            services_config_file: None,
+            services_d_dir: dir.path().join("services.d"),
+            victoria_logs_url: "http://127.0.0.1:9".into(),
+            beszel_db_path: dir.path().join("beszel.db"),
+        };
+        let state = make_test_state(dir.path(), cfg.clone());
+        let issued = state
+            .fleet
+            .create_pairing_token(&state.store, "http://127.0.0.1:8096", Some(15))
+            .unwrap();
+        let paired = state
+            .fleet
+            .complete_pairing(
+                &cfg,
+                &state.store,
+                CompletePairingInput {
+                    token: issued.code,
+                    name: Some("air-test".into()),
+                    agent_version: Some("v1.3.1".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let base = spawn_router(build_management_router(state, &[])).await;
+        let client = reqwest::Client::new();
+
+        let missing = client
+            .get(format!("{base}/api/nodes/nonexistent/update-status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), 404);
+
+        let ok_res = client
+            .get(format!("{base}/api/nodes/{}/update-status", paired.node_id))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), 200);
+        let body: Value = ok_res.json().await.unwrap();
+        assert_eq!(body["nodeId"], paired.node_id);
+        assert_eq!(body["nodeName"], "air-test");
+        assert_eq!(body["agentVersion"], "v1.3.1");
+        assert_eq!(body["rpcConnected"], false);
+        assert_eq!(body["legacyNode"], false);
+        assert!(body["job"].is_null());
     }
 }

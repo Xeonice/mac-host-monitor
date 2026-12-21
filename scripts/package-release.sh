@@ -4,6 +4,7 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FRONTEND_DIR="$REPO_DIR/frontend"
 BACKEND_DIR="$REPO_DIR/backend"
+BRIDGE_DIR="$REPO_DIR/scripts/legacy-v1-bridge"
 OUT_DIR="${MHM_RELEASE_OUT_DIR:-$REPO_DIR/release-dist}"
 
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -13,6 +14,7 @@ export npm_config_manage_package_manager_versions=false
 TAG=""
 RUST_TARGET=""
 SKIP_FRONTEND="0"
+LEGACY_BRIDGE="0"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -28,8 +30,12 @@ while [[ $# -gt 0 ]]; do
       SKIP_FRONTEND="1"
       shift
       ;;
+    --legacy-bridge)
+      LEGACY_BRIDGE="1"
+      shift
+      ;;
     -h|--help)
-      echo "Usage: ./scripts/package-release.sh [TAG] [--target <rust-triple>] [--skip-frontend]"
+      echo "Usage: ./scripts/package-release.sh [TAG] [--target <rust-triple>] [--skip-frontend] [--legacy-bridge]"
       exit 0
       ;;
     *)
@@ -49,6 +55,66 @@ TAG="${TAG:-v${PKG_VERSION}}"
 VERSION="${TAG#v}"
 COMMIT="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo "release")"
 BUILT_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+write_checksums() {
+  (
+    cd "$OUT_DIR"
+    shopt -s nullglob
+    tarballs=(mac-host-monitor-"${TAG}"-*.tar.gz)
+    if (( ${#tarballs[@]} > 0 )); then
+      if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "${tarballs[@]}" > SHA256SUMS.txt
+      else
+        shasum -a 256 "${tarballs[@]}" > SHA256SUMS.txt
+      fi
+    fi
+  )
+}
+
+if [[ "$LEGACY_BRIDGE" == "1" ]]; then
+  echo "[package-release] Tag=$TAG Version=$VERSION Mode=legacy-bridge Commit=$COMMIT BuiltAt=$BUILT_AT"
+  if [[ ! -f "$BRIDGE_DIR/mhm.mjs" || ! -f "$BRIDGE_DIR/server.mjs" || ! -f "$BRIDGE_DIR/web/index.html" ]]; then
+    echo "[package-release][ERROR] Missing legacy bridge files under $BRIDGE_DIR" >&2
+    exit 1
+  fi
+  if command -v node >/dev/null 2>&1; then
+    node --check "$BRIDGE_DIR/mhm.mjs"
+    node --check "$BRIDGE_DIR/server.mjs"
+  fi
+
+  STAGE_ROOT="$(mktemp -d)"
+  trap 'rm -rf "$STAGE_ROOT"' EXIT
+
+  PKG_NAME="mac-host-monitor-${TAG}-dist"
+  PKG_DIR="$STAGE_ROOT/$PKG_NAME"
+  mkdir -p "$PKG_DIR"
+  cp "$BRIDGE_DIR/server.mjs" "$PKG_DIR/server.mjs"
+  cp "$BRIDGE_DIR/mhm.mjs" "$PKG_DIR/mhm.mjs"
+  cp -R "$BRIDGE_DIR/web" "$PKG_DIR/web"
+  if [[ -d "$REPO_DIR/skills/mac-host-monitor" ]]; then
+    mkdir -p "$PKG_DIR/skills"
+    cp -R "$REPO_DIR/skills/mac-host-monitor" "$PKG_DIR/skills/mac-host-monitor"
+  fi
+
+  cat > "$PKG_DIR/build-meta.json" <<EOF
+{
+  "version": "${VERSION}",
+  "tag": "${TAG}",
+  "commit": "${COMMIT}",
+  "builtAt": "${BUILT_AT}",
+  "source": "release-dist",
+  "bridge": true
+}
+EOF
+
+  mkdir -p "$OUT_DIR"
+  TARBALL="${PKG_NAME}.tar.gz"
+  tar -C "$STAGE_ROOT" -czf "$OUT_DIR/$TARBALL" "$PKG_NAME"
+  write_checksums
+  echo "[package-release] Bridge Artifact: $OUT_DIR/$TARBALL"
+  cat "$OUT_DIR/SHA256SUMS.txt"
+  exit 0
+fi
 
 NATIVE_ARCH="$(uname -m)"
 if [[ -n "$RUST_TARGET" ]]; then
@@ -140,17 +206,7 @@ fi
 mkdir -p "$OUT_DIR"
 TARBALL="${PKG_NAME}.tar.gz"
 tar -C "$STAGE_ROOT" -czf "$OUT_DIR/$TARBALL" "$PKG_NAME"
-
-(
-  cd "$OUT_DIR"
-  shopt -s nullglob
-  tarballs=(mac-host-monitor-"${TAG}"-darwin-*.tar.gz)
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "${tarballs[@]}" > SHA256SUMS.txt
-  else
-    shasum -a 256 "${tarballs[@]}" > SHA256SUMS.txt
-  fi
-)
+write_checksums
 
 echo "[package-release] Artifact: $OUT_DIR/$TARBALL"
 cat "$OUT_DIR/SHA256SUMS.txt"

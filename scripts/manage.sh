@@ -809,6 +809,48 @@ cmd_tunnel_off() {
   echo "已停止 Cloudflare Tunnel ($CLOUDFLARED_LABEL)。"
 }
 
+write_node_plist() {
+  mkdir -p "$LAUNCH_AGENTS_DIR" "$LOG_DIR"
+  cat > "$LAUNCH_AGENTS_DIR/${NODE_AGENT_LABEL}.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${NODE_AGENT_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${APP_RUNTIME_DIR}/bin/mhm</string>
+    <string>node-agent</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${APP_RUNTIME_DIR}/bin</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>MONITOR_CONFIG_DIR</key>
+    <string>${CONFIG_DIR}</string>
+    <key>MONITOR_DATA_DIR</key>
+    <string>${DATA_ROOT}</string>
+    <key>SERVICES_CONFIG</key>
+    <string>${CONFIG_DIR}/services.yaml</string>
+    <key>PATH</key>
+    <string>${SEARCH_PATH}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>StandardOutPath</key>
+  <string>${LOG_DIR}/node-agent.log</string>
+  <key>StandardErrorPath</key>
+  <string>${LOG_DIR}/node-agent.log</string>
+</dict>
+</plist>
+EOF
+}
+
 cmd_install_node() {
   require_node_bins
   ensure_dirs
@@ -821,6 +863,26 @@ cmd_install_node() {
   fi
   build_and_stage_app
   echo "[OK] Sub-Node 运行产物就绪（可执行 mhm join --hub <HUB_URL> --token <CODE> 完成配对）。${docker_sock:+（Docker Socket: $docker_sock）}"
+}
+
+cmd_upgrade_node() {
+  if [[ ! -f "$CONFIG_DIR/node.env" ]]; then
+    echo "缺少 $CONFIG_DIR/node.env，请先使用 --node --hub <HUB_URL> --token <CODE> 完成配对。" >&2
+    exit 1
+  fi
+  require_node_bins
+  ensure_dirs
+  build_and_stage_app
+  write_node_plist
+  bootstrap_label "$NODE_AGENT_LABEL"
+  sleep 1
+  local pid=""
+  pid="$(launchctl list | awk -v l="$NODE_AGENT_LABEL" '$3 == l {print $1}' || true)"
+  if [[ -n "$pid" && "$pid" != "-" ]]; then
+    echo "[OK] Sub-Node 已就地升级并重启：${NODE_AGENT_LABEL} (PID: ${pid})"
+  else
+    echo "[WARN] 已更新 ${NODE_AGENT_LABEL}.plist，但未检测到运行中 PID，请查看 $LOG_DIR/node-agent.log" >&2
+  fi
 }
 
 cmd_install() {
@@ -1033,6 +1095,7 @@ usage() {
                     构建前后端、自动检测本机环境（支持 Apple Silicon 与 Intel Mac），
                     启动 Hub 主控服务 (:${WEB_PORT}) 与节点网关 (:${NODE_GATEWAY_PORT})（Beszel 为可选扩展）
   install-node      仅分发 Sub-Node 运行时与 mhm CLI（供 --node 配对脚本调用，不启动 Hub 服务）
+  upgrade-node      保留已有 node.env 节点身份，就地升级 Sub-Node 运行时并重写 local.monitor.node.plist
   build             本地开发快速构建前后端与 CLI，并仅平滑重启 Web 进程（不断日志与 Tunnel）
   update [args]     通过 mhm CLI 检查或升级至最新官方 GitHub Release（如 update --check）
   start             启动全部服务
@@ -1053,6 +1116,7 @@ EOF
 case "${1:-}" in
   install|apply) cmd_install "${2:-}" ;;
   install-node)  cmd_install_node ;;
+  upgrade-node)  cmd_upgrade_node ;;
   build)         cmd_build ;;
   update)        shift; cmd_update "$@" ;;
   start)         cmd_start ;;

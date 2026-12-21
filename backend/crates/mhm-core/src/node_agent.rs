@@ -26,7 +26,7 @@ use crate::telemetry::{
     default_search_path, find_executable, sample_all_host_processes, sample_docker_containers,
     LocalCollector,
 };
-use crate::updater::{check_for_updates, start_background_web_update};
+use crate::updater::{check_for_updates, read_update_job_state, start_background_web_update};
 use crate::version::get_build_meta;
 
 pub const NODE_AGENT_LABEL: &str = "local.monitor.node";
@@ -1142,6 +1142,10 @@ async fn dispatch_rpc(
             let res = check_for_updates(&http, &cfg, force, None).await;
             Ok(serde_json::to_value(res).unwrap_or(Value::Null))
         }
+        "get_update_status" => Ok(json!({
+            "current": get_build_meta(&cfg.data_dir),
+            "job": read_update_job_state(&cfg.data_dir),
+        })),
         "trigger_update" => {
             let ver = params
                 .get("version")

@@ -9,6 +9,7 @@ import type {
   LogServiceStat,
   NodeOnboardingInfo,
   NodesOverviewPayload,
+  NodeUpdateStatusPayload,
   OverviewPayload,
   PairingTokenPayload,
   ProbeLayer,
@@ -113,6 +114,8 @@ export const api = {
       `/api/nodes/${encodeURIComponent(id)}/update`,
       version ? { version } : {},
     ),
+  getNodeUpdateStatus: (id: string) =>
+    getJson<NodeUpdateStatusPayload>(`/api/nodes/${encodeURIComponent(id)}/update-status`),
   unpairNode: async (id: string) => {
     const res = await fetch(apiUrl(`/api/nodes/${encodeURIComponent(id)}`), { method: 'DELETE' });
     if (!res.ok) throw new Error(await res.text());

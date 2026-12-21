@@ -36,6 +36,7 @@ Hub (default):
 
 Paired Sub-Node Mac:
   curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash -s -- --node --hub <HUB_URL> --token <CODE> [--name <HOST_NAME>]
+  curl -fsSL https://hostmonitor.douglasdong.com/install.sh | bash -s -- --node --upgrade
 EOF
 }
 
@@ -107,6 +108,7 @@ main() {
   local INSTALL_DIR="${MHM_INSTALL_DIR:-$HOME/mac-host-monitor}"
   local SKIP_BREW="${MHM_SKIP_BREW:-0}"
   local NODE_MODE="${MHM_NODE_MODE:-0}"
+  local UPGRADE_MODE="0"
   local HUB_URL="${MHM_HUB_URL:-}"
   local PAIR_TOKEN="${MHM_PAIR_TOKEN:-}"
   local NODE_NAME="${MHM_HOST_NAME:-}"
@@ -116,6 +118,10 @@ main() {
     case "$1" in
       --node)
         NODE_MODE="1"
+        shift
+        ;;
+      --upgrade)
+        UPGRADE_MODE="1"
         shift
         ;;
       --hub)
@@ -156,9 +162,18 @@ main() {
     esac
   done
 
+  local EXISTING_NODE_ENV="${MONITOR_CONFIG_DIR:-$HOME/.config/macmini-monitor}/node.env"
   if [[ "$NODE_MODE" == "1" ]]; then
-    [[ -n "$HUB_URL" ]] || die "--node mode requires --hub <HUB_URL>"
-    [[ -n "$PAIR_TOKEN" ]] || die "--node mode requires --token <PAIRING_CODE>"
+    if [[ "$UPGRADE_MODE" != "1" && -z "$HUB_URL" && -z "$PAIR_TOKEN" && -f "$EXISTING_NODE_ENV" ]]; then
+      UPGRADE_MODE="1"
+      log "Detected existing ${EXISTING_NODE_ENV}; switching to in-place --upgrade mode (preserving node identity)."
+    fi
+    if [[ "$UPGRADE_MODE" == "1" ]]; then
+      [[ -f "$EXISTING_NODE_ENV" ]] || die "--node --upgrade requires existing ${EXISTING_NODE_ENV}; pair first with --hub <HUB_URL> --token <CODE>"
+    else
+      [[ -n "$HUB_URL" ]] || die "--node mode requires --hub <HUB_URL>"
+      [[ -n "$PAIR_TOKEN" ]] || die "--node mode requires --token <PAIRING_CODE>"
+    fi
   fi
 
   if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -295,6 +310,29 @@ main() {
   fi
 
   if [[ "$NODE_MODE" == "1" ]]; then
+    if [[ "$UPGRADE_MODE" == "1" ]]; then
+      log "Upgrading existing Sub-Node runtime in place (preserving node.env & identity)..."
+      (
+        cd "$INSTALL_DIR"
+        ./scripts/manage.sh upgrade-node </dev/null
+      )
+
+      local MHM_BIN=""
+      for cand in "${BREW_PREFIX}/bin/mhm" "${HOME}/.local/bin/mhm" "$(command -v mhm 2>/dev/null || true)"; do
+        if [[ -n "$cand" && -x "$cand" ]]; then
+          MHM_BIN="$cand"
+          break
+        fi
+      done
+
+      log "Sub-Node in-place upgrade complete!"
+      printf '\n'
+      printf '  Role:       Paired Sub-Node (preserved existing pairing)\n'
+      printf '  CLI tool:   %s\n' "${MHM_BIN:-mhm}"
+      printf '  Next step:  mhm doctor --json     (verify sub-node & Hub reachability)\n\n'
+      return 0
+    fi
+
     log "Staging Mac Host Monitor Sub-Node runtime + mhm CLI..."
     (
       cd "$INSTALL_DIR"

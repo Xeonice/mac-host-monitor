@@ -752,7 +752,7 @@ export const App: React.FC = () => {
               ) : (
                 <>
                   <span className="sdot up" />
-                  <span>{versionInfo?.current.tag || 'v2.0.0'}</span>
+                  <span>{versionInfo?.current.tag || 'v2.0.1'}</span>
                 </>
               )}
             </button>
