@@ -588,6 +588,42 @@ impl MonitorStore {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    pub fn get_macmon_raw_samples(
+        &self,
+        host_id: &str,
+        since_ts: i64,
+    ) -> Result<Vec<MacmonHourlyPoint>> {
+        let conn = self.conn.lock().expect("monitor db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT ts, host_id, cpu_pct, mem_pct, mem_pressure, gpu_pct,
+                    cpu_temp, gpu_temp, fan_rpm, sys_power, chip_power,
+                    disk_read_mb, disk_write_mb, net_in_mb, net_out_mb
+             FROM macmon_samples
+             WHERE host_id = ?1 AND ts >= ?2
+             ORDER BY ts ASC",
+        )?;
+        let rows = stmt.query_map(params![host_id, since_ts], |r| {
+            Ok(MacmonHourlyPoint {
+                ts: r.get(0)?,
+                host_id: r.get(1)?,
+                cpu_pct: r.get(2)?,
+                mem_pct: r.get(3)?,
+                mem_pressure: r.get(4)?,
+                gpu_pct: r.get(5)?,
+                cpu_temp: r.get(6)?,
+                gpu_temp: r.get(7)?,
+                fan_rpm: r.get(8)?,
+                sys_power: r.get(9)?,
+                chip_power: r.get(10)?,
+                disk_read_mb: r.get(11)?,
+                disk_write_mb: r.get(12)?,
+                net_in_mb: r.get(13)?,
+                net_out_mb: r.get(14)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn prune_old_data(&self) -> Result<()> {
         let now = Utc::now().timestamp_millis();
         let cutoff_7d = now - 7 * 24 * 3_600 * 1_000;

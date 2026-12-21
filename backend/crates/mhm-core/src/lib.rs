@@ -1,6 +1,9 @@
 pub mod beszel;
 pub mod config;
+pub mod discovery;
+pub mod docker;
 pub mod logs;
 pub mod models;
 pub mod store;
+pub mod telemetry;
 pub mod version;
