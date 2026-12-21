@@ -752,7 +752,7 @@ export const App: React.FC = () => {
               ) : (
                 <>
                   <span className="sdot up" />
-                  <span>{versionInfo?.current.tag || 'v2.0.1'}</span>
+                  <span>{versionInfo?.current.tag || 'v2.0.2'}</span>
                 </>
               )}
             </button>
@@ -1043,6 +1043,10 @@ export const App: React.FC = () => {
           latestVersion={versionInfo?.latest?.tag || versionInfo?.current?.tag || null}
           pairedNotice={latestPairedNotice}
           onHostsChanged={refreshHosts}
+          onOpenHubUpdate={() => {
+            setShowNodeWizard(false);
+            setShowUpdateModal(true);
+          }}
           onSelectHost={(name) => {
             setSelectedHost(name);
             setShowNodeWizard(false);

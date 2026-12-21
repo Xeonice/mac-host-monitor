@@ -2854,6 +2854,7 @@ html.dark .nm-pop {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 .nm-node-name {
   font-size: 13px;
@@ -2868,6 +2869,41 @@ html.dark .nm-pop {
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
+  flex-shrink: 0;
+}
+.nm-ver-inline {
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.45;
+  padding: 1px 5.5px;
+  border-radius: 5px;
+  background: rgba(118, 118, 128, 0.11);
+  border: 0.5px solid rgba(0, 0, 0, 0.05);
+  color: var(--w-text-2);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.nm-ver-inline.latest {
+  background: rgba(52, 199, 89, 0.14);
+  border-color: transparent;
+  color: #248a3d;
+}
+.nm-ver-inline.old {
+  background: rgba(255, 149, 0, 0.14);
+  border-color: transparent;
+  color: #c93400;
+}
+html.dark .nm-ver-inline {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.07);
+}
+html.dark .nm-ver-inline.latest {
+  background: rgba(50, 215, 75, 0.16);
+  color: #32d74b;
+}
+html.dark .nm-ver-inline.old {
+  background: rgba(255, 159, 10, 0.18);
+  color: #ff9f0a;
 }
 .nm-role-pill.hub {
   background: var(--nm-btn-tinted);

@@ -339,8 +339,10 @@ export interface AppMessages {
     epHttpsSub: string;
     hubBadge: string;
     currentHub: string;
+    upToDateTag: string;
     offlineBadge: string;
     updateBtn: string;
+    updateToBtn: (tag: string) => string;
     updatingBtn: string;
     updatingPctBtn: (pct: number) => string;
     restartingBtn: string;
@@ -764,8 +766,10 @@ const MESSAGES: Record<Locale, AppMessages> = {
       epHttpsSub: '适合跨网临时配对',
       hubBadge: 'Hub',
       currentHub: '本机 Hub',
+      upToDateTag: '已最新',
       offlineBadge: '离线',
       updateBtn: '更新',
+      updateToBtn: (tag) => `更新至 ${tag}`,
       updatingBtn: '更新中…',
       updatingPctBtn: (pct) => `更新中 ${pct}%`,
       restartingBtn: '重启中…',
@@ -1199,8 +1203,10 @@ const MESSAGES: Record<Locale, AppMessages> = {
       epHttpsSub: 'For temporary remote pairing',
       hubBadge: 'Hub',
       currentHub: 'This Hub',
+      upToDateTag: 'Up to date',
       offlineBadge: 'Offline',
       updateBtn: 'Update',
+      updateToBtn: (tag) => `Update to ${tag}`,
       updatingBtn: 'Updating…',
       updatingPctBtn: (pct) => `Updating ${pct}%`,
       restartingBtn: 'Restarting…',
@@ -1634,8 +1640,10 @@ const MESSAGES: Record<Locale, AppMessages> = {
       epHttpsSub: '別ネットワークからの一時接続向け',
       hubBadge: 'Hub',
       currentHub: 'ローカル Hub',
+      upToDateTag: '最新',
       offlineBadge: 'オフライン',
       updateBtn: '更新',
+      updateToBtn: (tag) => `${tag} へ更新`,
       updatingBtn: '更新中…',
       updatingPctBtn: (pct) => `更新中 ${pct}%`,
       restartingBtn: '再起動中…',

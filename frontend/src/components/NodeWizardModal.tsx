@@ -13,6 +13,7 @@ interface NodeWizardModalProps {
   latestVersion?: string | null;
   pairedNotice?: { nodeId?: string; nodeName?: string; ts: number } | null;
   onHostsChanged: () => void;
+  onOpenHubUpdate?: () => void;
   onSelectHost?: (name: string) => void;
   onClose: () => void;
   onToast: (msg: string) => void;
@@ -60,6 +61,7 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
   latestVersion,
   pairedNotice,
   onHostsChanged,
+  onOpenHubUpdate,
   onSelectHost,
   onClose,
   onToast,
@@ -653,11 +655,19 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
                 const isUpdating = Boolean(updTrack?.active);
                 const updError = updTrack?.error || null;
                 const rawVer = (h.agentVersion || (isHub ? nodesPayload?.hubVersion : '') || '').replace(/^v/i, '');
+                const verTag = rawVer ? `v${rawVer}` : '';
+                const normTargetTag = targetTag
+                  ? targetTag.startsWith('v') || targetTag.startsWith('V')
+                    ? `v${targetTag.slice(1)}`
+                    : `v${targetTag}`
+                  : '';
+                const hubCanUpdate =
+                  isHub && Boolean(normTargetTag) && Boolean(verTag) && isVersionOlder(verTag, normTargetTag);
+                const nodeIsOlder =
+                  !isHub && Boolean(normTargetTag) && Boolean(verTag) && isVersionOlder(verTag, normTargetTag);
+                const isVersionOutdated = isHub ? hubCanUpdate : nodeIsOlder;
                 const canUpdate =
-                  !isHub &&
-                  (isUpdating ||
-                    Boolean(updError) ||
-                    (isUp && Boolean(targetTag) && isVersionOlder(h.agentVersion, targetTag)));
+                  !isHub && (isUpdating || Boolean(updError) || (isUp && nodeIsOlder));
                 const updLabel = isUpdating
                   ? updTrack?.restarting
                     ? wz.restartingBtn
@@ -666,13 +676,13 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
                       : wz.updatingBtn
                   : updError
                     ? wz.retryUpdateBtn
-                    : wz.updateBtn;
+                    : normTargetTag
+                      ? wz.updateToBtn(normTargetTag)
+                      : wz.updateBtn;
                 const ipHint = h.tailscaleIp || (h.lanIp && h.lanIp !== '127.0.0.1' ? h.lanIp : '');
                 const chipTxt = h.chip || 'Apple Silicon';
                 const ramTxt = h.memoryGb ? `${h.memoryGb} GB` : 'macOS';
-                const metaLine = [chipTxt, ramTxt, rawVer ? `v${rawVer}` : '', ipHint]
-                  .filter(Boolean)
-                  .join(' · ');
+                const metaLine = [chipTxt, ramTxt, ipHint].filter(Boolean).join(' · ');
                 const menuOpen = menuNodeId === h.id;
                 const confirmingUnpair = confirmUnpairId === h.id;
 
@@ -694,6 +704,15 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
                         <div className="nm-node-title-row">
                           <span className="nm-node-name">{h.name}</span>
                           {isHub && <span className="nm-role-pill hub">{wz.hubBadge}</span>}
+                          {verTag && (
+                            <span
+                              className={`nm-ver-inline mono tnum${
+                                isVersionOutdated ? ' old' : isUp ? ' latest' : ''
+                              }`}
+                            >
+                              {verTag}
+                            </span>
+                          )}
                           {!isUp && <span className="nm-role-pill off">{wz.offlineBadge}</span>}
                         </div>
                         <div className="nm-node-sub">{metaLine}</div>
@@ -703,7 +722,17 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
 
                     <div className="nm-node-actions">
                       {isHub ? (
-                        <span className="nm-hub-tag">{wz.currentHub}</span>
+                        hubCanUpdate && onOpenHubUpdate ? (
+                          <button
+                            type="button"
+                            className="nm-upd-pill"
+                            onClick={onOpenHubUpdate}
+                          >
+                            {normTargetTag ? wz.updateToBtn(normTargetTag) : wz.updateBtn}
+                          </button>
+                        ) : (
+                          <span className="nm-hub-tag">{wz.upToDateTag}</span>
+                        )
                       ) : (
                         <>
                           {canUpdate && (
