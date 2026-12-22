@@ -3012,28 +3012,6 @@ html.dark .nm-ver-inline.old {
   text-align: center;
   padding: 4px 6px;
 }
-.nm-beszel-foot {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  font-size: 11.5px;
-  color: var(--w-text-3);
-  padding-top: 2px;
-}
-.nm-beszel-note {
-  background: var(--nm-well-bg);
-  border: 0.5px solid var(--nm-well-border);
-  border-radius: 10px;
-  padding: 9px 11px;
-  font-size: 11px;
-  line-height: 1.45;
-  color: var(--w-text-2);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
 
 /* Service Editor: Zero-config disclosure */
 .svc-zerocfg {

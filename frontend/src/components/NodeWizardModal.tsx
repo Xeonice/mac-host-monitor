@@ -3,7 +3,6 @@ import { api } from '../api';
 import { useI18n } from '../i18n';
 import type {
   HostSummary,
-  NodeOnboardingInfo,
   NodesOverviewPayload,
   PairingTokenPayload,
 } from '../types';
@@ -78,7 +77,7 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
 
   const [cmdMode, setCmdMode] = useState<'fresh' | 'join'>('fresh');
   const [cmdExpanded, setCmdExpanded] = useState(false);
-  const [copiedTarget, setCopiedTarget] = useState<'code' | 'cmd' | 'key' | null>(null);
+  const [copiedTarget, setCopiedTarget] = useState<'code' | 'cmd' | null>(null);
 
   const [selectedHubUrl, setSelectedHubUrl] = useState<string>('');
   const [epOpen, setEpOpen] = useState(false);
@@ -102,8 +101,6 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
   >({});
   const nodeUpdatesRef = useRef(nodeUpdates);
   nodeUpdatesRef.current = nodeUpdates;
-  const [showBeszelNote, setShowBeszelNote] = useState(false);
-  const [onboarding, setOnboarding] = useState<NodeOnboardingInfo | null>(null);
 
   const loadNodes = async (): Promise<NodesOverviewPayload | null> => {
     try {
@@ -179,12 +176,6 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
     }
   }, [pairedNotice]);
 
-  useEffect(() => {
-    if (showBeszelNote && !onboarding) {
-      void api.getNodeOnboarding().then(setOnboarding).catch(() => {});
-    }
-  }, [showBeszelNote, onboarding]);
-
   const effectiveHosts = nodesPayload?.hosts?.length ? nodesPayload.hosts : propHosts;
 
   const endpointOptions = useMemo(() => {
@@ -238,7 +229,7 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
       ? `curl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- --node --hub ${activeHubUrl} --token ${pairingCode}`
       : `mhm join --hub ${activeHubUrl} --token ${pairingCode}`;
 
-  const copyText = async (text: string, target: 'code' | 'cmd' | 'key') => {
+  const copyText = async (text: string, target: 'code' | 'cmd') => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedTarget(target);
@@ -860,32 +851,6 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
                   ))}
                 </div>
               </>
-            )}
-
-            <div className="nm-beszel-foot">
-              <span>{wz.beszelFooterPrompt}</span>
-              <button
-                type="button"
-                className="nm-link-btn"
-                onClick={() => setShowBeszelNote((v) => !v)}
-              >
-                {wz.beszelFooterAction}
-              </button>
-            </div>
-
-            {showBeszelNote && (
-              <div className="nm-beszel-note">
-                <span>{wz.beszelFooterHint}</span>
-                {onboarding?.beszelPublicKey && (
-                  <button
-                    type="button"
-                    className="nm-link-btn"
-                    onClick={() => void copyText(onboarding.beszelPublicKey, 'key')}
-                  >
-                    {copiedTarget === 'key' ? wz.copied : wz.copyKey}
-                  </button>
-                )}
-              </div>
             )}
           </div>
         )}

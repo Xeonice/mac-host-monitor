@@ -2960,8 +2960,8 @@ mod tests {
 
     fn make_test_state(dir: &std::path::Path, cfg: AppConfig) -> AppState {
         let meta = BuildMeta {
-            version: "2.0.2".into(),
-            tag: "v2.0.2".into(),
+            version: "2.0.3".into(),
+            tag: "v2.0.3".into(),
             commit: "test".into(),
             built_at: "".into(),
             source: "local-build".into(),

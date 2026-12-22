@@ -362,10 +362,6 @@ export interface AppMessages {
     toastRegenFailed: string;
     emptyNodesHint: string;
     beszelGroupTitle: string;
-    beszelFooterPrompt: string;
-    beszelFooterAction: string;
-    beszelFooterHint: string;
-    copyKey: string;
     copied: string;
     copy: string;
     toastCopied: string;
@@ -790,11 +786,6 @@ const MESSAGES: Record<Locale, AppMessages> = {
       toastRegenFailed: '刷新配对码失败',
       emptyNodesHint: '当前仅本机 Hub，点击上方「配对新 Mac」接入更多 Mac。',
       beszelGroupTitle: 'Linux / NAS (Beszel)',
-      beszelFooterPrompt: '需要监控 Linux / 群晖 NAS？',
-      beszelFooterAction: 'Beszel 兼容接入',
-      beszelFooterHint:
-        '可选兼容：在目标 Linux / NAS 运行 beszel-agent，再打开本机 Beszel (127.0.0.1:8090) 点击 Add System 填入 IP 与端口 45876。',
-      copyKey: '复制公钥',
       copied: '已复制 ✓',
       copy: '复制',
       toastCopied: '已复制到剪贴板',
@@ -1227,11 +1218,6 @@ const MESSAGES: Record<Locale, AppMessages> = {
       toastRegenFailed: 'Failed to issue pairing code',
       emptyNodesHint: 'Only this Hub is connected. Switch to Pair New Mac to add sub-nodes.',
       beszelGroupTitle: 'Linux / NAS (Beszel)',
-      beszelFooterPrompt: 'Need Linux / NAS support?',
-      beszelFooterAction: 'Beszel compatibility',
-      beszelFooterHint:
-        'Optional compatibility: deploy beszel-agent on Linux / NAS, then open local Beszel (127.0.0.1:8090) -> Add System (port 45876).',
-      copyKey: 'Copy Key',
       copied: 'Copied ✓',
       copy: 'Copy',
       toastCopied: 'Copied to clipboard',
@@ -1664,11 +1650,6 @@ const MESSAGES: Record<Locale, AppMessages> = {
       toastRegenFailed: 'コードの発行に失敗しました',
       emptyNodesHint: 'ローカル Hub のみ接続中です。「新規 Mac ペアリング」から追加できます。',
       beszelGroupTitle: 'Linux / NAS (Beszel)',
-      beszelFooterPrompt: 'Linux / NAS を監視しますか？',
-      beszelFooterAction: 'Beszel 互換モード',
-      beszelFooterHint:
-        '任意互換：Linux / NAS 側で beszel-agent を起動し、ローカル Beszel (127.0.0.1:8090) の Add System（ポート 45876）から追加してください。',
-      copyKey: '公開鍵をコピー',
       copied: 'コピー済み ✓',
       copy: 'コピー',
       toastCopied: 'クリップボードへコピーしました',
