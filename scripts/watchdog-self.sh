@@ -7,8 +7,16 @@ set -euo pipefail
 HEALTH_URL="${MONITOR_HEALTH_URL:-http://127.0.0.1:8095/api/health}"
 STATE_FILE="${HOME}/.local/share/macmini-monitor/self-watchdog.state"
 ALERTS_ENV="${HOME}/.config/macmini-monitor/alerts.env"
+MONITOR_ENV="${MONITOR_CONFIG_DIR:-${HOME}/.config/macmini-monitor}/monitor.env"
 HERMES_ENV="${HOME}/.hermes/.env"
-HOST_LABEL="$(scutil --get LocalHostName 2>/dev/null || hostname -s 2>/dev/null || echo 'Mac')"
+CONFIGURED_HOST=""
+if [[ -f "$MONITOR_ENV" ]]; then
+  CONFIGURED_HOST="$(grep -E '^LOCAL_HOST_NAME=' "$MONITOR_ENV" | head -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" | xargs || true)"
+fi
+HOST_LABEL="${LOCAL_HOST_NAME:-$CONFIGURED_HOST}"
+if [[ -z "$HOST_LABEL" ]]; then
+  HOST_LABEL="$(scutil --get LocalHostName 2>/dev/null || hostname -s 2>/dev/null || echo 'Mac')"
+fi
 mkdir -p "$(dirname "$STATE_FILE")"
 
 send_telegram() {

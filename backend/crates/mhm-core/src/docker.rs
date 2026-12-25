@@ -1,9 +1,85 @@
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+
+#[derive(Debug, Clone, Default)]
+pub struct DockerContainerInfo {
+    pub short_id: String,
+    pub name: String,
+    pub image: String,
+    pub state: Option<String>,
+    pub status: Option<String>,
+    pub labels: BTreeMap<String, String>,
+}
+
+impl DockerContainerInfo {
+    /// Returns true for unnamed containers and Kubernetes pause/POD infra containers.
+    pub fn should_skip(&self) -> bool {
+        self.name.is_empty() || self.name.starts_with("k8s_POD_")
+    }
+}
+
+/// Parses a Docker Engine `/containers/json` array payload into typed container info.
+pub fn parse_docker_containers(val: &Value) -> Option<Vec<DockerContainerInfo>> {
+    let list = val.as_array()?;
+    Some(
+        list.iter()
+            .map(|c| {
+                let short_id: String = c
+                    .get("Id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(12)
+                    .collect();
+                let name = c
+                    .get("Names")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim_start_matches('/')
+                    .to_string();
+                let image = c
+                    .get("Image")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let state = c.get("State").and_then(|v| v.as_str()).map(String::from);
+                let status = c.get("Status").and_then(|v| v.as_str()).map(String::from);
+                let mut labels = BTreeMap::new();
+                if let Some(map) = c.get("Labels").and_then(|v| v.as_object()) {
+                    for (k, v) in map {
+                        if let Some(s) = v.as_str() {
+                            labels.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+                DockerContainerInfo {
+                    short_id,
+                    name,
+                    image,
+                    state,
+                    status,
+                    labels,
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Fetches and parses `/containers/json` over a Docker-compatible Unix socket.
+pub async fn list_docker_containers(
+    sock_path: &Path,
+    timeout: Duration,
+) -> Option<Vec<DockerContainerInfo>> {
+    let val = unix_socket_get_json(sock_path, "/containers/json", timeout).await?;
+    parse_docker_containers(&val)
+}
 
 /// Sends a lightweight HTTP/1.1 GET request over a local Unix domain socket
 /// (e.g., Colima / OrbStack / Docker Desktop daemon socket) and returns `(status, body)`.

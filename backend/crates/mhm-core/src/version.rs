@@ -2,8 +2,6 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const APP_VERSION: &str = "2.0.3";
-pub const REPO_OWNER: &str = "Xeonice";
-pub const REPO_NAME: &str = "mac-host-monitor";
 pub const REPO_SLUG: &str = "Xeonice/mac-host-monitor";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/Xeonice/mac-host-monitor/releases";
 
@@ -142,6 +140,54 @@ pub fn get_runtime_app_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("app")
 }
 
+pub fn get_runtime_mhm_bin(data_dir: &Path) -> PathBuf {
+    get_runtime_app_dir(data_dir).join("bin/mhm")
+}
+
+/// Parses a `build-meta.json` payload, filling any missing/empty fields from `defaults`.
+/// `tag` is always derived from the resolved `version` when absent, and `source` only
+/// accepts known build source identifiers.
+pub fn parse_build_meta(raw: &str, defaults: &BuildMeta) -> Option<BuildMeta> {
+    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let version = val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(normalize_version)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| defaults.version.clone());
+    let tag = val
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .map(normalize_tag)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| normalize_tag(&version));
+    let commit = val
+        .get("commit")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| defaults.commit.clone());
+    let built_at = val
+        .get("builtAt")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| defaults.built_at.clone());
+    let source = match val.get("source").and_then(|v| v.as_str()) {
+        Some("release-dist") => "release-dist".to_string(),
+        Some("release-source") => "release-source".to_string(),
+        Some("local-build") => "local-build".to_string(),
+        _ => defaults.source.clone(),
+    };
+    Some(BuildMeta {
+        version,
+        tag,
+        commit,
+        built_at,
+        source,
+    })
+}
+
 pub fn get_build_meta(data_dir: &Path) -> BuildMeta {
     let mut candidates = Vec::new();
     let runtime_meta = get_runtime_app_dir(data_dir).join("build-meta.json");
@@ -159,45 +205,18 @@ pub fn get_build_meta(data_dir: &Path) -> BuildMeta {
         candidates.push(runtime_meta);
     }
 
+    let defaults = BuildMeta {
+        version: APP_VERSION.to_string(),
+        tag: normalize_tag(APP_VERSION),
+        commit: "unknown".to_string(),
+        built_at: String::new(),
+        source: "unknown".to_string(),
+    };
+
     for file in candidates {
         if let Ok(raw) = std::fs::read_to_string(&file) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
-                let version = val
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .map(normalize_version)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| APP_VERSION.to_string());
-                let tag = val
-                    .get("tag")
-                    .and_then(|v| v.as_str())
-                    .map(normalize_tag)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| normalize_tag(&version));
-                let commit = val
-                    .get("commit")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown")
-                    .to_string();
-                let built_at = val
-                    .get("builtAt")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let source = match val.get("source").and_then(|v| v.as_str()) {
-                    Some("release-dist") => "release-dist",
-                    Some("release-source") => "release-source",
-                    Some("local-build") => "local-build",
-                    _ => "unknown",
-                }
-                .to_string();
-                return BuildMeta {
-                    version,
-                    tag,
-                    commit,
-                    built_at,
-                    source,
-                };
+            if let Some(meta) = parse_build_meta(&raw, &defaults) {
+                return meta;
             }
         }
     }

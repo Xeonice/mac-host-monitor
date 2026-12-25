@@ -130,12 +130,10 @@ pub struct NewAlertEvent {
     pub delivered: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PairedNodeRow {
-    pub id: String,
-    pub name: String,
-    pub token_hash: String,
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MachineMeta {
+    pub hostname: String,
     pub chip: String,
     pub os_version: String,
     pub arch: String,
@@ -143,13 +141,157 @@ pub struct PairedNodeRow {
     pub memory_gb: f64,
     pub lan_ip: String,
     pub tailscale_ip: String,
+}
+
+impl MachineMeta {
+    /// Initial placeholder metadata used only by `LocalCollector` before the first
+    /// system probe completes. Not used as `Default`, so partial telemetry payloads
+    /// from paired sub-nodes leave missing fields empty instead of adopting Hub info.
+    pub fn local_placeholder() -> Self {
+        Self {
+            hostname: hostname::get()
+                .ok()
+                .and_then(|s| s.into_string().ok())
+                .unwrap_or_else(|| "local-mac".to_string()),
+            chip: "Apple Silicon".to_string(),
+            os_version: "macOS".to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            core_count: std::thread::available_parallelism()
+                .map(|n| n.get() as i64)
+                .unwrap_or(1),
+            memory_gb: 0.0,
+            lan_ip: "127.0.0.1".to_string(),
+            tailscale_ip: String::new(),
+        }
+    }
+
+    pub fn with_defaults(&self, default_chip: &str) -> Self {
+        let mut out = self.clone();
+        if out.chip.trim().is_empty() {
+            out.chip = default_chip.to_string();
+        }
+        if out.os_version.trim().is_empty() {
+            out.os_version = "macOS".to_string();
+        }
+        out
+    }
+
+    /// Returns the Tailscale IP when present, otherwise the LAN IP when present.
+    pub fn preferred_ip(&self) -> Option<&str> {
+        let ts = self.tailscale_ip.trim();
+        if !ts.is_empty() {
+            return Some(ts);
+        }
+        let lan = self.lan_ip.trim();
+        if !lan.is_empty() {
+            return Some(lan);
+        }
+        None
+    }
+
+    /// Returns the Tailscale IP when present, otherwise a non-loopback LAN IP.
+    pub fn preferred_routable_ip(&self) -> Option<&str> {
+        self.preferred_ip().filter(|&ip| ip != "127.0.0.1")
+    }
+
+    /// Merges incoming telemetry machine metadata into `self`.
+    /// Empty fields retain the previous value, except `tailscale_ip` which
+    /// always follows the incoming payload when `incoming` is present (an empty
+    /// string indicates Tailscale was turned off).
+    pub fn merge_telemetry(
+        &self,
+        incoming: Option<&MachineMeta>,
+        macmon_ram_gb: Option<f64>,
+    ) -> MachineMeta {
+        let pick_str = |new_val: Option<&str>, old_val: &str| -> String {
+            new_val
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| old_val.to_string())
+        };
+        let memory_gb = incoming
+            .map(|m| m.memory_gb)
+            .filter(|&g| g > 0.0)
+            .or_else(|| macmon_ram_gb.filter(|&g| g > 0.0))
+            .unwrap_or(self.memory_gb);
+        MachineMeta {
+            hostname: pick_str(incoming.map(|m| m.hostname.as_str()), &self.hostname),
+            chip: pick_str(incoming.map(|m| m.chip.as_str()), &self.chip),
+            os_version: pick_str(incoming.map(|m| m.os_version.as_str()), &self.os_version),
+            arch: pick_str(incoming.map(|m| m.arch.as_str()), &self.arch),
+            core_count: incoming
+                .map(|m| m.core_count)
+                .filter(|&c| c > 0)
+                .unwrap_or(self.core_count),
+            memory_gb,
+            lan_ip: pick_str(incoming.map(|m| m.lan_ip.as_str()), &self.lan_ip),
+            tailscale_ip: incoming
+                .map(|m| m.tailscale_ip.clone())
+                .unwrap_or_else(|| self.tailscale_ip.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AgentBuildInfo {
     pub agent_version: String,
     pub agent_commit: String,
     pub agent_built_at: String,
+}
+
+impl AgentBuildInfo {
+    pub fn merge_from_build_meta(&self, b_meta: Option<&BuildMeta>) -> Self {
+        let next_ver = b_meta
+            .map(|b| {
+                if !b.tag.is_empty() {
+                    b.tag.clone()
+                } else if !b.version.is_empty() {
+                    format!("v{}", b.version)
+                } else {
+                    String::new()
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.agent_version.clone());
+        let next_commit = b_meta
+            .map(|b| b.commit.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.agent_commit.clone());
+        let next_built_at = b_meta
+            .map(|b| b.built_at.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.agent_built_at.clone());
+        Self {
+            agent_version: next_ver,
+            agent_commit: next_commit,
+            agent_built_at: next_built_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedNodeRow {
+    pub id: String,
+    pub name: String,
+    pub token_hash: String,
+    #[serde(flatten)]
+    pub machine: MachineMeta,
+    #[serde(flatten)]
+    pub agent: AgentBuildInfo,
     pub status: String,
     pub last_seen_at: i64,
     pub created_at: i64,
     pub meta_json: String,
+}
+
+impl PairedNodeRow {
+    pub fn display_machine(&self) -> MachineMeta {
+        let mut m = self.machine.with_defaults("Mac Node");
+        m.hostname = self.name.clone();
+        m
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,27 +304,8 @@ pub struct PairingTokenRow {
     pub expires_at: i64,
 }
 
-#[derive(Debug, Clone)]
-pub struct MacmonSampleInput {
-    pub ts: i64,
-    pub host_id: String,
-    pub cpu_pct: f64,
-    pub mem_pct: f64,
-    pub mem_pressure: f64,
-    pub gpu_pct: f64,
-    pub cpu_temp: f64,
-    pub gpu_temp: f64,
-    pub fan_rpm: i64,
-    pub sys_power: f64,
-    pub chip_power: f64,
-    pub disk_read_mb: f64,
-    pub disk_write_mb: f64,
-    pub net_in_mb: f64,
-    pub net_out_mb: f64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MacmonHourlyPoint {
+pub struct MacmonSampleRecord {
     pub ts: i64,
     pub host_id: String,
     pub cpu_pct: f64,
@@ -252,31 +375,15 @@ pub struct CompletePairingDbInput {
     pub default_node_id: String,
     pub node_name: String,
     pub node_token_hash: String,
-    pub chip: String,
-    pub os_version: String,
-    pub arch: String,
-    pub core_count: i64,
-    pub memory_gb: f64,
-    pub lan_ip: String,
-    pub tailscale_ip: String,
-    pub agent_version: String,
-    pub agent_commit: String,
-    pub agent_built_at: String,
+    pub machine: MachineMeta,
+    pub agent: AgentBuildInfo,
     pub now_ms: i64,
 }
 
 #[derive(Debug, Clone)]
 pub struct PairedNodeTelemetryDbPatch {
-    pub chip: String,
-    pub os_version: String,
-    pub arch: String,
-    pub core_count: i64,
-    pub memory_gb: f64,
-    pub lan_ip: String,
-    pub tailscale_ip: String,
-    pub agent_version: String,
-    pub agent_commit: String,
-    pub agent_built_at: String,
+    pub machine: MachineMeta,
+    pub agent: AgentBuildInfo,
     pub last_seen_at: i64,
 }
 
@@ -340,16 +447,47 @@ pub struct ServiceStatusSnapshot {
     pub buckets: Option<Vec<ServiceBucket>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VersionPayload {
-    pub ok: bool,
-    pub checked_at: String,
-    pub cached: bool,
-    pub repo: String,
-    pub releases_url: String,
-    pub current: BuildMeta,
-    pub latest: Option<Value>,
-    pub update_available: bool,
-    pub job: Option<Value>,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machine_meta_merge_preserves_old_on_empty_and_clears_tailscale_ip() {
+        let old = MachineMeta {
+            hostname: "sub-mac".into(),
+            chip: "Apple M4".into(),
+            os_version: "macOS 15.1".into(),
+            arch: "aarch64".into(),
+            core_count: 10,
+            memory_gb: 24.0,
+            lan_ip: "192.168.1.20".into(),
+            tailscale_ip: "100.64.0.9".into(),
+        };
+
+        // Incoming has empty fields AND empty tailscale_ip (Tailscale turned off)
+        let incoming = MachineMeta {
+            hostname: String::new(),
+            chip: String::new(),
+            os_version: "macOS 15.2".into(),
+            arch: String::new(),
+            core_count: 0,
+            memory_gb: 0.0,
+            lan_ip: String::new(),
+            tailscale_ip: String::new(),
+        };
+        let merged = old.merge_telemetry(Some(&incoming), None);
+        assert_eq!(merged.hostname, "sub-mac");
+        assert_eq!(merged.chip, "Apple M4");
+        assert_eq!(merged.os_version, "macOS 15.2");
+        assert_eq!(merged.arch, "aarch64");
+        assert_eq!(merged.core_count, 10);
+        assert_eq!(merged.memory_gb, 24.0);
+        assert_eq!(merged.lan_ip, "192.168.1.20");
+        assert_eq!(merged.tailscale_ip, "");
+
+        // When incoming is None, tailscale_ip is preserved
+        let merged_none = old.merge_telemetry(None, Some(32.0));
+        assert_eq!(merged_none.tailscale_ip, "100.64.0.9");
+        assert_eq!(merged_none.memory_gb, 32.0);
+    }
 }

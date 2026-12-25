@@ -7,6 +7,9 @@ BACKEND_DIR="$REPO_DIR/backend"
 BRIDGE_DIR="$REPO_DIR/scripts/legacy-v1-bridge"
 OUT_DIR="${MHM_RELEASE_OUT_DIR:-$REPO_DIR/release-dist}"
 
+# shellcheck source=scripts/stage-bundle.sh
+source "$REPO_DIR/scripts/stage-bundle.sh"
+
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 export COREPACK_ENABLE_STRICT=0
 export npm_config_manage_package_manager_versions=false
@@ -176,27 +179,17 @@ trap 'rm -rf "$STAGE_ROOT"' EXIT
 
 PKG_NAME="mac-host-monitor-${TAG}-darwin-${ARCH_SLUG}"
 PKG_DIR="$STAGE_ROOT/$PKG_NAME"
-mkdir -p "$PKG_DIR/bin"
-
-cp "$BIN_SRC" "$PKG_DIR/bin/mhm"
-chmod 755 "$PKG_DIR/bin/mhm"
-cp -R "$FRONTEND_DIR/dist" "$PKG_DIR/web"
-
-if [[ -d "$REPO_DIR/skills/mac-host-monitor" ]]; then
-  mkdir -p "$PKG_DIR/skills"
-  cp -R "$REPO_DIR/skills/mac-host-monitor" "$PKG_DIR/skills/mac-host-monitor"
-fi
-
-cat > "$PKG_DIR/build-meta.json" <<EOF
-{
-  "version": "${VERSION}",
-  "tag": "${TAG}",
-  "commit": "${COMMIT}",
-  "builtAt": "${BUILT_AT}",
-  "source": "release-dist",
-  "arch": "${ARCH_SLUG}"
-}
-EOF
+stage_bundle_dir \
+  "$PKG_DIR" \
+  "$BIN_SRC" \
+  "$FRONTEND_DIR/dist" \
+  "$REPO_DIR/skills/mac-host-monitor" \
+  "$VERSION" \
+  "$TAG" \
+  "$COMMIT" \
+  "$BUILT_AT" \
+  "release-dist" \
+  "$ARCH_SLUG"
 
 if [[ "$ARCH_SLUG" == "$NATIVE_ARCH" ]]; then
   echo "[package-release] Smoke-testing native binary..."

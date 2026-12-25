@@ -4,6 +4,9 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UID_NUM="$(id -u)"
 
+# shellcheck source=scripts/stage-bundle.sh
+source "$REPO_DIR/scripts/stage-bundle.sh"
+
 CONFIG_DIR="${MONITOR_CONFIG_DIR:-$HOME/.config/macmini-monitor}"
 DATA_ROOT="${MONITOR_DATA_DIR:-$HOME/.local/share/macmini-monitor}"
 APP_RUNTIME_DIR="$DATA_ROOT/app"
@@ -63,20 +66,6 @@ resolve_bin() {
   return 1
 }
 
-detect_local_host_name() {
-  local configured=""
-  if [[ -f "$CONFIG_DIR/monitor.env" ]]; then
-    configured="$(grep -E '^LOCAL_HOST_NAME=' "$CONFIG_DIR/monitor.env" | head -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" | xargs || true)"
-  fi
-  if [[ -n "${LOCAL_HOST_NAME:-}" ]]; then
-    echo "$LOCAL_HOST_NAME"
-  elif [[ -n "$configured" ]]; then
-    echo "$configured"
-  else
-    scutil --get LocalHostName 2>/dev/null || hostname -s 2>/dev/null || echo "local-mac"
-  fi
-}
-
 detect_docker_socket() {
   for s in \
     "$HOME/.colima/default/docker.sock" \
@@ -89,6 +78,47 @@ detect_docker_socket() {
     fi
   done
   return 1
+}
+
+resolve_installed_mhm() {
+  if [[ -x "$APP_RUNTIME_DIR/bin/mhm" ]]; then
+    echo "$APP_RUNTIME_DIR/bin/mhm"
+    return 0
+  fi
+  local found=""
+  found="$(resolve_bin mhm || true)"
+  if [[ -n "$found" && -x "$found" ]]; then
+    echo "$found"
+    return 0
+  fi
+  if [[ -x "$HOME/.local/bin/mhm" ]]; then
+    echo "$HOME/.local/bin/mhm"
+    return 0
+  fi
+  return 1
+}
+
+require_deploy_mhm() {
+  local mhm_bin="${1:-}"
+  if [[ -z "$mhm_bin" ]]; then
+    mhm_bin="$(resolve_installed_mhm || true)"
+  fi
+  if [[ -z "$mhm_bin" || ! -x "$mhm_bin" ]]; then
+    echo "未找到已安装的 mhm，请先执行 ./scripts/manage.sh install" >&2
+    exit 1
+  fi
+  if ! "$mhm_bin" deploy --help >/dev/null 2>&1; then
+    echo "当前已安装的 mhm 版本过旧，不支持部署子命令；请先执行 ./scripts/manage.sh install" >&2
+    exit 1
+  fi
+  echo "$mhm_bin"
+}
+
+query_local_host_name() {
+  local mhm_bin
+  mhm_bin="$(require_deploy_mhm)"
+  MONITOR_CONFIG_DIR="$CONFIG_DIR" MONITOR_DATA_DIR="$DATA_ROOT" \
+    "$mhm_bin" deploy host-name
 }
 
 BESZEL_BIN="$(resolve_bin beszel || true)"
@@ -143,259 +173,27 @@ ensure_dirs() {
 }
 
 write_plists() {
-  local explicit_host=""
-  if [[ -f "$CONFIG_DIR/monitor.env" ]]; then
-    explicit_host="$(grep -E '^LOCAL_HOST_NAME=' "$CONFIG_DIR/monitor.env" | head -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" | xargs || true)"
-  fi
-  explicit_host="${LOCAL_HOST_NAME:-$explicit_host}"
-
+  local mhm_bin
+  mhm_bin="$(require_deploy_mhm)"
+  local args=(
+    deploy write-plists hub
+    --web-host "$WEB_HOST"
+    --web-port "$WEB_PORT"
+    --gateway-host "$NODE_GATEWAY_HOST"
+    --gateway-port "$NODE_GATEWAY_PORT"
+    --beszel-http "$BESZEL_HTTP"
+    --victorialogs-bin "${VICTORIALOGS_BIN:-victoria-logs}"
+    --victorialogs-http "$VICTORIALOGS_HTTP"
+    --victorialogs-retention "$VICTORIALOGS_RETENTION"
+    --victorialogs-max-disk "$VICTORIALOGS_MAX_DISK"
+    --vector-bin "${VECTOR_BIN:-vector}"
+    --search-path "$SEARCH_PATH"
+  )
   if has_beszel; then
-    cat > "$LAUNCH_AGENTS_DIR/local.monitor.beszel-hub.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>local.monitor.beszel-hub</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${BESZEL_BIN}</string>
-    <string>serve</string>
-    <string>--http=${BESZEL_HTTP}</string>
-    <string>--dir=${DATA_ROOT}/beszel</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/beszel-hub.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/beszel-hub.log</string>
-</dict>
-</plist>
-EOF
+    args+=(--beszel-bin "$BESZEL_BIN")
   fi
-
-  cat > "$LAUNCH_AGENTS_DIR/local.monitor.victorialogs.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>local.monitor.victorialogs</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${VICTORIALOGS_BIN}</string>
-    <string>-httpListenAddr=${VICTORIALOGS_HTTP}</string>
-    <string>-storageDataPath=${DATA_ROOT}/victorialogs</string>
-    <string>-retentionPeriod=${VICTORIALOGS_RETENTION}</string>
-    <string>-retention.maxDiskSpaceUsageBytes=${VICTORIALOGS_MAX_DISK}</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/victorialogs.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/victorialogs.err.log</string>
-</dict>
-</plist>
-EOF
-
-  if has_beszel; then
-    cat > "$LAUNCH_AGENTS_DIR/local.monitor.beszel-agent.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>local.monitor.beszel-agent</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${CONFIG_DIR}/run-beszel-agent.sh</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/beszel-agent.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/beszel-agent.log</string>
-</dict>
-</plist>
-EOF
-  fi
-
-  cat > "$LAUNCH_AGENTS_DIR/local.monitor.vector.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>local.monitor.vector</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${VECTOR_BIN}</string>
-    <string>--config-yaml</string>
-    <string>${CONFIG_DIR}/vector.yaml</string>
-    <string>--config-dir</string>
-    <string>${CONFIG_DIR}/vector.d</string>
-    <string>--watch-config</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/vector.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/vector.err.log</string>
-</dict>
-</plist>
-EOF
-
-  local extra_host_xml=""
-  if [[ -n "$explicit_host" ]]; then
-    extra_host_xml="    <key>LOCAL_HOST_NAME</key>
-    <string>${explicit_host}</string>"
-  fi
-
-  cat > "$LAUNCH_AGENTS_DIR/local.monitor.web.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>local.monitor.web</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${APP_RUNTIME_DIR}/bin/mhm</string>
-    <string>serve</string>
-  </array>
-  <key>WorkingDirectory</key>
-  <string>${APP_RUNTIME_DIR}</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>HOST</key>
-    <string>${WEB_HOST}</string>
-    <key>PORT</key>
-    <string>${WEB_PORT}</string>
-    <key>NODE_GATEWAY_HOST</key>
-    <string>${NODE_GATEWAY_HOST}</string>
-    <key>NODE_GATEWAY_PORT</key>
-    <string>${NODE_GATEWAY_PORT}</string>
-    <key>WEB_DIR</key>
-    <string>${APP_RUNTIME_DIR}/web</string>
-    <key>MONITOR_CONFIG_DIR</key>
-    <string>${CONFIG_DIR}</string>
-    <key>MONITOR_DATA_DIR</key>
-    <string>${DATA_ROOT}</string>
-    <key>SERVICES_CONFIG</key>
-    <string>${CONFIG_DIR}/services.yaml</string>
-    <key>BESZEL_DB_PATH</key>
-    <string>${DATA_ROOT}/beszel/data.db</string>
-${extra_host_xml}
-    <key>PATH</key>
-    <string>${SEARCH_PATH}</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/web.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/web.log</string>
-</dict>
-</plist>
-EOF
-
-  cat > "$LAUNCH_AGENTS_DIR/local.monitor.watchdog.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>local.monitor.watchdog</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${CONFIG_DIR}/watchdog-self.sh</string>
-  </array>
-  <key>StartInterval</key>
-  <integer>120</integer>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/watchdog.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/watchdog.log</string>
-</dict>
-</plist>
-EOF
-
-  cat > "$LAUNCH_AGENTS_DIR/${CLOUDFLARED_LABEL}.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>${CLOUDFLARED_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${CONFIG_DIR}/run-cloudflared.sh</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/cloudflared.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/cloudflared.log</string>
-</dict>
-</plist>
-EOF
-}
-
-render_initial_vector_config() {
-  local src="$1"
-  local dst="$2"
-  local docker_sock="${3:-}"
-  local local_host_name="${4:-$(detect_local_host_name)}"
-  python3 - "$src" "$dst" "$HOME" "$docker_sock" "$local_host_name" <<'PY'
-import sys, re
-
-src, dst, home, sock, host_name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-with open(src, "r", encoding="utf-8") as f:
-    text = f.read()
-
-text = text.replace("${HOME}", home).replace("${LOCAL_HOST_NAME}", host_name)
-if sock:
-    text = text.replace("${DOCKER_HOST}", f"unix://{sock}")
-else:
-    # 无本机 Docker/Colima/OrbStack 时自动裁剪容器采集源，确保纯宿主机日志校验通过
-    text = re.sub(r'  # 1\. 容器日志.*?  # 2\. 宿主机', '  # 1. 宿主机', text, flags=re.S)
-    text = re.sub(r'  filter_docker:.*?  normalize_host:', '  normalize_host:', text, flags=re.S)
-    text = text.replace('      - normalize_docker\n', '')
-
-with open(dst, "w", encoding="utf-8") as f:
-    f.write(text)
-PY
+  MONITOR_CONFIG_DIR="$CONFIG_DIR" MONITOR_DATA_DIR="$DATA_ROOT" \
+    "$mhm_bin" "${args[@]}"
 }
 
 render_initial_agent_env() {
@@ -510,7 +308,7 @@ PY
   fi
 
   local host_name
-  host_name="$(detect_local_host_name)"
+  host_name="$(query_local_host_name)"
   local admin_env="$CONFIG_DIR/beszel-admin.env"
   local admin_email="admin@localhost.local"
   local admin_pass=""
@@ -597,23 +395,31 @@ except Exception as e:
 PY
 }
 
-build_and_stage_app() {
-  local next_dir="$DATA_ROOT/app.next"
-  local prev_dir="$DATA_ROOT/app.prev"
-  local prev_old="$DATA_ROOT/app.prev.old"
-  local pkg_ver commit_sha built_at build_src build_tag
+PREPARED_BUNDLE_TMP=""
+PREPARED_BUNDLE_DIR=""
+STAGED_MHM_BIN=""
 
-  rm -rf "$next_dir" "$prev_old"
-  mkdir -p "$next_dir/bin"
+cleanup_prepared_bundle() {
+  if [[ -n "${PREPARED_BUNDLE_TMP:-}" && -d "$PREPARED_BUNDLE_TMP" ]]; then
+    rm -rf "$PREPARED_BUNDLE_TMP"
+  fi
+  PREPARED_BUNDLE_TMP=""
+  PREPARED_BUNDLE_DIR=""
+  STAGED_MHM_BIN=""
+}
+
+trap 'cleanup_prepared_bundle' EXIT
+
+prepare_bundle_dir() {
+  cleanup_prepared_bundle
+  PREPARED_BUNDLE_TMP="$(mktemp -d)"
 
   if [[ -n "${MHM_PREBUILT_TARBALL:-}" && -f "${MHM_PREBUILT_TARBALL}" ]]; then
     echo ">>> 使用官方预构建 Rust Release 产物（免本地编译，零 Node 运行时）..."
-    local extract_tmp
-    extract_tmp="$(mktemp -d)"
-    tar -xzf "$MHM_PREBUILT_TARBALL" -C "$extract_tmp"
+    tar -xzf "$MHM_PREBUILT_TARBALL" -C "$PREPARED_BUNDLE_TMP"
     local pkg_root
-    pkg_root="$(find "$extract_tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-    [[ -z "$pkg_root" ]] && pkg_root="$extract_tmp"
+    pkg_root="$(find "$PREPARED_BUNDLE_TMP" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    [[ -z "$pkg_root" ]] && pkg_root="$PREPARED_BUNDLE_TMP"
 
     local bin_src=""
     if [[ -f "$pkg_root/bin/mhm" ]]; then
@@ -623,37 +429,13 @@ build_and_stage_app() {
     fi
 
     if [[ -z "$bin_src" || ! -f "$pkg_root/web/index.html" ]]; then
-      rm -rf "$extract_tmp"
       echo "预构建包缺少必要运行文件（bin/mhm 或 web/index.html）" >&2
       exit 1
     fi
 
-    cp "$bin_src" "$next_dir/bin/mhm"
-    chmod 755 "$next_dir/bin/mhm"
-    cp -R "$pkg_root/web" "$next_dir/web"
-    if [[ -d "$pkg_root/skills/mac-host-monitor" ]]; then
-      mkdir -p "$next_dir/skills"
-      cp -R "$pkg_root/skills/mac-host-monitor" "$next_dir/skills/mac-host-monitor"
-    fi
-
-    if [[ -f "$pkg_root/build-meta.json" ]]; then
-      cp "$pkg_root/build-meta.json" "$next_dir/build-meta.json"
-    else
-      pkg_ver="$(awk -F'"' '/^version = / {print $2; exit}' "$REPO_DIR/backend/Cargo.toml" 2>/dev/null || echo "2.0.0")"
-      built_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-      cat > "$next_dir/build-meta.json" <<EOF
-{
-  "version": "${pkg_ver}",
-  "tag": "${MHM_BUILD_TAG:-v${pkg_ver}}",
-  "commit": "release",
-  "builtAt": "${built_at}",
-  "source": "release-dist"
-}
-EOF
-    fi
-    pkg_ver="$(awk -F'"' '/"version"/ {print $4; exit}' "$next_dir/build-meta.json" 2>/dev/null || echo "release")"
-    commit_sha="$(awk -F'"' '/"commit"/ {print $4; exit}' "$next_dir/build-meta.json" 2>/dev/null || echo "release")"
-    rm -rf "$extract_tmp"
+    chmod 755 "$bin_src"
+    PREPARED_BUNDLE_DIR="$pkg_root"
+    STAGED_MHM_BIN="$bin_src"
   else
     command -v cargo >/dev/null 2>&1 || { echo "缺少 Rust 工具链 (cargo)，请先安装 rustup 或使用官方预构建 Release 包。" >&2; exit 1; }
     command -v pnpm >/dev/null 2>&1 || { echo "缺少 pnpm（用于构建 frontend/ 静态资源），请先执行 brew install pnpm。" >&2; exit 1; }
@@ -673,44 +455,50 @@ EOF
       cargo build --release --bin mhm
     )
 
+    local pkg_ver commit_sha built_at build_src build_tag
     pkg_ver="$(awk -F'"' '/^version = / {print $2; exit}' "$REPO_DIR/backend/Cargo.toml" 2>/dev/null || echo "2.0.0")"
     commit_sha="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo "local")"
     built_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
     build_src="${MHM_BUILD_SOURCE:-local-build}"
     build_tag="${MHM_BUILD_TAG:-v${pkg_ver}}"
 
-    cp "$REPO_DIR/backend/target/release/mhm" "$next_dir/bin/mhm"
-    chmod 755 "$next_dir/bin/mhm"
-    cp -R "$REPO_DIR/frontend/dist" "$next_dir/web"
-    if [[ -d "$REPO_DIR/skills/mac-host-monitor" ]]; then
-      mkdir -p "$next_dir/skills"
-      cp -R "$REPO_DIR/skills/mac-host-monitor" "$next_dir/skills/mac-host-monitor"
-    fi
-    cat > "$next_dir/build-meta.json" <<EOF
-{
-  "version": "${pkg_ver}",
-  "tag": "${build_tag}",
-  "commit": "${commit_sha}",
-  "builtAt": "${built_at}",
-  "source": "${build_src}"
+    PREPARED_BUNDLE_DIR="$PREPARED_BUNDLE_TMP/bundle"
+    stage_bundle_dir \
+      "$PREPARED_BUNDLE_DIR" \
+      "$REPO_DIR/backend/target/release/mhm" \
+      "$REPO_DIR/frontend/dist" \
+      "$REPO_DIR/skills/mac-host-monitor" \
+      "$pkg_ver" \
+      "$build_tag" \
+      "$commit_sha" \
+      "$built_at" \
+      "$build_src"
+    STAGED_MHM_BIN="$PREPARED_BUNDLE_DIR/bin/mhm"
+  fi
 }
-EOF
-  fi
 
-  echo ">>> 校验待切换二进制 (mhm version --json)..."
-  env -u MONITOR_DATA_DIR "$next_dir/bin/mhm" version --json >/dev/null
+install_prepared_bundle() {
+  echo ">>> 校验并原子切换运行产物 (mhm version --json)..."
+  local wrapper_path=""
+  wrapper_path="$(MONITOR_CONFIG_DIR="$CONFIG_DIR" MONITOR_DATA_DIR="$DATA_ROOT" \
+    "$STAGED_MHM_BIN" deploy install-bundle \
+      --source "$PREPARED_BUNDLE_DIR" \
+      --bin-dir "${BREW_PREFIX}/bin")"
 
-  if [[ -d "$prev_dir" ]]; then
-    mv "$prev_dir" "$prev_old"
-  fi
-  if [[ -d "$APP_RUNTIME_DIR" ]]; then
-    mv "$APP_RUNTIME_DIR" "$prev_dir"
-  fi
-  mv "$next_dir" "$APP_RUNTIME_DIR"
-  rm -rf "$prev_old"
+  local pkg_ver commit_sha
+  pkg_ver="$(awk -F'"' '/"version"/ {print $4; exit}' "$APP_RUNTIME_DIR/build-meta.json" 2>/dev/null || echo "release")"
+  commit_sha="$(awk -F'"' '/"commit"/ {print $4; exit}' "$APP_RUNTIME_DIR/build-meta.json" 2>/dev/null || echo "release")"
 
-  install_mhm_wrapper
+  cleanup_prepared_bundle
+  if [[ -n "$wrapper_path" ]]; then
+    echo "[OK] 已安装全局 CLI 命令：${wrapper_path}"
+  fi
   echo "[OK] 已原子同步运行产物到 $APP_RUNTIME_DIR (v${pkg_ver}, ${commit_sha})"
+}
+
+build_and_stage_app() {
+  prepare_bundle_dir
+  install_prepared_bundle
 }
 
 cmd_build() {
@@ -741,22 +529,6 @@ cmd_update() {
     exit 1
   fi
   exec "$mhm_bin" update "$@"
-}
-
-install_mhm_wrapper() {
-  local bin_dir=""
-  if [[ -d "${BREW_PREFIX}/bin" && -w "${BREW_PREFIX}/bin" ]]; then
-    bin_dir="${BREW_PREFIX}/bin"
-  else
-    bin_dir="$HOME/.local/bin"
-    mkdir -p "$bin_dir"
-  fi
-  cat > "${bin_dir}/mhm" <<EOF
-#!/usr/bin/env bash
-exec "${APP_RUNTIME_DIR}/bin/mhm" "\$@"
-EOF
-  chmod 755 "${bin_dir}/mhm"
-  echo "[OK] 已安装全局 CLI 命令：${bin_dir}/mhm"
 }
 
 find_tailscale() {
@@ -810,45 +582,10 @@ cmd_tunnel_off() {
 }
 
 write_node_plist() {
-  mkdir -p "$LAUNCH_AGENTS_DIR" "$LOG_DIR"
-  cat > "$LAUNCH_AGENTS_DIR/${NODE_AGENT_LABEL}.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>${NODE_AGENT_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${APP_RUNTIME_DIR}/bin/mhm</string>
-    <string>node-agent</string>
-  </array>
-  <key>WorkingDirectory</key>
-  <string>${APP_RUNTIME_DIR}/bin</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>MONITOR_CONFIG_DIR</key>
-    <string>${CONFIG_DIR}</string>
-    <key>MONITOR_DATA_DIR</key>
-    <string>${DATA_ROOT}</string>
-    <key>SERVICES_CONFIG</key>
-    <string>${CONFIG_DIR}/services.yaml</string>
-    <key>PATH</key>
-    <string>${SEARCH_PATH}</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/node-agent.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/node-agent.log</string>
-</dict>
-</plist>
-EOF
+  local mhm_bin
+  mhm_bin="$(require_deploy_mhm)"
+  MONITOR_CONFIG_DIR="$CONFIG_DIR" MONITOR_DATA_DIR="$DATA_ROOT" \
+    "$mhm_bin" deploy write-plists node --mhm-bin "$APP_RUNTIME_DIR/bin/mhm"
 }
 
 cmd_install_node() {
@@ -862,7 +599,7 @@ cmd_install_node() {
     echo "[OK] 已初始化 $CONFIG_DIR/services.yaml"
   fi
   build_and_stage_app
-  echo "[OK] Sub-Node 运行产物就绪（可执行 mhm join --hub <HUB_URL> --token <CODE> 完成配对）。${docker_sock:+（Docker Socket: $docker_sock）}"
+  echo "[OK] Sub-Node 运行产物就绪（可执行 mhm join --hub <HUB_URL> --token <CODE> 完成配对）。${docker_sock:+（Docker Socket: ${docker_sock}）}"
 }
 
 cmd_upgrade_node() {
@@ -895,11 +632,13 @@ cmd_install() {
   local docker_sock=""
   docker_sock="$(detect_docker_socket || true)"
 
+  local need_vector_render="false"
   if [[ "$reset_cfg" == "true" || ! -f "$CONFIG_DIR/vector.yaml" ]]; then
-    render_initial_vector_config "$REPO_DIR/config/vector.yaml" "$CONFIG_DIR/vector.yaml" "$docker_sock" "$(detect_local_host_name)"
-    echo "[OK] 已生成 $CONFIG_DIR/vector.yaml${docker_sock:+（检测到容器 Socket: $docker_sock）}"
+    need_vector_render="true"
   else
     echo "[KEEP] 保留已有 $CONFIG_DIR/vector.yaml（如需恢复模板可传 --reset-config）"
+    echo ">>> 校验 Vector 配置..."
+    "$VECTOR_BIN" validate --no-environment --config-yaml "$CONFIG_DIR/vector.yaml" --config-dir "$CONFIG_DIR/vector.d"
   fi
 
   if [[ "$reset_cfg" == "true" || ! -f "$CONFIG_DIR/services.yaml" ]]; then
@@ -914,10 +653,24 @@ cmd_install() {
     echo "[OK] 已初始化 $CONFIG_DIR/beszel-agent.env"
   fi
 
-  echo ">>> 校验 Vector 配置..."
-  "$VECTOR_BIN" validate --no-environment --config-yaml "$CONFIG_DIR/vector.yaml" --config-dir "$CONFIG_DIR/vector.d"
+  prepare_bundle_dir
 
-  build_and_stage_app
+  if [[ "$need_vector_render" == "true" ]]; then
+    local render_args=(deploy render-vector)
+    [[ "$reset_cfg" == "true" ]] && render_args+=(--reset)
+    if [[ -n "$docker_sock" ]]; then
+      render_args+=(--docker-socket "$docker_sock")
+    else
+      render_args+=(--no-docker)
+    fi
+    MONITOR_CONFIG_DIR="$CONFIG_DIR" MONITOR_DATA_DIR="$DATA_ROOT" \
+      "$STAGED_MHM_BIN" "${render_args[@]}"
+    echo "[OK] 已生成 $CONFIG_DIR/vector.yaml${docker_sock:+（检测到容器 Socket: ${docker_sock}）}"
+    echo ">>> 校验 Vector 配置..."
+    "$VECTOR_BIN" validate --no-environment --config-yaml "$CONFIG_DIR/vector.yaml" --config-dir "$CONFIG_DIR/vector.d"
+  fi
+
+  install_prepared_bundle
 
   if has_beszel; then
     cp "$REPO_DIR/scripts/run-beszel-agent.sh" "$CONFIG_DIR/run-beszel-agent.sh"
@@ -927,7 +680,9 @@ cmd_install() {
   cp "$REPO_DIR/scripts/run-cloudflared.sh" "$CONFIG_DIR/run-cloudflared.sh"
   chmod 700 "$CONFIG_DIR/watchdog-self.sh" "$CONFIG_DIR/run-cloudflared.sh"
 
-  echo ">>> 生成 LaunchAgents（本机默认主机名：$(detect_local_host_name)）..."
+  local resolved_host
+  resolved_host="$(query_local_host_name)"
+  echo ">>> 生成 LaunchAgents（本机默认主机名：${resolved_host}）..."
   write_plists
 
   echo ">>> 启动日志与存储底座 (VictoriaLogs)..."

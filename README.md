@@ -23,7 +23,7 @@
 
 ## 核心能力
 
-- **性能概览**：Apple Silicon 原生 `macmon` 2 秒实时流（CPU 逐核频率、统一内存构成与压力、GPU/功耗、多路温度风扇、磁盘与网络），Intel Mac 自动兼容。
+- **性能概览**：Apple Silicon 原生 `macmon` 2 秒实时流（CPU 逐核频率、统一内存构成与压力、GPU/功耗、CPU/GPU 温度与风扇、磁盘与网络），Intel Mac 自动兼容。
 - **服务状态**：支持 HTTP（含 JSON 路径断言）、TCP、Unix Socket、进程、LaunchAgent、Docker、K8s Pod 探活；支持扫描本机一键添加与 `monitor.enable=true` 零配置发现，**只监控告警，不自动干预业务进程**。
 - **容器与进程**：容器状态 + 宿主机**全量进程**排行（按 CPU / 内存真实排序，不截断高 PID 进程），可一键跳查对应日志。
 - **统一日志**：基于本机 VictoriaLogs，支持多主机筛选、LogsQL 检索、`Live Tail` 实时流，自动收录 `~/logs/<服务名>/*.log`。
