@@ -61,7 +61,10 @@ for entry in "${ASSET_MAPPINGS[@]}"; do
       status=1
       continue
     fi
-    if ! cmp -s "$src" "$dst"; then
+    # Use cksum via stdin because the site build environment does not have cmp.
+    src_sum="$(cksum < "$src")"
+    dst_sum="$(cksum < "$dst")"
+    if [[ "$src_sum" != "$dst_sum" ]]; then
       echo "OUT OF SYNC (content): $dst_rel != $src_rel" >&2
       status=1
     elif { [[ -x "$src" ]] && [[ ! -x "$dst" ]]; } || { [[ ! -x "$src" ]] && [[ -x "$dst" ]]; }; then
