@@ -17,7 +17,7 @@ use crate::deploy::health::{
 };
 use crate::deploy::job::{
     acquire_update_lock, is_update_active_phase, read_update_job_state, release_update_lock,
-    state_file_path, updater_plist_path, write_json_atomic, UpdateJobState,
+    remove_updater_job, state_file_path, updater_plist_path, write_json_atomic, UpdateJobState,
 };
 use crate::deploy::launchd;
 use crate::deploy::paths::DeployPaths;
@@ -667,13 +667,12 @@ pub async fn start_background_web_update(
     let exe_path = std::env::current_exe()?;
     let paths = DeployPaths::from_home();
     std::fs::create_dir_all(&paths.log_dir)?;
+    remove_updater_job(&cfg.data_dir).await;
     let plist_path = updater_plist_path(&cfg.data_dir);
     write_plist(
         &plist_path,
         &updater_plist(cfg, &paths, &exe_path, &target_tag, &job_id),
     )?;
-
-    launchd::bootout_and_wait(LABEL_UPDATER, 20, Duration::from_millis(100)).await;
 
     if let Err(err) = launchd::bootstrap(LABEL_UPDATER, &plist_path).await {
         let err_msg = err.to_string();

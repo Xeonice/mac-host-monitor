@@ -33,6 +33,8 @@ LABELS=(
 )
 NODE_AGENT_LABEL="local.monitor.node"
 CLOUDFLARED_LABEL="local.monitor.cloudflared"
+# 一次性更新任务的 plist 在数据目录而非 LaunchAgents，跑完后 launchd 仍保留登记，仅在卸载时单独清理
+UPDATER_LABEL="local.monitor.updater"
 
 # ==================== 跨架构 Mac 动态二进制与环境探测 ====================
 
@@ -899,6 +901,9 @@ cmd_logs() {
 }
 
 cmd_uninstall() {
+  # 最先卸掉更新任务，以免卸载途中它还在重启服务
+  bootout_label "$UPDATER_LABEL"
+  rm -f "$DATA_ROOT/${UPDATER_LABEL}.plist"
   cmd_stop
   for label in "${LABELS[@]}" "$NODE_AGENT_LABEL" "$CLOUDFLARED_LABEL"; do
     rm -f "$LAUNCH_AGENTS_DIR/${label}.plist"

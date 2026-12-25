@@ -2,7 +2,9 @@ use anyhow::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use crate::deploy::launchd;
 use crate::deploy::plist::LABEL_UPDATER;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +50,24 @@ fn lock_file_path(data_dir: &Path) -> PathBuf {
 
 pub(super) fn updater_plist_path(data_dir: &Path) -> PathBuf {
     data_dir.join(format!("{LABEL_UPDATER}.plist"))
+}
+
+/// Boots out the one-shot launchd updater job and deletes its plist from `data_dir`.
+/// The updater plist lives in `data_dir` rather than `~/Library/LaunchAgents`, and launchd
+/// keeps the job registered after exit until `bootout`.
+pub(crate) async fn remove_updater_job(data_dir: &Path) {
+    launchd::bootout_and_wait(LABEL_UPDATER, 20, Duration::from_millis(100)).await;
+    let plist_path = updater_plist_path(data_dir);
+    match std::fs::remove_file(&plist_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::warn!(
+                "failed to remove updater plist {}: {err}",
+                plist_path.display()
+            );
+        }
+    }
 }
 
 pub fn job_signature(job: Option<&UpdateJobState>) -> String {

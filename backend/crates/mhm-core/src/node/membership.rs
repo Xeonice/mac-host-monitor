@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 use crate::config::{should_skip_launchd, AppConfig, NodeRoleConfig};
+use crate::deploy::job::remove_updater_job;
 use crate::deploy::launchd;
 use crate::deploy::paths::DeployPaths;
 use crate::deploy::plist::{
@@ -253,6 +254,9 @@ pub(crate) async fn leave_hub_with_paths(
     .await;
     let mut local_hub_services_stopped = false;
     if !skip_ld {
+        // Unload any lingering updater job before unloading local.monitor.node, because on
+        // remote unpair this runs inside the node-agent process itself.
+        remove_updater_job(&cfg.data_dir).await;
         let plist_path = paths.plist_path(LABEL_NODE);
         match std::fs::remove_file(&plist_path) {
             Ok(()) => {}
