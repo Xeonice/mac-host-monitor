@@ -989,25 +989,34 @@ html[lang="ja"] .clean-col p {
 
 .thermal-grid {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
-  gap: 4px;
-  padding-top: 8px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding-top: 10px;
   border-top: 0.5px solid var(--w-border);
 }
 
 .th-cell {
   background: var(--w-card-sub);
-  border-radius: 5px;
-  padding: 3px 5px;
+  border-radius: 7px;
+  padding: 6px 8px;
   display: flex;
   justify-content: space-between;
-  font-size: 9.5px;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
   color: var(--w-text-2);
+}
+
+.th-cell span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .th-cell b {
   color: var(--w-text);
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .svc-strip-top {

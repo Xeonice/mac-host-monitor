@@ -1,4 +1,3 @@
-use anyhow::{anyhow, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -6,7 +5,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::fleet::registry::NodeRegistry;
 use crate::fleet::{
-    random_bytes, PendingRpc, RpcRequest, RpcResponse, RpcStreamEntry, RpcStreamMsg,
+    random_bytes, FleetRpcError, PendingRpc, RpcRequest, RpcResponse, RpcStreamEntry, RpcStreamMsg,
 };
 use crate::store::MonitorStore;
 
@@ -69,7 +68,11 @@ impl NodeRegistry {
             let outcome = if res.ok {
                 Ok(res.result.unwrap_or(Value::Null))
             } else {
-                Err(res.error.unwrap_or_else(|| "Remote RPC error".to_string()))
+                Err((
+                    res.error_kind,
+                    res.error
+                        .unwrap_or_else(|| "子节点 RPC 执行失败".to_string()),
+                ))
             };
             let _ = entry.tx.send(outcome);
             true
@@ -85,18 +88,19 @@ impl NodeRegistry {
         method: &str,
         params: Value,
         timeout_ms: u64,
-    ) -> Result<Value> {
-        let Some(node) = store.find_paired_node(node_id_or_name).ok().flatten() else {
-            return Err(anyhow!("Paired node \"{node_id_or_name}\" not found"));
+    ) -> std::result::Result<Value, FleetRpcError> {
+        let Some(node) = store
+            .find_paired_node(node_id_or_name)
+            .map_err(FleetRpcError::Store)?
+        else {
+            return Err(FleetRpcError::NotFound(node_id_or_name.to_string()));
         };
         let tx = {
             let streams = self.rpc_streams.read().await;
-            streams.get(&node.id).map(|e| e.tx.clone()).ok_or_else(|| {
-                anyhow!(
-                    "Node \"{}\" is currently offline (no active reverse-RPC stream)",
-                    node.name
-                )
-            })?
+            streams
+                .get(&node.id)
+                .map(|e| e.tx.clone())
+                .ok_or_else(|| FleetRpcError::Offline(node.name.clone()))?
         };
 
         let req_id = format!(
@@ -120,25 +124,23 @@ impl NodeRegistry {
         }));
         if send_res.is_err() {
             self.pending_rpc.lock().await.remove(&req_id);
-            return Err(anyhow!("RPC stream closed for node \"{}\"", node.name));
+            return Err(FleetRpcError::Offline(node.name));
         }
 
         match tokio::time::timeout(Duration::from_millis(timeout_ms), resp_rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
-            Ok(Ok(Err(err_msg))) => Err(anyhow!(err_msg)),
+            Ok(Ok(Err((kind, message)))) => Err(FleetRpcError::Remote { kind, message }),
             Ok(Err(_)) => {
                 self.pending_rpc.lock().await.remove(&req_id);
-                Err(anyhow!(
-                    "RPC \"{method}\" cancelled for node \"{}\"",
-                    node.name
-                ))
+                Err(FleetRpcError::Offline(node.name))
             }
             Err(_) => {
                 self.pending_rpc.lock().await.remove(&req_id);
-                Err(anyhow!(
-                    "RPC \"{method}\" to node \"{}\" timed out after {timeout_ms}ms",
-                    node.name
-                ))
+                Err(FleetRpcError::Timeout {
+                    node_name: node.name,
+                    method: method.to_string(),
+                    timeout_ms,
+                })
             }
         }
     }

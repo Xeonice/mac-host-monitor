@@ -6,19 +6,15 @@
 # - 也支持 Docker Label / K8s Annotation 零配置发现：添加 `monitor.enable=true` 即可自动纳管。
 
 interval_seconds: 30
-failure_threshold: 2
 
 services:
-  # ============== 监控与日志底座（默认开启，开箱即用） ==============
+  # ============== 监控与日志底座（默认开启，开箱即用；端点自动跟随 monitor.env） ==============
   - id: monitor-stack
     badge: "#1"
     host: local
     group: monitor
     name: 监控与日志底座
     type: monitor_stack
-    beszel_url: http://127.0.0.1:8090/api/health
-    victorialogs_url: http://127.0.0.1:9428/health
-    beszel_agent_port: 45876
     log_service: all
 
   # ============== 通用组合探针示例（支持 http+JSON断言 / tcp / process / launchd / docker / k8s_pod / unix_socket） ==============

@@ -7,17 +7,35 @@ use tokio::sync::{Notify, RwLock};
 
 use crate::app::context::AppContext;
 use crate::config::{AppConfig, NodeRoleConfig};
-use crate::deploy::paths::DeployPaths;
 use crate::deploy::vector::repair_broken_node_vector_config_if_needed;
-use crate::fleet::telemetry::NodeTelemetryPayload;
+use crate::fleet::telemetry::{NodeTelemetryPayload, WireContainerRow};
 use crate::fleet::RpcRequest;
 use crate::host::collector::LocalCollector;
 use crate::hub_client::build_hub_headers;
 use crate::models::ServiceStatusSnapshot;
 use crate::node::rpc::dispatch_rpc;
-use crate::services::scheduler::ProbeScheduler;
+use crate::services::definitions::ServiceConfigIssue;
+use crate::services::scheduler::{LocalServiceSnapshots, ProbeScheduler};
 use crate::store::MonitorStore;
 use crate::version::get_build_meta;
+
+pub(super) fn fill_node_wire_uptime24h(snapshots: &mut [ServiceStatusSnapshot]) {
+    // 2.0.3 Hubs require a numeric `uptime24h` on every service snapshot.
+    for s in snapshots {
+        if s.uptime_24h.is_none() {
+            s.uptime_24h = Some(100.0);
+        }
+    }
+}
+
+pub(super) async fn collect_node_service_snapshots(app: &AppContext) -> LocalServiceSnapshots {
+    let mut snaps = match &app.local {
+        Some(local) => local.probes.snapshots_full().await,
+        None => LocalServiceSnapshots::default(),
+    };
+    fill_node_wire_uptime24h(&mut snaps.snapshots);
+    snaps
+}
 
 async fn build_telemetry_payload(
     cfg: &AppConfig,
@@ -25,6 +43,8 @@ async fn build_telemetry_payload(
     collector: &LocalCollector,
     services: &[ServiceStatusSnapshot],
     services_checked_at: i64,
+    services_interval_seconds: u64,
+    services_config_issues: Vec<ServiceConfigIssue>,
 ) -> NodeTelemetryPayload {
     let snap = collector.snapshot().await;
     let mut meta = snap.meta;
@@ -35,16 +55,25 @@ async fn build_telemetry_payload(
         uptime_sec: snap
             .uptime_sec
             .or_else(|| snap.latest.as_ref().map(|m| m.uptime)),
-        load_avg: Some(snap.load_avg.to_vec()),
+        load_avg: snap.load_avg.map(|a| a.to_vec()),
         cpu_breakdown_fallback: snap.cpu_breakdown_fallback,
+        swap: snap.swap,
+        mem_pressure_pct: snap.mem_pressure_pct,
         macmon: snap.latest,
         mem_breakdown: Some(snap.mem_breakdown),
         disk_stats: Some(snap.disk_stats),
         net_interfaces: Some(snap.net_interfaces),
         top_processes: Some(snap.top_processes),
-        containers: Some(snap.containers),
+        containers: Some(
+            snap.containers
+                .into_iter()
+                .map(WireContainerRow::from)
+                .collect(),
+        ),
         services: Some(services.to_vec()),
         services_checked_at: Some(services_checked_at),
+        services_interval_seconds: Some(services_interval_seconds),
+        services_config_issues: Some(services_config_issues),
     }
 }
 
@@ -52,9 +81,17 @@ pub(super) async fn push_telemetry(app: &AppContext, node: &NodeRoleConfig) {
     let Some(local) = &app.local else {
         return;
     };
-    let (checked_at, svcs) = local.probes.snapshots_with_checked_at().await;
-    let payload =
-        build_telemetry_payload(&app.config, node, &local.collector, &svcs, checked_at).await;
+    let local_snaps = collect_node_service_snapshots(app).await;
+    let payload = build_telemetry_payload(
+        &app.config,
+        node,
+        &local.collector,
+        &local_snaps.snapshots,
+        local_snaps.checked_at,
+        local_snaps.interval_seconds,
+        local_snaps.config_issues,
+    )
+    .await;
     let req = build_hub_headers(
         node,
         app.http
@@ -97,13 +134,18 @@ pub async fn run_node_agent(
         initial.hub_url
     );
 
-    if let Ok(true) =
-        repair_broken_node_vector_config_if_needed(&cfg, &DeployPaths::from_home(), &initial, true)
-            .await
-    {
-        tracing::info!(
-            "[mac-host-monitor][node-agent] repaired legacy vector.yaml (moved CF Access headers to request.headers)"
-        );
+    match repair_broken_node_vector_config_if_needed(&cfg, true).await {
+        Ok(true) => {
+            tracing::info!(
+                "[mac-host-monitor][node-agent] repaired legacy vector.yaml (moved CF Access headers to request.headers)"
+            );
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(
+                "[mac-host-monitor][node-agent] failed to repair legacy vector.yaml: {err}"
+            );
+        }
     }
 
     let initial_name = initial.node_name.clone();
@@ -253,4 +295,60 @@ pub async fn run_node_agent(
     probes.stop();
     collector.stop();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_node_wire_uptime24h_defaults_unknown_to_100_without_overwriting_known() {
+        let mut snaps = vec![
+            ServiceStatusSnapshot {
+                id: "svc-none".into(),
+                badge: String::new(),
+                host: "sub-mac".into(),
+                group: "host".into(),
+                name: "Svc None".into(),
+                status: "up".into(),
+                latency_ms: 5,
+                summary: "ok".into(),
+                layers: vec![],
+                log_service: "all".into(),
+                force_direct_telegram: false,
+                source: "dropin".into(),
+                editable: true,
+                checked_at: 1_700_000_000_000,
+                uptime_24h: None,
+                range: None,
+                uptime_pct: None,
+                strip: vec![],
+                buckets: None,
+            },
+            ServiceStatusSnapshot {
+                id: "svc-known".into(),
+                badge: String::new(),
+                host: "sub-mac".into(),
+                group: "host".into(),
+                name: "Svc Known".into(),
+                status: "up".into(),
+                latency_ms: 5,
+                summary: "ok".into(),
+                layers: vec![],
+                log_service: "all".into(),
+                force_direct_telegram: false,
+                source: "dropin".into(),
+                editable: true,
+                checked_at: 1_700_000_000_000,
+                uptime_24h: Some(92.5),
+                range: None,
+                uptime_pct: None,
+                strip: vec![],
+                buckets: None,
+            },
+        ];
+        fill_node_wire_uptime24h(&mut snaps);
+        assert_eq!(snaps[0].uptime_24h, Some(100.0));
+        assert_eq!(snaps[1].uptime_24h, Some(92.5));
+    }
 }

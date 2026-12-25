@@ -5,6 +5,7 @@
   "license": "GPL-3.0-only",
   "scripts": {
     "dev": "next dev --port 3095",
+    "prebuild": "if [ -f ../scripts/sync-site-assets.sh ]; then bash ../scripts/sync-site-assets.sh --check; else echo 'prebuild: parent scripts/sync-site-assets.sh not accessible, skipping site asset sync check'; fi",
     "build": "next build",
     "start": "next start --port 3095",
     "typecheck": "tsc --noEmit"

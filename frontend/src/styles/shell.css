@@ -105,6 +105,8 @@
 .nav-item.active .nav-badge { color: rgba(255, 255, 255, 0.88); }
 .nav-badge.warn { color: var(--w-orange); font-weight: 600; }
 .nav-badge.down { color: var(--w-red); font-weight: 600; }
+.nav-badge.off { color: var(--w-text-3); opacity: 0.7; font-weight: 500; }
+.nav-item.active .nav-badge.off { color: rgba(255, 255, 255, 0.72); opacity: 1; }
 
 .host-item {
   width: 100%;

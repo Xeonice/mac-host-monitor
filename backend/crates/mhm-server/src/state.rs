@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use mhm_core::alerts::engine::AlertEngine;
 use mhm_core::app::context::AppContext;
+use mhm_core::app::error::AppResult;
 use mhm_core::app::hosts::host_overview;
 use mhm_core::app::nodes::list_managed_hosts;
 use mhm_core::config::AppConfig;
@@ -93,7 +94,7 @@ impl AppState {
         &self,
         host_param: Option<&str>,
         range_param: Option<&str>,
-    ) -> HostOverview {
+    ) -> AppResult<HostOverview> {
         host_overview(&self.app, host_param, OverviewRange::parse(range_param)).await
     }
 }

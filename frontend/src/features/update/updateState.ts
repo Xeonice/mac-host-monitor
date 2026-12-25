@@ -1,4 +1,11 @@
-import type { UpdateJobStatePayload, UpdatePhase } from '../../shared/types';
+import type { UpdateJobStatePayload, UpdatePhase, VersionPayload } from '../../shared/types';
+
+export interface UpdateStatusSummary {
+  versionInfo: VersionPayload | null;
+  job: UpdateJobStatePayload | null;
+  reconnecting: boolean;
+  isRunning: boolean;
+}
 
 export function isUpdateActivePhase(phase?: UpdatePhase | null): boolean {
   return (

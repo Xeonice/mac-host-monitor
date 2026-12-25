@@ -7,12 +7,14 @@ use mhm_core::host::overview::OverviewRange;
 
 use super::open_standalone_ctx;
 use crate::args::{MetricsArgs, TopArgs};
-use crate::output::print_json;
+use crate::output::{
+    fmt_json_num, fmt_opt_f64, print_json, print_offline_host_notices, UNKNOWN_DISPLAY,
+};
 
 pub(crate) async fn run_metrics(cfg: AppConfig, args: MetricsArgs) -> Result<()> {
     let ctx = open_standalone_ctx(cfg)?;
     let norm_range = OverviewRange::parse(Some(args.range.as_str())).as_str();
-    let data = get_host_metrics(&ctx, args.host.as_deref(), norm_range, args.series).await;
+    let data = get_host_metrics(&ctx, args.host.as_deref(), norm_range, args.series).await?;
     if args.json {
         print_json(&data)?;
     } else {
@@ -21,43 +23,43 @@ pub(crate) async fn run_metrics(cfg: AppConfig, args: MetricsArgs) -> Result<()>
             .as_array()
             .map(|a| {
                 a.iter()
-                    .map(|v| format!("{}", v.as_f64().unwrap_or(0.0)))
+                    .map(|v| fmt_json_num(v, ""))
                     .collect::<Vec<_>>()
                     .join(" / ")
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| UNKNOWN_DISPLAY.to_string());
         println!(
             "Host: {} ({} cores, status={})",
             data["host"]["name"].as_str().unwrap_or(""),
-            data["host"]["cores"].as_i64().unwrap_or(0),
+            fmt_json_num(&data["host"]["cores"], ""),
             data["host"]["status"].as_str().unwrap_or(""),
         );
         println!(
-            "  CPU:     {}%  (Load: {load_str})  [{norm_range} avg={}% peak={}%]",
-            c["cpuPct"].as_f64().unwrap_or(0.0),
-            data["trend"]["avgCpuPct"].as_f64().unwrap_or(0.0),
-            data["trend"]["peakCpuPct"].as_f64().unwrap_or(0.0),
+            "  CPU:     {}  (Load: {load_str})  [{norm_range} avg={} peak={}]",
+            fmt_json_num(&c["cpuPct"], "%"),
+            fmt_json_num(&data["trend"]["avgCpuPct"], "%"),
+            fmt_json_num(&data["trend"]["peakCpuPct"], "%"),
         );
         println!(
-            "  Memory:  {}/{} GB ({}%)  Swap: {}/{} GB",
-            c["memory"]["usedGb"].as_f64().unwrap_or(0.0),
-            c["memory"]["totalGb"].as_f64().unwrap_or(0.0),
-            c["memory"]["usedPct"].as_f64().unwrap_or(0.0),
-            c["memory"]["swapUsedGb"].as_f64().unwrap_or(0.0),
-            c["memory"]["swapTotalGb"].as_f64().unwrap_or(0.0),
+            "  Memory:  {}/{} GB ({})  Swap: {}/{} GB",
+            fmt_json_num(&c["memory"]["usedGb"], ""),
+            fmt_json_num(&c["memory"]["totalGb"], ""),
+            fmt_json_num(&c["memory"]["usedPct"], "%"),
+            fmt_json_num(&c["memory"]["swapUsedGb"], ""),
+            fmt_json_num(&c["memory"]["swapTotalGb"], ""),
         );
         println!(
-            "  Disk/IO: {}/{} GB ({}%) · R {} MB/s / W {} MB/s",
-            c["disk"]["usedGb"].as_f64().unwrap_or(0.0),
-            c["disk"]["totalGb"].as_f64().unwrap_or(0.0),
-            c["disk"]["usedPct"].as_f64().unwrap_or(0.0),
-            c["disk"]["readMBs"].as_f64().unwrap_or(0.0),
-            c["disk"]["writeMBs"].as_f64().unwrap_or(0.0),
+            "  Disk/IO: {}/{} GB ({}) · R {} MB/s / W {} MB/s",
+            fmt_json_num(&c["disk"]["usedGb"], ""),
+            fmt_json_num(&c["disk"]["totalGb"], ""),
+            fmt_json_num(&c["disk"]["usedPct"], "%"),
+            fmt_json_num(&c["disk"]["readMBs"], ""),
+            fmt_json_num(&c["disk"]["writeMBs"], ""),
         );
         println!(
             "  Network: ↓ {} MB/s · ↑ {} MB/s",
-            c["network"]["inMBs"].as_f64().unwrap_or(0.0),
-            c["network"]["outMBs"].as_f64().unwrap_or(0.0),
+            fmt_json_num(&c["network"]["inMBs"], ""),
+            fmt_json_num(&c["network"]["outMBs"], ""),
         );
     }
     Ok(())
@@ -73,10 +75,11 @@ pub(crate) async fn run_top(cfg: AppConfig, args: TopArgs) -> Result<()> {
         args.query.as_deref(),
         args.limit,
     )
-    .await;
+    .await?;
     if args.json {
         print_json(&data)?;
     } else {
+        print_offline_host_notices(&data["offlineHosts"]);
         println!(
             "Host: {} (sorted by {})",
             data["host"].as_str().unwrap_or(""),
@@ -90,9 +93,9 @@ pub(crate) async fn run_top(cfg: AppConfig, args: TopArgs) -> Result<()> {
             );
             for c in ctrs {
                 println!(
-                    "  {:>6.1}% CPU  {:>7.1} MB  {} ({})",
-                    c["cpuPct"].as_f64().unwrap_or(0.0),
-                    c["memoryMb"].as_f64().unwrap_or(0.0),
+                    "  {:>7} CPU  {:>10}  {} ({})",
+                    fmt_opt_f64(c["cpuPct"].as_f64(), 1, "%"),
+                    fmt_opt_f64(c["memoryMb"].as_f64(), 1, " MB"),
                     c["name"].as_str().unwrap_or(""),
                     c["status"].as_str().unwrap_or(""),
                 );

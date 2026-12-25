@@ -12,8 +12,10 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::deploy::vector::VectorFileError;
 use crate::fleet::telemetry::NodeTelemetryPayload;
 use crate::models::{PairedNodeRow, ServiceStatusSnapshot};
+use crate::services::definitions::ServiceConfigIssue;
 
 const NODE_OFFLINE_THRESHOLD_MS: i64 = 45_000;
 
@@ -29,6 +31,53 @@ pub struct RpcRequest {
     pub params: Value,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RpcErrorKind {
+    InvalidInput,
+    NotFound,
+    UnsupportedHostOp,
+    Upstream,
+    Internal,
+}
+
+#[derive(Debug)]
+pub enum FleetRpcError {
+    NotFound(String),
+    Offline(String),
+    Timeout {
+        node_name: String,
+        method: String,
+        timeout_ms: u64,
+    },
+    Remote {
+        kind: Option<RpcErrorKind>,
+        message: String,
+    },
+    Store(anyhow::Error),
+}
+
+impl std::fmt::Display for FleetRpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "未找到已配对的子节点：{id}"),
+            Self::Offline(name) => write!(f, "子节点「{name}」当前离线，无法执行远程操作"),
+            Self::Timeout {
+                node_name,
+                method,
+                timeout_ms,
+            } => write!(
+                f,
+                "子节点「{node_name}」执行 {method} 超时（{timeout_ms}ms）"
+            ),
+            Self::Remote { message, .. } => write!(f, "{message}"),
+            Self::Store(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for FleetRpcError {}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcResponse {
     pub id: String,
@@ -37,6 +86,8 @@ pub struct RpcResponse {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(rename = "errorKind", default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<RpcErrorKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +135,8 @@ pub struct RotateTokenOutput {
     pub node_name: String,
     pub rotated: bool,
     pub pushed_live: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vector_errors: Vec<VectorFileError>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +179,8 @@ pub struct LiveNodeState {
     pub last_persist_ts: i64,
     pub last_service_persist_ts: i64,
     pub services: Vec<ServiceStatusSnapshot>,
+    pub services_interval_seconds: Option<u64>,
+    pub services_config_issues: Vec<ServiceConfigIssue>,
 }
 
 pub(super) struct RpcStreamEntry {
@@ -135,7 +190,7 @@ pub(super) struct RpcStreamEntry {
 
 pub(super) struct PendingRpc {
     pub(super) node_id: String,
-    pub(super) tx: oneshot::Sender<std::result::Result<Value, String>>,
+    pub(super) tx: oneshot::Sender<std::result::Result<Value, (Option<RpcErrorKind>, String)>>,
 }
 
 pub fn sha256_hex(raw: &str) -> String {
@@ -154,14 +209,36 @@ pub fn timing_safe_hex_equal(a_hex: &str, b_hex: &str) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(&b))
 }
 
-pub(super) fn random_bytes(len: usize) -> Vec<u8> {
+fn fill_random_with(
+    len: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> Vec<u8> {
     let mut buf = vec![0u8; len];
-    let _ = getrandom::getrandom(&mut buf);
+    fill(&mut buf).expect(
+        "CSPRNG failure (getrandom): refusing to generate predictable pairing code or node token",
+    );
     buf
+}
+
+pub(super) fn random_bytes(len: usize) -> Vec<u8> {
+    fill_random_with(len, getrandom::getrandom)
+}
+
+#[cfg(test)]
+mod random_tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "CSPRNG failure")]
+    fn random_bytes_panics_on_csprng_failure() {
+        let _ = fill_random_with(16, |_| Err(getrandom::Error::UNSUPPORTED));
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct NodeServicesUpdate {
     pub services: Vec<ServiceStatusSnapshot>,
     pub checked_at: Option<i64>,
+    pub interval_seconds: Option<u64>,
+    pub config_issues: Option<Vec<ServiceConfigIssue>>,
 }

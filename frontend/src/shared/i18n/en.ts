@@ -3,6 +3,18 @@ import type { AppMessages } from './messages';
 export const enMessages: AppMessages = {
   langTag: 'en-US',
   pageTitle: 'Mac Host Monitor',
+  common: {
+    loading: 'Loading…',
+    retry: 'Retry',
+    loadFailed: (err) => `Failed to load: ${err}`,
+    staleNotice: (time, err) => `Refresh failed (${err}) — showing data from ${time}`,
+    offlineHostNotice: (lastSeen) =>
+      lastSeen
+        ? `Host offline (last seen ${lastSeen}) — showing data from before disconnect`
+        : 'Host offline — showing data from before disconnect',
+    loadingHosts: 'Loading hosts…',
+    noHosts: 'No managed hosts',
+  },
   sidebar: {
     managedHosts: 'Managed Hosts',
     addNode: '+ Add',
@@ -16,7 +28,7 @@ export const enMessages: AppMessages = {
     light: 'Light',
     dark: 'Dark',
     entryTooltip: 'Active Access Endpoint',
-    connectingStream: 'Connecting to live host stream…',
+    connectingStream: 'Connecting to live monitoring stream…',
     toastRefreshed: 'Service probes refreshed',
     perfShort: 'Perf',
     servicesShort: 'Services',
@@ -33,8 +45,12 @@ export const enMessages: AppMessages = {
   perf: {
     title: 'Performance Overview',
     unifiedMemory: 'Unified Memory',
+    memory: 'Memory',
     uptimePrefix: 'Uptime',
     live2s: 'Live 2s',
+    hostOffline: 'Offline',
+    streamReconnecting: 'Live stream disconnected — reconnecting…',
+    lanIp: 'LAN IP',
     ranges: { '1h': '1h', '24h': '24h', '7d': '7d', '30d': '30d' },
     coresUnit: (n) => `${n} Cores`,
     uptimeDayHour: (d, h) => `${d}d ${h}h`,
@@ -52,6 +68,7 @@ export const enMessages: AppMessages = {
     activeRatio: 'Active Ratio',
     idlePct: 'Idle',
     memKicker: 'Unified Memory',
+    memKickerGeneric: 'Memory',
     memPressure: 'Pressure',
     pressureHigh: 'High',
     pressureElevated: 'Elevated',
@@ -73,7 +90,7 @@ export const enMessages: AppMessages = {
     gpuPower: 'GPU Power',
     anePower: 'Neural Engine (ANE)',
     ramDcsPower: 'DCS / RAM Power',
-    thermalKicker: (count) => `Thermals & Cooling · ${count} Sensors`,
+    thermalKicker: (count) => (count > 0 ? `Thermals & Cooling · ${count} Sensors` : 'Thermals & Cooling'),
     cpuAvg: 'CPU Avg',
     peak: 'Peak',
     fan: 'Fan',
@@ -81,6 +98,7 @@ export const enMessages: AppMessages = {
     cpuAvgTemp: 'CPU Avg',
     gpuAvgTemp: 'GPU Avg',
     diskKicker: 'Storage & Disk I/O · disk0 (NVMe)',
+    diskKickerGeneric: 'Storage & Disk I/O',
     read: 'Read',
     write: 'Write',
     totalThroughput: 'Throughput',
@@ -93,8 +111,6 @@ export const enMessages: AppMessages = {
     ifaceTunnel: 'Tailscale / Tunnel',
     ifaceBridge: 'Container Bridge',
     ifaceLocal: 'Local Interface',
-    svcAllUp: (total) => `All ${total} core services operational`,
-    svcSummary: (up, warn, down) => `${up} Healthy · ${warn} Degraded · ${down} Down`,
     uptime24h: (pct) => `24h Uptime ${pct}%`,
     viewAllServices: 'View all services →',
   },
@@ -102,7 +118,22 @@ export const enMessages: AppMessages = {
     title: 'Core Services',
     allHealthy: (total) => `All ${total} services healthy`,
     mixedSummary: (up, warn, down) => `${up} Up · ${warn} Warn · ${down} Down`,
-    lastChecked: (ts) => `Last check ${ts} (every 30s)`,
+    offlineSummary: (up, warn, down) => `Last check before offline: ${up} Up · ${warn} Warn · ${down} Down`,
+    lastChecked: (ts, intervalSeconds) =>
+      intervalSeconds != null ? `Last check ${ts} (every ${intervalSeconds}s)` : `Last check ${ts} (auto-probed)`,
+    lastCheckedOffline: (ts) => `Last check ${ts}`,
+    configIssuesSummary: (count) =>
+      count === 1 ? '1 service configuration issue' : `${count} service configuration issues`,
+    issueCodes: {
+      read_failed: 'Failed to read config file',
+      parse_failed: 'Failed to parse config file',
+      invalid_service: 'Invalid service definition',
+      duplicate_id: 'Duplicate service ID',
+    },
+    usingLastGood: 'Using last working config',
+    issueServiceId: (id) => `Service ID: ${id}`,
+    toastDefNotFound: 'Service definition not found; it may have been changed or removed',
+    emptyServices: 'No monitored services on this host',
     filterAll: 'All',
     filterHost: 'Host',
     filterK8s: 'K8s',
@@ -148,6 +179,8 @@ export const enMessages: AppMessages = {
     sub: (c, p) => `${c} running containers · ${p} top host processes (refreshes every 10s)`,
     tabContainers: (n) => `Containers (${n})`,
     tabProcesses: (n) => `Processes (${n})`,
+    tabContainersLabel: 'Containers',
+    tabProcessesLabel: 'Processes',
     searchPlaceholder: 'Filter name / PID…',
     sortLabel: 'Sort',
     unsorted: 'Unsorted',
@@ -178,6 +211,7 @@ export const enMessages: AppMessages = {
     sub: (total, svcCount, sinceLabel) => `Connected to local VictoriaLogs (${sinceLabel}: ${total} entries · ${svcCount} services · 14d retention)`,
     liveTailOn: 'Live Tail: On',
     liveTailOff: 'Live Tail: Off',
+    liveTailReconnecting: 'Live Tail: Reconnecting…',
     openVmui: 'Open vmui ↗',
     allHosts: (n) => `All Hosts (${n})`,
     allServices: (n) => `All Services (${n})`,
@@ -213,6 +247,8 @@ export const enMessages: AppMessages = {
     statusNotReady: 'Not Ready',
     statusDisabled: 'Disabled',
     webhookDescPrefix: 'Target: ',
+    webhookUnconfiguredPrefix: 'Not configured (optional in ',
+    webhookUnconfiguredSuffix: ')',
     webhookDescSuffix: '. Connects to AI triage gateways (e.g. Hermes) or any Webhook; falls back to direct Telegram when offline.',
     sending: 'Sending…',
     testWebhook: 'Test Webhook',
@@ -228,8 +264,12 @@ export const enMessages: AppMessages = {
     colStrategy: 'Routing',
     colEnabled: 'Enabled',
     consecutiveFails: (n) => `${n} consecutive`,
+    nodeOfflineMins: (mins) => `Offline > ${mins}m`,
     strategyDirect: 'Direct',
     strategyFallback: 'Webhook',
+    statusSuppressed: 'Not notified',
+    suppressedHint: 'Alert was not delivered during outage, so recovery notification was skipped',
+    statusUndelivered: 'Not delivered',
     eventsTitle: 'Recent Alerts & Tests',
     eventsEmpty: 'No recent alerts — all systems nominal',
     colTime: 'Time',
@@ -254,7 +294,11 @@ export const enMessages: AppMessages = {
     logAll: 'Any / All Logs',
     editTitle: 'Edit Monitored Service',
     addTitle: 'Add Monitored Service',
-    sub: 'Saved to ~/.config/macmini-monitor/services.d/ui-*.yaml and hot-reloaded within 30s',
+    sub: (intervalSeconds) =>
+      intervalSeconds != null
+        ? `Saved to ~/.config/macmini-monitor/services.d/ui-*.yaml and hot-reloaded within ${intervalSeconds}s`
+        : 'Saved to ~/.config/macmini-monitor/services.d/ui-*.yaml and hot-reloaded on the next probe cycle',
+    beszelProbeHint: 'Probes run from the Hub — enter this host’s IP address or hostname.',
     close: 'Close',
     nameLabel: 'Service Name',
     namePlaceholder: 'e.g. Redis Cache / My API',
@@ -293,8 +337,10 @@ export const enMessages: AppMessages = {
     toastUpdated: (name) => `Updated service: ${name}`,
     toastAdded: (name) => `Added service: ${name}`,
     zeroCfgTitle: 'Advanced: Zero-Config Container Labels & Drop-In',
-    zeroCfgDesc:
-      'Declare workloads directly on any Hub or Sub-Node Mac using labels or YAML drop-ins — discovered automatically every 30s:',
+    zeroCfgDesc: (intervalSeconds) =>
+      intervalSeconds != null
+        ? `Declare workloads directly on any Hub or Sub-Node Mac using labels or YAML drop-ins — discovered automatically every ${intervalSeconds}s:`
+        : 'Declare workloads directly on any Hub or Sub-Node Mac using labels or YAML drop-ins — discovered automatically:',
   },
   discoverModal: {
     title: 'Scan Local Services',
@@ -350,7 +396,14 @@ export const enMessages: AppMessages = {
     viewDashboard: 'Open Dashboard',
     rotateToken: 'Rotate Node Credential',
     toastRotated: (name, live) =>
-      live ? `Credential rotated & pushed live to ${name}` : `Credential rotated for ${name}`,
+      live
+        ? `Credential rotated & pushed live to ${name}`
+        : `Credential rotated for ${name} — node is offline and cannot receive the new token; re-run mhm join on that machine`,
+    toastRotatedVectorErrors: (name, files, total) => {
+      const fileList =
+        total > files.length ? `${files.join(', ')} — ${total} files total` : files.join(', ');
+      return `Credential rotated for ${name}, but log forwarding configs failed to update (${fileList}); fix them on that machine and run mhm deploy sync-vector-sinks`;
+    },
     unpairNode: 'Unpair Node…',
     confirmUnpairTitle: (name) => `Unpair "${name}"?`,
     confirmUnpairBtn: 'Unpair',
@@ -360,6 +413,8 @@ export const enMessages: AppMessages = {
     toastUpdateDone: (name, ver) => `${name} updated to ${ver}`,
     toastUpdateFailed: (name, reason) => `${name} update failed: ${reason}`,
     updateTimeoutErr: 'Update timed out — check sub-node logs and retry',
+    loadingGateway: 'Loading gateway address & pairing code…',
+    noGatewayUrl: 'Hub gateway address is unavailable; please retry',
     toastRegenFailed: 'Failed to issue pairing code',
     emptyNodesHint: 'Only this Hub is connected. Switch to Pair New Mac to add sub-nodes.',
     beszelGroupTitle: 'Linux / NAS (Beszel)',

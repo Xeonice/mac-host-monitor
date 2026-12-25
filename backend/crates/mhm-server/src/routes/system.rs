@@ -12,7 +12,7 @@ use mhm_core::deploy::update::start_background_web_update;
 use mhm_core::models::HealthPayload;
 
 use crate::response::json_error;
-use crate::routes::UpdateStartBody;
+use crate::routes::{OptionalJsonBody, UpdateStartBody};
 use crate::state::AppState;
 
 pub(crate) async fn health_handler(State(state): State<AppState>) -> Json<HealthPayload> {
@@ -66,9 +66,9 @@ pub(crate) async fn update_status_handler(State(state): State<AppState>) -> Json
 
 pub(crate) async fn update_start_handler(
     State(state): State<AppState>,
-    body: Option<Json<UpdateStartBody>>,
+    OptionalJsonBody(body): OptionalJsonBody<UpdateStartBody>,
 ) -> Response {
-    let ver = UpdateStartBody::normalized_version(body);
+    let ver = body.into_version();
     match start_background_web_update(state.http(), state.config(), ver.as_deref()).await {
         Ok(res) => {
             state.release_watcher.notify();

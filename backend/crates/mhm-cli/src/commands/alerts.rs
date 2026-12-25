@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use serde_json::json;
 
 use mhm_core::app::alerts::{
@@ -73,8 +73,7 @@ pub(crate) async fn run_alerts(cfg: AppConfig, action: AlertsAction) -> Result<(
                 threshold,
                 duration_mins: duration,
             };
-            let updated = set_alert_rule(&ctx.store, &id, &patch)?
-                .ok_or_else(|| anyhow!("未找到告警规则：{id}"))?;
+            let updated = set_alert_rule(&ctx, &id, &patch).await?;
             if as_json {
                 print_json(&json!({
                     "updated": true,

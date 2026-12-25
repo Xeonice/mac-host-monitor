@@ -1,11 +1,12 @@
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::app::context::AppContext;
-use crate::app::hosts::{try_resolve_host, HostTarget};
+use crate::app::error::{AppError, AppResult};
+use crate::app::hosts::{resolve_host, HostTarget};
 use crate::app::nodes::{call_node_rpc, call_readonly_node_rpc, list_managed_hosts};
 use crate::deploy::release::check_for_updates;
+use crate::fleet::FleetRpcError;
 use crate::logs::{query_logs, LogQueryParams};
 use crate::version::compare_semver;
 
@@ -21,14 +22,30 @@ pub async fn check_updates(
     host: Option<&str>,
     force: bool,
     include_nodes: bool,
-) -> Result<Value> {
-    if let Some(HostTarget::Paired(paired)) = try_resolve_host(ctx, host) {
-        return call_readonly_node_rpc(ctx, &paired.id, "check_updates", json!({ "force": force }))
-            .await;
-    }
+) -> AppResult<Value> {
+    let raw = host.map(str::trim).filter(|s| !s.is_empty());
+    let effective_include_nodes = if raw.is_some_and(|h| h.eq_ignore_ascii_case("all")) {
+        true
+    } else {
+        match resolve_host(ctx, raw)? {
+            HostTarget::Local => include_nodes,
+            HostTarget::Paired(paired) => {
+                return call_readonly_node_rpc(
+                    ctx,
+                    &paired.id,
+                    "check_updates",
+                    json!({ "force": force }),
+                )
+                .await;
+            }
+            HostTarget::Beszel(b) => {
+                return Err(AppError::beszel_unsupported(&b.name, "检查更新"));
+            }
+        }
+    };
     let hub_check = check_for_updates(&ctx.http, &ctx.config, force, None).await;
     let mut val = json!(&hub_check);
-    if !include_nodes {
+    if !effective_include_nodes {
         return Ok(val);
     }
     let hosts = list_managed_hosts(ctx).await;
@@ -71,9 +88,14 @@ pub struct PairedNodeUpdateStatus {
 pub async fn get_paired_node_update_status(
     ctx: &AppContext,
     node_id: &str,
-) -> Option<PairedNodeUpdateStatus> {
-    let nodes = ctx.store.list_paired_nodes().unwrap_or_default();
-    let node = nodes.into_iter().find(|n| n.id == node_id)?;
+) -> AppResult<PairedNodeUpdateStatus> {
+    let Some(node) = ctx
+        .store
+        .find_paired_node(node_id)
+        .map_err(AppError::Internal)?
+    else {
+        return Err(FleetRpcError::NotFound(node_id.to_string()).into());
+    };
 
     let hosts = list_managed_hosts(ctx).await;
     let live = hosts.iter().find(|h| h.id == node_id);
@@ -131,7 +153,7 @@ pub async fn get_paired_node_update_status(
         }
     }
 
-    Some(PairedNodeUpdateStatus {
+    Ok(PairedNodeUpdateStatus {
         node_id: node.id,
         node_name: node.name,
         status,
@@ -260,6 +282,7 @@ mod tests {
                             json!({ "job": { "jobId": "job-on", "phase": "restarting" } }),
                         ),
                         error: None,
+                        error_kind: None,
                     },
                 )
                 .await;
@@ -289,6 +312,7 @@ mod tests {
                             ok: false,
                             result: None,
                             error: Some("Unsupported RPC method: get_update_status".into()),
+                            error_kind: None,
                         },
                     )
                     .await;
@@ -304,10 +328,11 @@ mod tests {
         fleet.unregister_rpc_stream(&legacy.node_id, &sid_leg).await;
         r_leg.abort();
 
-        // Unknown node -> None
-        assert!(get_paired_node_update_status(&ctx, "node-missing")
-            .await
-            .is_none());
+        // Unknown node -> AppError::NotFound
+        assert!(matches!(
+            get_paired_node_update_status(&ctx, "node-missing").await,
+            Err(AppError::NotFound(_))
+        ));
 
         vl_srv.abort();
     }

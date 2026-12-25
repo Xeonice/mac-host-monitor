@@ -1,5 +1,6 @@
 import React from 'react';
 import { useI18n } from '../../shared/i18n';
+import { isHostOnline } from '../../shared/lib/host';
 import { isVersionOlder, normalizeVersionTag } from '../../shared/lib/version';
 import type { HostSummary } from '../../shared/types';
 import { MoreDotsIcon } from '../../shared/ui/icons';
@@ -47,7 +48,7 @@ export const NodeListPanel: React.FC<NodeListPanelProps> = ({
       <div className="nm-group">
         {macNodes.map((h, rowIdx) => {
           const isHub = h.isLocal || h.role === 'hub';
-          const isUp = h.status === 'up';
+          const isUp = isHostOnline(h);
           const updTrack = nodeUpdates[h.id];
           const isUpdating = Boolean(updTrack?.active);
           const updError = updTrack?.error || null;
@@ -209,7 +210,7 @@ export const NodeListPanel: React.FC<NodeListPanelProps> = ({
                   className="nm-node-info"
                   onClick={() => onSelectHostAndClose(h.name)}
                 >
-                  <span className={`nm-dot ${h.status === 'up' ? 'up' : 'off'}`} />
+                  <span className={`nm-dot ${isHostOnline(h) ? 'up' : 'off'}`} />
                   <div className="nm-node-txt">
                     <div className="nm-node-title-row">
                       <span className="nm-node-name">{h.name}</span>

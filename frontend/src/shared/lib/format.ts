@@ -14,6 +14,13 @@ export function formatHourMinSec(d: Date): string {
   return `${formatHourMin(d)}:${pad2(d.getSeconds())}`;
 }
 
+export function formatMonthDayTime(ts: number | null | undefined): string | null {
+  if (ts == null || !Number.isFinite(ts) || ts <= 0) return null;
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return null;
+  return `${formatMonthDay(d)} ${formatHourMin(d)}`;
+}
+
 export function formatLocalTime(
   value: number | string | null | undefined,
   langTag: string,
@@ -46,7 +53,30 @@ export function formatCountdown(msRemaining: number): string {
   return `${pad2(min)}:${pad2(sec)}`;
 }
 
-export function formatRate(mb: number): string {
+export const EM_DASH = '—';
+
+export function formatMetric(
+  value: number | null | undefined,
+  decimals = 1,
+  unit = '',
+): string {
+  if (value == null || !Number.isFinite(value)) return EM_DASH;
+  const num = decimals === 0 ? String(Math.round(value)) : value.toFixed(decimals);
+  return unit ? `${num}${unit}` : num;
+}
+
+export function formatMetricPair(
+  a: number | null | undefined,
+  b: number | null | undefined,
+  decimals: number,
+  unit: string,
+): string {
+  if (a == null || b == null || !Number.isFinite(a) || !Number.isFinite(b)) return EM_DASH;
+  return `${a.toFixed(decimals)} / ${b.toFixed(decimals)}${unit}`;
+}
+
+export function formatRate(mb: number | null | undefined): string {
+  if (mb == null || !Number.isFinite(mb)) return EM_DASH;
   if (mb >= 1) return `${mb.toFixed(2)} MB/s`;
   return `${Math.round(mb * 1024)} KB/s`;
 }
@@ -57,7 +87,8 @@ export function formatBytesGb(gb: number): string {
   return `${Math.round(gb * 1024)} MB`;
 }
 
-export function formatMemMb(mb: number): string {
+export function formatMemMb(mb: number | null | undefined): string {
+  if (mb == null || !Number.isFinite(mb)) return EM_DASH;
   if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
   return `${Math.round(mb)} MB`;
 }

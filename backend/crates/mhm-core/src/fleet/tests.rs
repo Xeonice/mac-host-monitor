@@ -72,7 +72,7 @@ async fn telemetry_ingest_overview_reverse_rpc_rotate_and_unpair() {
                     source: "dropin".to_string(),
                     editable: true,
                     checked_at: Utc::now().timestamp_millis(),
-                    uptime_24h: 100.0,
+                    uptime_24h: Some(100.0),
                     range: None,
                     uptime_pct: None,
                     strip: vec![],
@@ -88,8 +88,8 @@ async fn telemetry_ingest_overview_reverse_rpc_rotate_and_unpair() {
         .build_paired_node_overview(&store, &node, OverviewRange::OneHour)
         .await;
     assert_eq!(ov.host.name, "worker-m4");
-    assert_eq!(ov.cpu.pct, 37.5);
-    assert_eq!(ov.memory.used_gb, 18.0);
+    assert_eq!(ov.cpu.pct, Some(37.5));
+    assert_eq!(ov.memory.used_gb, Some(18.0));
     assert_eq!(ov.services.len(), 1);
 
     // Reverse RPC round-trip & rotate_token
@@ -105,6 +105,7 @@ async fn telemetry_ingest_overview_reverse_rpc_rotate_and_unpair() {
                         ok: true,
                         result: Some(json!({ "method": req.method })),
                         error: None,
+                        error_kind: None,
                     };
                     fleet_c.resolve_rpc_result(&node_id_c, resp).await;
                 }
@@ -134,7 +135,10 @@ async fn telemetry_ingest_overview_reverse_rpc_rotate_and_unpair() {
     let unreg_fleet = NodeRegistry::new();
     let (_sid, _dead_rx) = unreg_fleet.register_rpc_stream("n-timeout").await;
     // Inject a dummy node in DB for timeout check
-    let unpair = fleet.unpair_node(&store, &alerts, &paired.node_id).await;
+    let unpair = fleet
+        .unpair_node(&store, &alerts, &paired.node_id)
+        .await
+        .unwrap();
     assert!(unpair.deleted);
     assert!(store.find_paired_node("worker-m4").unwrap().is_none());
 

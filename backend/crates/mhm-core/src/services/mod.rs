@@ -7,3 +7,4 @@ mod integrations;
 pub(crate) mod labels;
 pub(crate) mod probe;
 pub mod scheduler;
+pub mod targets;

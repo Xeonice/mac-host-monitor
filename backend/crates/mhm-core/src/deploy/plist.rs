@@ -22,6 +22,8 @@ const UPDATER_PLIST_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
 
 static KEY_STRING_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<key>([^<]+)</key>\s*<string>([^<]*)</string>").unwrap());
+static STRING_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<string>([^<]*)</string>").unwrap());
 
 #[derive(Debug, Clone)]
 pub struct LaunchdPlistSpec {
@@ -58,13 +60,8 @@ impl LaunchdPlistSpec {
 
 #[derive(Debug, Clone)]
 pub struct HubPlistOptions {
-    pub web_host: String,
     pub beszel_bin: Option<PathBuf>,
-    pub beszel_http: String,
     pub victorialogs_bin: PathBuf,
-    pub victorialogs_http: String,
-    pub victorialogs_retention: String,
-    pub victorialogs_max_disk: String,
     pub vector_bin: PathBuf,
     pub search_path: String,
 }
@@ -181,14 +178,13 @@ pub fn beszel_hub_plist(
     cfg: &AppConfig,
     paths: &DeployPaths,
     beszel_bin: &Path,
-    beszel_http: &str,
 ) -> LaunchdPlistSpec {
     LaunchdPlistSpec::daemon(
         LABEL_BESZEL_HUB,
         vec![
             beszel_bin.to_string_lossy().into_owned(),
             "serve".to_string(),
-            format!("--http={beszel_http}"),
+            format!("--http={}", cfg.beszel_http),
             format!("--dir={}", cfg.data_dir.join("beszel").display()),
         ],
         log_path_str(paths, "beszel-hub.log"),
@@ -199,21 +195,21 @@ pub fn victorialogs_plist(
     cfg: &AppConfig,
     paths: &DeployPaths,
     victorialogs_bin: &Path,
-    http_addr: &str,
-    retention: &str,
-    max_disk: &str,
 ) -> LaunchdPlistSpec {
     let mut spec = LaunchdPlistSpec::daemon(
         LABEL_VICTORIALOGS,
         vec![
             victorialogs_bin.to_string_lossy().into_owned(),
-            format!("-httpListenAddr={http_addr}"),
+            format!("-httpListenAddr={}", cfg.victoria_logs_http),
             format!(
                 "-storageDataPath={}",
                 cfg.data_dir.join("victorialogs").display()
             ),
-            format!("-retentionPeriod={retention}"),
-            format!("-retention.maxDiskSpaceUsageBytes={max_disk}"),
+            format!("-retentionPeriod={}", cfg.victoria_logs_retention),
+            format!(
+                "-retention.maxDiskSpaceUsageBytes={}",
+                cfg.victoria_logs_max_disk
+            ),
         ],
         log_path_str(paths, "victorialogs.log"),
     );
@@ -250,26 +246,12 @@ pub fn vector_plist(cfg: &AppConfig, paths: &DeployPaths, vector_bin: &Path) -> 
     spec
 }
 
-pub fn web_plist(
-    cfg: &AppConfig,
-    paths: &DeployPaths,
-    web_host: &str,
-    search_path: &str,
-) -> LaunchdPlistSpec {
+pub fn web_plist(cfg: &AppConfig, paths: &DeployPaths, search_path: &str) -> LaunchdPlistSpec {
     let app_dir = get_runtime_app_dir(&cfg.data_dir);
-    let mut env = vec![
-        ("HOST".to_string(), web_host.to_string()),
-        ("PORT".to_string(), cfg.port.to_string()),
-        ("NODE_GATEWAY_HOST".to_string(), cfg.gateway_host.clone()),
-        (
-            "NODE_GATEWAY_PORT".to_string(),
-            cfg.gateway_port.to_string(),
-        ),
-        (
-            "WEB_DIR".to_string(),
-            app_dir.join("web").to_string_lossy().into_owned(),
-        ),
-    ];
+    let mut env = vec![(
+        "WEB_DIR".to_string(),
+        app_dir.join("web").to_string_lossy().into_owned(),
+    )];
     env.extend(monitor_env_vars(cfg, true));
     env.push((
         "BESZEL_DB_PATH".to_string(),
@@ -302,6 +284,10 @@ pub fn watchdog_plist(cfg: &AppConfig, paths: &DeployPaths) -> LaunchdPlistSpec 
             .into_owned()],
         log_path_str(paths, "watchdog.log"),
     );
+    let mut env = monitor_env_vars(cfg, false);
+    env.push(("MONITOR_WEB_URL".to_string(), cfg.local_web_base_url()));
+    env.push(("LOCAL_HOST_NAME".to_string(), cfg.local_host_name()));
+    spec.environment_variables = env;
     spec.start_interval = Some(120);
     spec.keep_alive = None;
     spec.throttle_interval = None;
@@ -350,7 +336,6 @@ pub fn updater_plist(
     job_id: &str,
 ) -> LaunchdPlistSpec {
     let mut env = monitor_env_vars(cfg, false);
-    env.push(("PORT".to_string(), cfg.port.to_string()));
     env.push(("PATH".to_string(), UPDATER_PLIST_PATH.to_string()));
 
     let mut spec = LaunchdPlistSpec::daemon(
@@ -384,21 +369,14 @@ pub fn write_hub_plists(
 
     let mut specs = Vec::new();
     if let Some(beszel_bin) = &opts.beszel_bin {
-        specs.push(beszel_hub_plist(cfg, paths, beszel_bin, &opts.beszel_http));
+        specs.push(beszel_hub_plist(cfg, paths, beszel_bin));
     }
-    specs.push(victorialogs_plist(
-        cfg,
-        paths,
-        &opts.victorialogs_bin,
-        &opts.victorialogs_http,
-        &opts.victorialogs_retention,
-        &opts.victorialogs_max_disk,
-    ));
+    specs.push(victorialogs_plist(cfg, paths, &opts.victorialogs_bin));
     if opts.beszel_bin.is_some() {
         specs.push(beszel_agent_plist(cfg, paths));
     }
     specs.push(vector_plist(cfg, paths, &opts.vector_bin));
-    specs.push(web_plist(cfg, paths, &opts.web_host, &opts.search_path));
+    specs.push(web_plist(cfg, paths, &opts.search_path));
     specs.push(watchdog_plist(cfg, paths));
     specs.push(cloudflared_plist(cfg, paths));
 
@@ -422,7 +400,7 @@ pub fn write_node_plist(cfg: &AppConfig, paths: &DeployPaths, mhm_bin: &Path) ->
 }
 
 /// Extracts a `<key>NAME</key><string>VALUE</string>` entry from a plist XML file
-/// (used to migrate legacy `LOCAL_HOST_NAME` out of old `local.monitor.web.plist`).
+/// (used to migrate legacy `LOCAL_HOST_NAME` and port keys out of old `local.monitor.web.plist`).
 pub fn read_plist_string_key(plist_path: &Path, key: &str) -> Option<String> {
     let raw = std::fs::read_to_string(plist_path).ok()?;
     for caps in KEY_STRING_RE.captures_iter(&raw) {
@@ -437,16 +415,27 @@ pub fn read_plist_string_key(plist_path: &Path, key: &str) -> Option<String> {
     None
 }
 
+/// Extracts a `<string>PREFIXvalue</string>` argument value from a plist XML file
+/// (used to migrate legacy VictoriaLogs/Beszel CLI flags into `monitor.env`).
+pub fn read_plist_arg_value(plist_path: &Path, prefix: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(plist_path).ok()?;
+    for caps in STRING_TAG_RE.captures_iter(&raw) {
+        let val = xml_unescape(&caps[1]);
+        if let Some(rest) = val.strip_prefix(prefix) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 pub(crate) fn test_hub_plist_options() -> HubPlistOptions {
     HubPlistOptions {
-        web_host: "127.0.0.1".to_string(),
         beszel_bin: None,
-        beszel_http: "127.0.0.1:8090".to_string(),
         victorialogs_bin: PathBuf::from("/opt/homebrew/bin/victoria-logs"),
-        victorialogs_http: "127.0.0.1:9428".to_string(),
-        victorialogs_retention: "14d".to_string(),
-        victorialogs_max_disk: "10GiB".to_string(),
         vector_bin: PathBuf::from("/opt/homebrew/bin/vector"),
         search_path: UPDATER_PLIST_PATH.to_string(),
     }
@@ -480,15 +469,15 @@ mod tests {
         let log_dir = dir.path().join("logs");
         let la_dir = dir.path().join("LaunchAgents");
 
-        let cfg = AppConfig::with_dirs(cfg_dir.clone(), data_dir.clone());
+        let mut cfg = AppConfig::with_dirs(cfg_dir.clone(), data_dir.clone());
+        cfg.victoria_logs_retention = "30d".into();
+        cfg.victoria_logs_max_disk = "2GB".into();
         let mut paths = DeployPaths::for_test(dir.path());
         paths.log_dir = log_dir.clone();
         paths.launch_agents_dir = la_dir.clone();
 
         let opts = HubPlistOptions {
             beszel_bin: Some(PathBuf::from("/opt/homebrew/bin/beszel")),
-            victorialogs_retention: "30d".into(),
-            victorialogs_max_disk: "2GB".into(),
             ..test_hub_plist_options()
         };
         write_hub_plists(&cfg, &paths, &opts).unwrap();
@@ -583,13 +572,9 @@ mod tests {
                 json!({
                     "EnvironmentVariables": {
                         "BESZEL_DB_PATH": format!("{d}/beszel/data.db"),
-                        "HOST": "127.0.0.1",
                         "MONITOR_CONFIG_DIR": c,
                         "MONITOR_DATA_DIR": d,
-                        "NODE_GATEWAY_HOST": "0.0.0.0",
-                        "NODE_GATEWAY_PORT": "8096",
                         "PATH": UPDATER_PLIST_PATH,
-                        "PORT": "8095",
                         "SERVICES_CONFIG": format!("{c}/services.yaml"),
                         "WEB_DIR": format!("{d}/app/web"),
                     },
@@ -606,6 +591,12 @@ mod tests {
             (
                 LABEL_WATCHDOG,
                 json!({
+                    "EnvironmentVariables": {
+                        "LOCAL_HOST_NAME": cfg.local_host_name(),
+                        "MONITOR_CONFIG_DIR": c,
+                        "MONITOR_DATA_DIR": d,
+                        "MONITOR_WEB_URL": "http://127.0.0.1:8095",
+                    },
                     "Label": "local.monitor.watchdog",
                     "ProgramArguments": [format!("{c}/watchdog-self.sh")],
                     "RunAtLoad": true,
@@ -633,11 +624,21 @@ mod tests {
             assert_eq!(actual, expected, "mismatch for {label}");
         }
 
-        // Web plist must never carry LOCAL_HOST_NAME
+        // Web plist must never carry LOCAL_HOST_NAME or port/host env vars (monitor.env is single source of truth)
         let web_json = plutil_to_json(&paths.plist_path(LABEL_WEB));
-        assert!(web_json["EnvironmentVariables"]
-            .get("LOCAL_HOST_NAME")
-            .is_none());
+        for forbidden in [
+            "LOCAL_HOST_NAME",
+            "HOST",
+            "PORT",
+            "NODE_GATEWAY_HOST",
+            "NODE_GATEWAY_PORT",
+            "NODE_GATEWAY_ENABLED",
+        ] {
+            assert!(
+                web_json["EnvironmentVariables"].get(forbidden).is_none(),
+                "web plist must not contain {forbidden}"
+            );
+        }
 
         // Node plist matches canonical Rust node_agent definition
         let node_actual = plutil_to_json(&paths.plist_path(LABEL_NODE));
@@ -661,7 +662,7 @@ mod tests {
             })
         );
 
-        // Updater plist matches canonical Rust updater definition
+        // Updater plist matches canonical Rust updater definition (no hardcoded PORT)
         let updater_actual = plutil_to_json(&updater_path);
         assert_eq!(
             updater_actual,
@@ -670,7 +671,6 @@ mod tests {
                     "MONITOR_CONFIG_DIR": c,
                     "MONITOR_DATA_DIR": d,
                     "PATH": UPDATER_PLIST_PATH,
-                    "PORT": "8095",
                 },
                 "KeepAlive": false,
                 "Label": "local.monitor.updater",
@@ -699,7 +699,7 @@ mod tests {
         let mut paths = DeployPaths::for_test(&weird_root);
         paths.log_dir = weird_root.join("logs <1&2>");
 
-        let spec = web_plist(&cfg, &paths, "127.0.0.1", UPDATER_PLIST_PATH);
+        let spec = web_plist(&cfg, &paths, UPDATER_PLIST_PATH);
         let out_path = dir.path().join("weird.plist");
         write_plist(&out_path, &spec).unwrap();
 

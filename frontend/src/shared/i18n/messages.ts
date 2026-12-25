@@ -1,4 +1,4 @@
-import type { ServiceGroup, TimeRange } from '../types';
+import type { ServiceConfigIssueCode, ServiceGroup, TimeRange } from '../types';
 
 export type Locale = 'zh' | 'en' | 'ja';
 
@@ -15,6 +15,15 @@ export function isLocale(value: string | null | undefined): value is Locale {
 export interface AppMessages {
   langTag: string;
   pageTitle: string;
+  common: {
+    loading: string;
+    retry: string;
+    loadFailed: (err: string) => string;
+    staleNotice: (time: string, err: string) => string;
+    offlineHostNotice: (lastSeen: string | null) => string;
+    loadingHosts: string;
+    noHosts: string;
+  };
   sidebar: {
     managedHosts: string;
     addNode: string;
@@ -48,8 +57,12 @@ export interface AppMessages {
   perf: {
     title: string;
     unifiedMemory: string;
+    memory: string;
     uptimePrefix: string;
     live2s: string;
+    hostOffline: string;
+    streamReconnecting: string;
+    lanIp: string;
     ranges: Record<TimeRange, string>;
     coresUnit: (n: number) => string;
     uptimeDayHour: (d: number, h: number) => string;
@@ -67,6 +80,7 @@ export interface AppMessages {
     activeRatio: string;
     idlePct: string;
     memKicker: string;
+    memKickerGeneric: string;
     memPressure: string;
     pressureHigh: string;
     pressureElevated: string;
@@ -96,6 +110,7 @@ export interface AppMessages {
     cpuAvgTemp: string;
     gpuAvgTemp: string;
     diskKicker: string;
+    diskKickerGeneric: string;
     read: string;
     write: string;
     totalThroughput: string;
@@ -108,8 +123,6 @@ export interface AppMessages {
     ifaceTunnel: string;
     ifaceBridge: string;
     ifaceLocal: string;
-    svcAllUp: (total: number) => string;
-    svcSummary: (up: number, warn: number, down: number) => string;
     uptime24h: (pct: string) => string;
     viewAllServices: string;
   };
@@ -117,7 +130,15 @@ export interface AppMessages {
     title: string;
     allHealthy: (total: number) => string;
     mixedSummary: (up: number, warn: number, down: number) => string;
-    lastChecked: (ts: string) => string;
+    offlineSummary: (up: number, warn: number, down: number) => string;
+    lastChecked: (ts: string, intervalSeconds?: number | null) => string;
+    lastCheckedOffline: (ts: string) => string;
+    configIssuesSummary: (count: number) => string;
+    issueCodes: Record<ServiceConfigIssueCode, string>;
+    usingLastGood: string;
+    issueServiceId: (id: string) => string;
+    toastDefNotFound: string;
+    emptyServices: string;
     filterAll: string;
     filterHost: string;
     filterK8s: string;
@@ -154,6 +175,8 @@ export interface AppMessages {
     sub: (cCount: number, pCount: number) => string;
     tabContainers: (n: number) => string;
     tabProcesses: (n: number) => string;
+    tabContainersLabel: string;
+    tabProcessesLabel: string;
     searchPlaceholder: string;
     sortLabel: string;
     unsorted: string;
@@ -184,6 +207,7 @@ export interface AppMessages {
     sub: (total: string, svcCount: number, sinceLabel: string) => string;
     liveTailOn: string;
     liveTailOff: string;
+    liveTailReconnecting: string;
     openVmui: string;
     allHosts: (n: number) => string;
     allServices: (n: number) => string;
@@ -219,6 +243,8 @@ export interface AppMessages {
     statusNotReady: string;
     statusDisabled: string;
     webhookDescPrefix: string;
+    webhookUnconfiguredPrefix: string;
+    webhookUnconfiguredSuffix: string;
     webhookDescSuffix: string;
     sending: string;
     testWebhook: string;
@@ -234,8 +260,12 @@ export interface AppMessages {
     colStrategy: string;
     colEnabled: string;
     consecutiveFails: (n: number) => string;
+    nodeOfflineMins: (mins: number) => string;
     strategyDirect: string;
     strategyFallback: string;
+    statusSuppressed: string;
+    suppressedHint: string;
+    statusUndelivered: string;
     eventsTitle: string;
     eventsEmpty: string;
     colTime: string;
@@ -260,7 +290,8 @@ export interface AppMessages {
     logAll: string;
     editTitle: string;
     addTitle: string;
-    sub: string;
+    sub: (intervalSeconds?: number | null) => string;
+    beszelProbeHint: string;
     close: string;
     nameLabel: string;
     namePlaceholder: string;
@@ -299,7 +330,7 @@ export interface AppMessages {
     toastUpdated: (name: string) => string;
     toastAdded: (name: string) => string;
     zeroCfgTitle: string;
-    zeroCfgDesc: string;
+    zeroCfgDesc: (intervalSeconds?: number | null) => string;
   };
   discoverModal: {
     title: string;
@@ -355,6 +386,7 @@ export interface AppMessages {
     viewDashboard: string;
     rotateToken: string;
     toastRotated: (name: string, live: boolean) => string;
+    toastRotatedVectorErrors: (name: string, files: string[], total: number) => string;
     unpairNode: string;
     confirmUnpairTitle: (name: string) => string;
     confirmUnpairBtn: string;
@@ -364,6 +396,8 @@ export interface AppMessages {
     toastUpdateDone: (name: string, ver: string) => string;
     toastUpdateFailed: (name: string, reason: string) => string;
     updateTimeoutErr: string;
+    loadingGateway: string;
+    noGatewayUrl: string;
     toastRegenFailed: string;
     emptyNodesHint: string;
     beszelGroupTitle: string;

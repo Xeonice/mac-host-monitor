@@ -42,6 +42,8 @@ pub(crate) enum Commands {
     /// Inspect installation health, endpoints, LaunchAgents, and paired nodes
     Doctor {
         #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// One-shot incident triage bundle (hardware, workloads, services, ERROR logs, alerts)
@@ -143,6 +145,8 @@ pub(crate) struct StatusArgs {
 #[derive(Args)]
 pub(crate) struct DiscoverArgs {
     #[arg(long)]
+    pub(crate) host: Option<String>,
+    #[arg(long)]
     pub(crate) kind: Option<String>,
     #[arg(long)]
     pub(crate) unmonitored_only: bool,
@@ -213,6 +217,8 @@ pub(crate) struct JoinArgs {
 #[derive(Args)]
 pub(crate) struct UpdateArgs {
     #[arg(long)]
+    pub(crate) host: Option<String>,
+    #[arg(long)]
     pub(crate) check: bool,
     #[arg(long)]
     pub(crate) version: Option<String>,
@@ -255,6 +261,13 @@ pub(crate) enum DeployAction {
         #[command(subcommand)]
         target: WritePlistsTarget,
     },
+    /// Sync Vector sink URIs with current role (Hub or Sub-Node) and monitor.env
+    SyncVectorSinks {
+        #[arg(long)]
+        no_reload: bool,
+    },
+    /// Emit shell-safe KEY='value' lines for all resolved monitor settings
+    Settings,
 }
 
 #[derive(Subcommand)]
@@ -271,25 +284,9 @@ pub(crate) enum WritePlistsTarget {
 #[derive(Args)]
 pub(crate) struct HubPlistsArgs {
     #[arg(long)]
-    pub(crate) web_host: String,
-    #[arg(long)]
-    pub(crate) web_port: u16,
-    #[arg(long)]
-    pub(crate) gateway_host: String,
-    #[arg(long)]
-    pub(crate) gateway_port: u16,
-    #[arg(long)]
     pub(crate) beszel_bin: Option<PathBuf>,
     #[arg(long)]
-    pub(crate) beszel_http: String,
-    #[arg(long)]
     pub(crate) victorialogs_bin: PathBuf,
-    #[arg(long)]
-    pub(crate) victorialogs_http: String,
-    #[arg(long)]
-    pub(crate) victorialogs_retention: String,
-    #[arg(long)]
-    pub(crate) victorialogs_max_disk: String,
     #[arg(long)]
     pub(crate) vector_bin: PathBuf,
     #[arg(long)]
@@ -347,6 +344,8 @@ pub(crate) enum ServiceAction {
     /// List configured service probe definitions (config / dropin)
     List {
         #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
         json: bool,
     },
     /// Dry-run a composable probe without persisting to disk
@@ -380,6 +379,8 @@ pub(crate) enum ServiceAction {
 pub(crate) enum LogSourceAction {
     /// List Vector drop-in log sources and active indexed services
     List {
+        #[arg(long)]
+        host: Option<String>,
         #[arg(long)]
         json: bool,
     },

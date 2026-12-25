@@ -3,6 +3,18 @@ import type { AppMessages } from './messages';
 export const jaMessages: AppMessages = {
   langTag: 'ja-JP',
   pageTitle: 'Mac Host Monitor — ホスト状態監視',
+  common: {
+    loading: '読み込み中…',
+    retry: '再試行',
+    loadFailed: (err) => `読み込みに失敗しました：${err}`,
+    staleNotice: (time, err) => `更新に失敗しました（${err}）。${time} 時点のデータを表示中です`,
+    offlineHostNotice: (lastSeen) =>
+      lastSeen
+        ? `ホストオフライン（最終報告 ${lastSeen}）、オフライン前のデータを表示しています`
+        : 'ホストオフライン、オフライン前のデータを表示しています',
+    loadingHosts: 'ホスト一覧を読み込み中…',
+    noHosts: '管理ホストがありません',
+  },
   sidebar: {
     managedHosts: '管理ホスト',
     addNode: '+ 接続',
@@ -16,7 +28,7 @@ export const jaMessages: AppMessages = {
     light: 'ライト',
     dark: 'ダーク',
     entryTooltip: '現在のアクセス入口',
-    connectingStream: 'ローカル監視ストリームへ接続中…',
+    connectingStream: '監視ストリームへ接続中…',
     toastRefreshed: 'サービス死活監視を更新しました',
     perfShort: '性能',
     servicesShort: 'サービス',
@@ -33,8 +45,12 @@ export const jaMessages: AppMessages = {
   perf: {
     title: 'パフォーマンス概況',
     unifiedMemory: 'ユニファイドメモリ',
+    memory: 'メモリ',
     uptimePrefix: '稼働',
     live2s: 'リアルタイム 2s',
+    hostOffline: 'オフライン',
+    streamReconnecting: 'リアルタイム接続が切断されました・再接続中…',
+    lanIp: 'LAN IP',
     ranges: { '1h': '1時間', '24h': '24時間', '7d': '7日', '30d': '30日' },
     coresUnit: (n) => `${n} コア`,
     uptimeDayHour: (d, h) => `${d}日 ${h}時間`,
@@ -52,6 +68,7 @@ export const jaMessages: AppMessages = {
     activeRatio: 'アクティブ率',
     idlePct: 'アイドル率',
     memKicker: 'ユニファイドメモリ',
+    memKickerGeneric: 'メモリ',
     memPressure: 'メモリ圧迫度',
     pressureHigh: '高負荷',
     pressureElevated: 'やや高',
@@ -73,7 +90,7 @@ export const jaMessages: AppMessages = {
     gpuPower: 'GPU 電力',
     anePower: 'Neural Engine (ANE)',
     ramDcsPower: 'DCS / RAM 電力',
-    thermalKicker: (count) => `温度と冷却 · ${count} センサー`,
+    thermalKicker: (count) => (count > 0 ? `温度と冷却 · ${count} センサー` : '温度と冷却'),
     cpuAvg: 'CPU 平均',
     peak: 'ピーク',
     fan: 'ファン',
@@ -81,6 +98,7 @@ export const jaMessages: AppMessages = {
     cpuAvgTemp: 'CPU 平均温度',
     gpuAvgTemp: 'GPU 平均温度',
     diskKicker: 'ストレージ & ディスク I/O · disk0 (NVMe)',
+    diskKickerGeneric: 'ストレージ & ディスク I/O',
     read: '読込',
     write: '書込',
     totalThroughput: '合計スループット',
@@ -93,8 +111,6 @@ export const jaMessages: AppMessages = {
     ifaceTunnel: 'Tailscale / トンネル',
     ifaceBridge: 'コンテナブリッジ',
     ifaceLocal: 'ローカル IF',
-    svcAllUp: (total) => `全 ${total} 件の主要サービスが正常稼働中`,
-    svcSummary: (up, warn, down) => `正常 ${up} · 劣化 ${warn} · 障害 ${down}`,
     uptime24h: (pct) => `24h 稼働率 ${pct}%`,
     viewAllServices: '全サービス詳細を見る →',
   },
@@ -102,7 +118,23 @@ export const jaMessages: AppMessages = {
     title: '主要サービス状態',
     allHealthy: (total) => `全 ${total} 件のサービスが正常稼働中`,
     mixedSummary: (up, warn, down) => `正常 ${up} · 劣化 ${warn} · 障害 ${down}`,
-    lastChecked: (ts) => `最終巡回 ${ts}（30 秒ごとに自動監視）`,
+    offlineSummary: (up, warn, down) => `オフライン前の最終巡回：正常 ${up} · 劣化 ${warn} · 障害 ${down}`,
+    lastChecked: (ts, intervalSeconds) =>
+      intervalSeconds != null
+        ? `最終巡回 ${ts}（${intervalSeconds} 秒ごとに自動監視）`
+        : `最終巡回 ${ts}（自動定期監視）`,
+    lastCheckedOffline: (ts) => `最終巡回 ${ts}`,
+    configIssuesSummary: (count) => `サービス設定の問題が ${count} 件あります`,
+    issueCodes: {
+      read_failed: '設定ファイルの読み込みに失敗',
+      parse_failed: '設定ファイルの解析に失敗',
+      invalid_service: 'サービス定義が無効',
+      duplicate_id: 'サービス ID が重複',
+    },
+    usingLastGood: '前回正常に読み込めた設定を継続使用中',
+    issueServiceId: (id) => `サービス ID：${id}`,
+    toastDefNotFound: 'このサービスの定義が見つかりません（変更または削除された可能性があります）',
+    emptyServices: 'このホストに監視サービスはありません',
     filterAll: 'すべて',
     filterHost: 'ホスト',
     filterK8s: 'K8s',
@@ -148,6 +180,8 @@ export const jaMessages: AppMessages = {
     sub: (c, p) => `稼働中コンテナ ${c} 件 · ホスト上位プロセス ${p} 件（10 秒更新）`,
     tabContainers: (n) => `コンテナ (${n})`,
     tabProcesses: (n) => `ホストプロセス (${n})`,
+    tabContainersLabel: 'コンテナ',
+    tabProcessesLabel: 'ホストプロセス',
     searchPlaceholder: '名前 / PID で絞り込み…',
     sortLabel: '並び替え',
     unsorted: '未指定',
@@ -178,6 +212,7 @@ export const jaMessages: AppMessages = {
     sub: (total, svcCount, sinceLabel) => `ローカル VictoriaLogs 直結（${sinceLabel} 収集 ${total} 件 · ${svcCount} サービス · 14 日保持）`,
     liveTailOn: 'Live Tail：オン',
     liveTailOff: 'Live Tail：オフ',
+    liveTailReconnecting: 'Live Tail：再接続中…',
     openVmui: 'vmui を開く ↗',
     allHosts: (n) => `全ホスト (${n})`,
     allServices: (n) => `全サービス (${n})`,
@@ -213,6 +248,8 @@ export const jaMessages: AppMessages = {
     statusNotReady: '未準備',
     statusDisabled: '無効',
     webhookDescPrefix: '送信先：',
+    webhookUnconfiguredPrefix: '未設定（',
+    webhookUnconfiguredSuffix: ' で任意設定）',
     webhookDescSuffix: '。AI 障害調査ゲートウェイ（Hermes 等）や任意の Webhook へ連携。未設定または障害時は Telegram 直送信へ自動切替。',
     sending: '送信中…',
     testWebhook: 'Webhook テスト',
@@ -228,8 +265,12 @@ export const jaMessages: AppMessages = {
     colStrategy: '通知経路',
     colEnabled: '有効',
     consecutiveFails: (n) => `連続 ${n} 回`,
+    nodeOfflineMins: (mins) => `オフライン ${mins} 分超`,
     strategyDirect: '直送信',
     strategyFallback: 'Webhook',
+    statusSuppressed: '通知不要',
+    suppressedHint: '障害発生時に通知が届かなかったため、復旧時の通知を省略しました',
+    statusUndelivered: '未送信',
     eventsTitle: '最近のアラート・テスト履歴',
     eventsEmpty: 'アラート履歴はありません。すべて安定稼働中です',
     colTime: '時刻',
@@ -254,7 +295,11 @@ export const jaMessages: AppMessages = {
     logAll: '指定なし / 全ログ',
     editTitle: '監視サービスを編集',
     addTitle: '監視サービスを追加',
-    sub: '~/.config/macmini-monitor/services.d/ui-*.yaml へ保存され、30 秒以内に自動反映されます',
+    sub: (intervalSeconds) =>
+      intervalSeconds != null
+        ? `~/.config/macmini-monitor/services.d/ui-*.yaml へ保存され、${intervalSeconds} 秒以内に自動反映されます`
+        : '~/.config/macmini-monitor/services.d/ui-*.yaml へ保存され、次回の巡回で自動反映されます',
+    beszelProbeHint: '監視チェックは Hub から実行されます。このホストの IP アドレスまたはホスト名を入力してください',
     close: '閉じる',
     nameLabel: 'サービス名',
     namePlaceholder: '例：Redis キャッシュ / My API',
@@ -293,8 +338,10 @@ export const jaMessages: AppMessages = {
     toastUpdated: (name) => `サービスを更新しました：${name}`,
     toastAdded: (name) => `サービスを追加しました：${name}`,
     zeroCfgTitle: '詳細：コンテナラベル & Drop-in ゼロ設定規約',
-    zeroCfgDesc:
-      'Hub や子 Mac 上で以下の規約に従って定義すると、手動登録なしで 30 秒ごとに自動検出・ログ連携されます：',
+    zeroCfgDesc: (intervalSeconds) =>
+      intervalSeconds != null
+        ? `Hub や子 Mac 上で以下の規約に従って定義すると、手動登録なしで ${intervalSeconds} 秒ごとに自動検出・ログ連携されます：`
+        : 'Hub や子 Mac 上で以下の規約に従って定義すると、手動登録なしで自動検出・ログ連携されます：',
   },
   discoverModal: {
     title: 'ローカル監視対象をスキャン',
@@ -350,7 +397,14 @@ export const jaMessages: AppMessages = {
     viewDashboard: 'ダッシュボードを開く',
     rotateToken: '認証トークンをローテート',
     toastRotated: (name, live) =>
-      live ? `${name} のトークンを更新・配信しました` : `${name} のトークンを更新しました`,
+      live
+        ? `${name} のトークンを更新・配信しました`
+        : `${name} のトークンを更新しました（オフラインのため新しいトークンを受信できません。該当マシンで mhm join を再実行してください）`,
+    toastRotatedVectorErrors: (name, files, total) => {
+      const fileList =
+        total > files.length ? `${files.join('、')} ほか計 ${total} 件` : files.join('、');
+      return `${name} のトークンを更新しましたが、ログ転送設定を更新できませんでした（${fileList}）。該当マシンで修正後に mhm deploy sync-vector-sinks を実行してください`;
+    },
     unpairNode: 'ペアリング解除…',
     confirmUnpairTitle: (name) => `「${name}」を解除しますか？`,
     confirmUnpairBtn: '解除する',
@@ -360,6 +414,8 @@ export const jaMessages: AppMessages = {
     toastUpdateDone: (name, ver) => `${name} を ${ver} に更新しました`,
     toastUpdateFailed: (name, reason) => `${name} の更新に失敗：${reason}`,
     updateTimeoutErr: '更新がタイムアウトしました。ログを確認して再試行してください',
+    loadingGateway: 'ゲートウェイとペアリングコードを取得中…',
+    noGatewayUrl: 'Hub ゲートウェイのアドレスを取得できませんでした。再試行してください',
     toastRegenFailed: 'コードの発行に失敗しました',
     emptyNodesHint: 'ローカル Hub のみ接続中です。「新規 Mac ペアリング」から追加できます。',
     beszelGroupTitle: 'Linux / NAS (Beszel)',

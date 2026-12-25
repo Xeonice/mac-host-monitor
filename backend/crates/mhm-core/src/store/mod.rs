@@ -145,6 +145,31 @@ const SCHEMA_SQL: &str = r#"
     meta_json TEXT NOT NULL DEFAULT '{}'
   );
   CREATE INDEX IF NOT EXISTS idx_paired_nodes_token ON paired_nodes (token_hash);
+
+  CREATE TABLE IF NOT EXISTS monitor_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS alert_states (
+    rule_id TEXT NOT NULL,
+    host_id TEXT NOT NULL,
+    target TEXT NOT NULL,
+    source TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    level TEXT NOT NULL,
+    since_ms INTEGER NOT NULL,
+    event_id INTEGER NOT NULL,
+    delivered INTEGER NOT NULL DEFAULT 0,
+    ever_delivered INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at INTEGER,
+    force_direct INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (rule_id, host_id, target)
+  );
+  CREATE INDEX IF NOT EXISTS idx_alert_states_retry ON alert_states (next_retry_at);
+  CREATE INDEX IF NOT EXISTS idx_alert_states_source ON alert_states (source);
 "#;
 
 struct DefaultRule {
@@ -203,11 +228,11 @@ const DEFAULT_RULES: &[DefaultRule] = &[
         id: "temp_high",
         name: "芯片 / GPU 高温",
         kind: "temperature",
-        threshold: 92.0,
+        threshold: 85.0,
         duration_mins: 5,
         channel: "hermes_with_fallback",
         enabled: 1,
-        description: "CPU 或 GPU 最高温度持续高于阈值",
+        description: "CPU 与 GPU 平均温度中较高的一个持续高于阈值",
     },
     DefaultRule {
         id: "disk_high",
@@ -394,8 +419,41 @@ impl MonitorStore {
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
+        store.migrate_temp_high_default_once()?;
         store.backfill_service_checks_hourly()?;
         Ok(store)
+    }
+
+    fn migrate_temp_high_default_once(&self) -> Result<()> {
+        const META_KEY: &str = "migration_temp_high_default_85";
+        const OLD_DESC: &str = "CPU 或 GPU 最高温度持续高于阈值";
+        const NEW_DESC: &str = "CPU 与 GPU 平均温度中较高的一个持续高于阈值";
+
+        let mut conn = self.conn.lock().expect("monitor db mutex poisoned");
+        let already: Option<String> = rusqlite::OptionalExtension::optional(conn.query_row(
+            "SELECT value FROM monitor_meta WHERE key = ?1",
+            params![META_KEY],
+            |r| r.get(0),
+        ))?;
+        if already.is_some() {
+            return Ok(());
+        }
+
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE alert_rules SET threshold = 85.0 WHERE id = 'temp_high' AND threshold = 92.0 AND duration_mins = 5",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE alert_rules SET description = ?1 WHERE id = 'temp_high' AND description = ?2",
+            params![NEW_DESC, OLD_DESC],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO monitor_meta (key, value) VALUES (?1, '1')",
+            params![META_KEY],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn backfill_service_checks_hourly(&self) -> Result<()> {
@@ -486,6 +544,20 @@ impl MonitorStore {
             "DELETE FROM service_checks_hourly WHERE host_id = ?1",
             params![from],
         )?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO alert_states (
+               rule_id, host_id, target, source, phase, level, since_ms, event_id,
+               delivered, ever_delivered, attempts, next_retry_at, force_direct, updated_at
+             )
+             SELECT
+               rule_id, ?2, target, source, phase, level, since_ms, event_id,
+               delivered, ever_delivered, attempts, next_retry_at, force_direct, updated_at
+             FROM alert_states
+             WHERE host_id = ?1",
+            params![from, to],
+        )?;
+        affected += tx.execute("DELETE FROM alert_states WHERE host_id = ?1", params![from])?;
 
         tx.commit()?;
         Ok(affected)

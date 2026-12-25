@@ -7,11 +7,14 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use mhm_core::app::nodes::{
+    rotate_paired_node_token, trigger_paired_node_update, unpair_paired_node,
+};
 use mhm_core::app::onboarding::{get_node_onboarding_info, recommended_hub_url};
 use mhm_core::app::updates::get_paired_node_update_status;
 
-use crate::response::json_error;
-use crate::routes::UpdateStartBody;
+use crate::response::{app_error_response, json_error};
+use crate::routes::{OptionalJsonBody, UpdateStartBody};
 use crate::state::AppState;
 
 pub(crate) async fn nodes_list_handler(State(state): State<AppState>) -> Json<Value> {
@@ -48,9 +51,8 @@ pub(crate) struct PairCreateBody {
 
 pub(crate) async fn nodes_pair_create_handler(
     State(state): State<AppState>,
-    body: Option<Json<PairCreateBody>>,
+    OptionalJsonBody(b): OptionalJsonBody<PairCreateBody>,
 ) -> Response {
-    let b = body.map(|Json(v)| v).unwrap_or_default();
     let hub_url = if let Some(u) = b.hub_url.filter(|s| !s.trim().is_empty()) {
         u
     } else {
@@ -78,29 +80,21 @@ pub(crate) async fn nodes_rotate_token_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    match state.fleet().rotate_node_token(state.store(), &id).await {
+    match rotate_paired_node_token(&state.app, &id).await {
         Ok(res) => Json(json!(res)).into_response(),
-        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(err) => app_error_response(err),
     }
 }
 
 pub(crate) async fn nodes_trigger_update_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    body: Option<Json<UpdateStartBody>>,
+    OptionalJsonBody(body): OptionalJsonBody<UpdateStartBody>,
 ) -> Response {
-    let ver = UpdateStartBody::normalized_version(body);
-    let params = match ver {
-        Some(v) => json!({ "version": v }),
-        None => json!({}),
-    };
-    match state
-        .fleet()
-        .call_node_rpc(state.store(), &id, "trigger_update", params, 15_000)
-        .await
-    {
+    let ver = body.into_version();
+    match trigger_paired_node_update(&state.app, &id, ver.as_deref()).await {
         Ok(res) => (StatusCode::ACCEPTED, Json(res)).into_response(),
-        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(err) => app_error_response(err),
     }
 }
 
@@ -109,8 +103,8 @@ pub(crate) async fn nodes_update_status_handler(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match get_paired_node_update_status(&state.app, &id).await {
-        Some(status) => Json(status).into_response(),
-        None => json_error(StatusCode::NOT_FOUND, "Paired node not found"),
+        Ok(status) => Json(status).into_response(),
+        Err(err) => app_error_response(err),
     }
 }
 
@@ -118,14 +112,10 @@ pub(crate) async fn nodes_unpair_handler(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    let res = state
-        .fleet()
-        .unpair_node(state.store(), state.alerts(), &id)
-        .await;
-    if !res.deleted {
-        return json_error(StatusCode::NOT_FOUND, "Paired node not found");
+    match unpair_paired_node(&state.app, &id).await {
+        Ok(res) => Json(json!(res)).into_response(),
+        Err(err) => app_error_response(err),
     }
-    Json(json!(res)).into_response()
 }
 
 pub(crate) async fn nodes_onboarding_handler(State(state): State<AppState>) -> Json<Value> {

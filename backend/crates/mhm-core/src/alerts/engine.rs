@@ -1,17 +1,22 @@
 use chrono::Utc;
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::collections::HashSet;
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::alerts::channels::{
-    read_telegram_creds, read_webhook_config, send_via_webhook, telegram_api_base,
+    resolve_notification_route, send_via_route, telegram_api_base, NotificationRoute,
+};
+use crate::alerts::state::{
+    backoff_ms, AlertDecision, AlertKey, AlertObservation, AlertStateMachine, PHASE_FIRING,
+    PHASE_RECOVERING,
 };
 use crate::config::AppConfig;
-use crate::logs::{query_logs, LogQueryParams};
-use crate::models::{NewAlertEvent, ServiceStatusSnapshot};
+use crate::models::{AlertRuleRow, AlertStateRow, NewAlertEvent};
 use crate::store::MonitorStore;
+
+const MAX_CONCURRENT_RETRIES: usize = 6;
 
 #[derive(Debug, Clone)]
 pub struct DispatchNotificationOpts<'a> {
@@ -33,124 +38,43 @@ pub struct DispatchResult {
 #[derive(Debug, Clone)]
 pub struct HardwareAlertMetrics {
     pub host_id: String,
-    pub cpu_pct: f64,
-    pub mem_pct: f64,
-    pub max_temp: f64,
-    pub disk_pct: f64,
+    pub cpu_pct: Option<f64>,
+    pub mem_pct: Option<f64>,
+    pub max_temp: Option<f64>,
+    pub disk_pct: Option<f64>,
 }
 
-#[derive(Debug, Clone)]
-struct ServiceAlertEntry {
-    status: String,
-    _since: i64,
-}
-
-#[derive(Debug, Default)]
-struct AlertEngineState {
-    service_fail_counts: HashMap<String, u32>,
-    service_alerting: HashMap<String, ServiceAlertEntry>,
-    metric_breach_since: HashMap<String, i64>,
-    metric_alerting: HashSet<String>,
-    node_offline_since: HashMap<String, i64>,
-    node_offline_alerting: HashSet<String>,
+pub(super) struct NotificationContent {
+    pub(super) severity: &'static str,
+    pub(super) title: String,
+    pub(super) message: String,
 }
 
 pub struct AlertEngine {
-    http: reqwest::Client,
-    config: AppConfig,
-    store: MonitorStore,
+    pub(super) http: reqwest::Client,
+    pub(super) config: AppConfig,
+    pub(super) store: MonitorStore,
     telegram_api_base: String,
-    state: Mutex<AlertEngineState>,
-}
-
-async fn fetch_recent_error_snippet(
-    http: &reqwest::Client,
-    cfg: &AppConfig,
-    log_service: &str,
-) -> String {
-    if log_service.is_empty() || log_service == "all" {
-        return String::new();
-    }
-    let mut entries = tokio::time::timeout(
-        Duration::from_secs(2),
-        query_logs(
-            http,
-            cfg,
-            &LogQueryParams {
-                service: Some(log_service),
-                level: Some("error"),
-                since: Some("5m"),
-                limit: Some(4),
-                ..Default::default()
-            },
-        ),
-    )
-    .await
-    .ok()
-    .and_then(|r| r.ok())
-    .map(|r| r.entries)
-    .unwrap_or_default();
-
-    if entries.is_empty() {
-        entries = tokio::time::timeout(
-            Duration::from_millis(1500),
-            query_logs(
-                http,
-                cfg,
-                &LogQueryParams {
-                    service: Some(log_service),
-                    since: Some("5m"),
-                    limit: Some(3),
-                    ..Default::default()
-                },
-            ),
-        )
-        .await
-        .ok()
-        .and_then(|r| r.ok())
-        .map(|r| r.entries)
-        .unwrap_or_default();
-    }
-
-    if entries.is_empty() {
-        return String::new();
-    }
-
-    let lines: Vec<String> = entries
-        .into_iter()
-        .take(4)
-        .map(|e| {
-            let t: String = if e.ts.len() >= 19 {
-                e.ts[11..19].to_string()
-            } else {
-                e.ts
-            };
-            let lvl = if e.level.is_empty() {
-                "INFO".to_string()
-            } else {
-                e.level.to_uppercase()
-            };
-            let msg: String = e
-                .msg
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(140)
-                .collect();
-            format!("[{t} {lvl}] {msg}")
-        })
-        .collect();
-    format!("\n最近日志 ({log_service})：\n{}", lines.join("\n"))
+    persistent: bool,
+    pub(super) state: Mutex<AlertStateMachine>,
 }
 
 impl AlertEngine {
-    pub fn new(
-        http: reqwest::Client,
-        config: AppConfig,
-        store: MonitorStore,
-    ) -> std::sync::Arc<Self> {
+    pub fn new(http: reqwest::Client, config: AppConfig, store: MonitorStore) -> Arc<Self> {
         Self::with_telegram_api_base(http, config, store, telegram_api_base())
+    }
+
+    /// Creates an ephemeral engine for one-shot commands (such as `mhm alerts test`)
+    /// that only sends notifications and records events without touching `alert_states`.
+    pub fn ephemeral(http: reqwest::Client, config: AppConfig, store: MonitorStore) -> Arc<Self> {
+        Arc::new(Self {
+            http,
+            config,
+            store,
+            telegram_api_base: telegram_api_base(),
+            persistent: false,
+            state: Mutex::new(AlertStateMachine::default()),
+        })
     }
 
     pub fn with_telegram_api_base(
@@ -158,67 +82,118 @@ impl AlertEngine {
         config: AppConfig,
         store: MonitorStore,
         telegram_api_base: impl Into<String>,
-    ) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self {
+    ) -> Arc<Self> {
+        Arc::new(Self {
             http,
             config,
             store,
             telegram_api_base: telegram_api_base.into(),
-            state: Mutex::new(AlertEngineState::default()),
+            persistent: true,
+            state: Mutex::new(AlertStateMachine::default()),
         })
     }
 
-    async fn send_via_telegram_direct(&self, host_id: &str, title: &str, message: &str) -> bool {
-        let Some(creds) = read_telegram_creds(&self.config) else {
-            return false;
-        };
-        let base = self.telegram_api_base.trim_end_matches('/');
-        let url = format!("{base}/bot{}/sendMessage", creds.token);
-        let text = format!("【{host_id} 监控】{title}\n{message}");
-        let res = self
-            .http
-            .post(url)
-            .timeout(Duration::from_secs(8))
-            .header("Content-Type", "application/json")
-            .json(&json!({
-                "chat_id": creds.chat_id,
-                "text": text,
-                "disable_web_page_preview": true,
-            }))
-            .send()
+    /// Loads persisted `alert_states` once. If SQLite read fails, keeps `loaded = false`
+    /// and returns `false` so callers skip the current round and retry loading next round.
+    pub(super) fn ensure_loaded(&self, st: &mut AlertStateMachine) -> bool {
+        if st.loaded || !self.persistent {
+            st.loaded = true;
+            return true;
+        }
+        match self.store.list_alert_states() {
+            Ok(rows) => {
+                st.load_rows(rows);
+                true
+            }
+            Err(err) => {
+                tracing::warn!("failed to load alert_states (skipping round): {err}");
+                false
+            }
+        }
+    }
+
+    pub(super) fn persist_state(&self, row: &AlertStateRow) {
+        if !self.persistent {
+            return;
+        }
+        if let Err(err) = self.store.upsert_alert_state(row) {
+            tracing::warn!("failed to persist alert_state: {err}");
+        }
+    }
+
+    pub(super) fn delete_persisted_state(&self, key: &AlertKey) {
+        if !self.persistent {
+            return;
+        }
+        if let Err(err) = self
+            .store
+            .delete_alert_state(&key.rule_id, &key.host_id, &key.target)
+        {
+            tracing::warn!("failed to delete alert_state: {err}");
+        }
+    }
+
+    /// Single helper to remove an alert key from both in-memory maps and SQLite.
+    pub(super) fn drop_state_locked(&self, st: &mut AlertStateMachine, key: &AlertKey) {
+        st.remove_key(key);
+        self.delete_persisted_state(key);
+    }
+
+    async fn remove_states_where<F>(&self, pred: F)
+    where
+        F: FnMut(&AlertKey, Option<&str>) -> bool,
+    {
+        let mut st = self.state.lock().await;
+        if !self.ensure_loaded(&mut st) {
+            return;
+        }
+        let removed = st.remove_where(pred);
+        for key in &removed {
+            self.delete_persisted_state(key);
+        }
+    }
+
+    pub(super) async fn sync_disabled_rules(&self, rules: &[AlertRuleRow]) {
+        let disabled: HashSet<&str> = rules
+            .iter()
+            .filter(|r| r.enabled == 0)
+            .map(|r| r.id.as_str())
+            .collect();
+        if disabled.is_empty() {
+            return;
+        }
+        self.remove_states_where(|k, _| disabled.contains(k.rule_id.as_str()))
             .await;
-        matches!(res, Ok(r) if r.status().is_success())
+    }
+
+    async fn send_via_route(
+        &self,
+        route: NotificationRoute,
+        host_id: &str,
+        title: &str,
+        message: &str,
+    ) -> DispatchResult {
+        let (delivered, channel) = send_via_route(
+            &self.http,
+            &self.config,
+            &self.telegram_api_base,
+            route,
+            host_id,
+            title,
+            message,
+        )
+        .await;
+        DispatchResult { delivered, channel }
     }
 
     pub async fn dispatch_notification(
         &self,
         opts: DispatchNotificationOpts<'_>,
     ) -> DispatchResult {
-        let webhook_cfg = read_webhook_config(&self.config);
-        let (delivered, channel) = if !opts.force_direct && webhook_cfg.is_some() {
-            let (ok, kind) =
-                send_via_webhook(&self.http, &self.config, opts.title, opts.message).await;
-            if ok {
-                let ch = if kind == Some("hermes") {
-                    "hermes_webhook"
-                } else {
-                    "custom_webhook"
-                };
-                (true, ch.to_string())
-            } else {
-                let fallback_msg =
-                    format!("{}\n(Webhook 通道暂不可用，已自动降级直发)", opts.message);
-                let fb_ok = self
-                    .send_via_telegram_direct(opts.host_id, opts.title, &fallback_msg)
-                    .await;
-                (fb_ok, "telegram_direct_fallback".to_string())
-            }
-        } else {
-            let ok = self
-                .send_via_telegram_direct(opts.host_id, opts.title, opts.message)
-                .await;
-            (ok, "telegram_direct".to_string())
-        };
+        let route = resolve_notification_route(&self.config, opts.force_direct);
+        let res = self
+            .send_via_route(route, opts.host_id, opts.title, opts.message)
+            .await;
 
         if let Err(err) = self.store.insert_alert_event(&NewAlertEvent {
             host_id: opts.host_id.to_string(),
@@ -227,552 +202,367 @@ impl AlertEngine {
             severity: opts.severity.to_string(),
             title: opts.title.to_string(),
             message: opts.message.to_string(),
-            channel_used: channel.clone(),
-            delivered,
+            channel_used: res.channel.clone(),
+            delivered: res.delivered,
         }) {
             tracing::warn!("failed to record alert_event: {err}");
         }
 
-        DispatchResult { delivered, channel }
+        res
     }
 
-    pub async fn evaluate_service_alerts(&self, snapshots: &[ServiceStatusSnapshot]) {
-        let Ok(rules) = self.store.get_alert_rules() else {
-            return;
+    /// Unified evaluation + delivery + persistence pipeline shared by service,
+    /// hardware, and node-offline alerts. Never holds the state mutex across I/O.
+    pub(super) async fn evaluate_observation<F, Fut>(&self, obs: AlertObservation, build_content: F)
+    where
+        F: FnOnce(AlertDecision) -> Fut,
+        Fut: std::future::Future<Output = NotificationContent>,
+    {
+        let (decision, seq) = {
+            let mut st = self.state.lock().await;
+            if !self.ensure_loaded(&mut st) {
+                return;
+            }
+            let dec = st.evaluate(&obs);
+            match dec {
+                AlertDecision::None => return,
+                AlertDecision::CancelRecovery => {
+                    st.pending.remove(&obs.key);
+                    if let Some(cur) = st.active.get_mut(&obs.key) {
+                        cur.phase = PHASE_FIRING.to_string();
+                        cur.level = obs.level.clone();
+                        cur.delivered = true;
+                        cur.next_retry_at = None;
+                        cur.updated_at = obs.now_ms;
+                        let cloned = cur.clone();
+                        self.persist_state(&cloned);
+                    }
+                    return;
+                }
+                AlertDecision::SuppressedRecover => {
+                    self.drop_state_locked(&mut st, &obs.key);
+                    let seq = st.begin_in_flight(&obs.key);
+                    (dec, seq)
+                }
+                AlertDecision::Fire { .. }
+                | AlertDecision::LevelChanged { .. }
+                | AlertDecision::Recover => {
+                    let seq = st.begin_in_flight(&obs.key);
+                    (dec, seq)
+                }
+            }
         };
-        let svc_rule = rules.iter().find(|r| r.id == "core_services");
-        let hermes_rule = rules.iter().find(|r| r.id == "hermes_telegram");
 
-        for s in snapshots {
-            let is_hermes = s.id == "hermes-gateway";
-            let rule = if is_hermes { hermes_rule } else { svc_rule };
-            let Some(rule) = rule else {
-                continue;
-            };
-            if rule.enabled == 0 {
-                continue;
-            }
-            let fail_threshold = rule.threshold.round().max(1.0) as u32;
-            let key = format!("{}:{}", s.host, s.id);
-            let force_direct = is_hermes || s.force_direct_telegram;
-
-            enum Action {
-                None,
-                Resolved,
-                Alert,
-            }
-
-            let action = {
-                let mut st = self.state.lock().await;
-                if s.status == "up" {
-                    st.service_fail_counts.insert(key.clone(), 0);
-                    if st.service_alerting.remove(&key).is_some() {
-                        Action::Resolved
-                    } else {
-                        Action::None
-                    }
-                } else {
-                    let fails = {
-                        let cnt = st.service_fail_counts.entry(key.clone()).or_insert(0);
-                        *cnt += 1;
-                        *cnt
-                    };
-                    let should_fire = fails >= fail_threshold
-                        && st
-                            .service_alerting
-                            .get(&key)
-                            .map(|prev| prev.status != s.status)
-                            .unwrap_or(true);
-                    if should_fire {
-                        st.service_alerting.insert(
-                            key.clone(),
-                            ServiceAlertEntry {
-                                status: s.status.clone(),
-                                _since: Utc::now().timestamp_millis(),
-                            },
-                        );
-                        Action::Alert
-                    } else {
-                        Action::None
-                    }
+        let content = build_content(decision).await;
+        let result = self.execute_decision(&obs, decision, seq, content).await;
+        let mut st = self.state.lock().await;
+        if !st.finish_in_flight(&obs.key, seq) {
+            // Key was cleared or superseded while notification was in flight; discard result.
+            return;
+        }
+        if let Some(next_row) = result {
+            match next_row {
+                Some(row) => {
+                    self.persist_state(&row);
+                    st.active.insert(obs.key, row);
                 }
-            };
-
-            let notif = match action {
-                Action::None => None,
-                Action::Resolved => Some((
-                    "resolved",
-                    format!("已恢复：{}", s.name),
-                    format!(
-                        "主机 {} 上的服务 {} 已恢复正常（{}）。",
-                        s.host, s.name, s.summary
-                    ),
-                )),
-                Action::Alert => {
-                    let detail = s
-                        .layers
-                        .iter()
-                        .map(|l| format!("{} ({})", l.text, l.state))
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    let log_snippet =
-                        fetch_recent_error_snippet(&self.http, &self.config, &s.log_service).await;
-                    let badge_suffix = if s.badge.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", s.badge)
-                    };
-                    let severity = if s.status == "down" { "alert" } else { "warn" };
-                    let title_prefix = if s.status == "down" {
-                        "服务异常"
-                    } else {
-                        "服务降级"
-                    };
-                    Some((
-                        severity,
-                        format!("{title_prefix}：{}", s.name),
-                        format!(
-                            "主机：{}\n服务：{}{}\n状态：{}\n明细：{}{}",
-                            s.host, s.name, badge_suffix, s.summary, detail, log_snippet
-                        ),
-                    ))
+                None => {
+                    self.drop_state_locked(&mut st, &obs.key);
                 }
-            };
-
-            if let Some((severity, title, message)) = notif {
-                self.dispatch_notification(DispatchNotificationOpts {
-                    host_id: &s.host,
-                    rule_id: &rule.id,
-                    target: &s.name,
-                    severity,
-                    title: &title,
-                    message: &message,
-                    force_direct,
-                })
-                .await;
             }
         }
     }
 
-    pub async fn evaluate_hardware_alerts_at(&self, metrics: &HardwareAlertMetrics, now_ms: i64) {
-        let Ok(rules) = self.store.get_alert_rules() else {
-            return;
-        };
-        let checks = [
-            ("cpu_high", "CPU 使用率", metrics.cpu_pct, "%"),
-            ("mem_high", "统一内存占用", metrics.mem_pct, "%"),
-            ("temp_high", "芯片 / GPU 温度", metrics.max_temp, "°C"),
-            ("disk_high", "磁盘空间占用", metrics.disk_pct, "%"),
-        ];
-
-        for (rule_id, label, value, unit) in checks {
-            let Some(rule) = rules.iter().find(|r| r.id == rule_id) else {
-                continue;
-            };
-            if rule.enabled == 0 {
-                continue;
-            }
-            let key = format!("{}:{rule_id}", metrics.host_id);
-            let hold_ms = rule.duration_mins.max(1) * 60_000;
-
-            enum Action {
-                None,
-                Alert,
-                Resolved,
-            }
-
-            let action = {
-                let mut st = self.state.lock().await;
-                if value >= rule.threshold {
-                    let started = *st.metric_breach_since.entry(key.clone()).or_insert(now_ms);
-                    if now_ms - started >= hold_ms && st.metric_alerting.insert(key.clone()) {
-                        Action::Alert
-                    } else {
-                        Action::None
-                    }
-                } else {
-                    st.metric_breach_since.remove(&key);
-                    if st.metric_alerting.remove(&key) {
-                        Action::Resolved
-                    } else {
-                        Action::None
-                    }
-                }
-            };
-
-            let notif = match action {
-                Action::None => None,
-                Action::Alert => Some((
-                    "alert",
-                    format!("{label}告警：{value:.1}{unit}"),
-                    format!(
-                        "主机 {} 的 {label} 达到 {value:.1}{unit}（阈值 {}{unit}，已持续 {} 分钟）。",
-                        metrics.host_id, rule.threshold, rule.duration_mins
-                    ),
-                )),
-                Action::Resolved => Some((
-                    "resolved",
-                    format!("{label}已恢复正常"),
-                    format!(
-                        "主机 {} 的 {label} 已回落至 {value:.1}{unit}。",
-                        metrics.host_id
-                    ),
-                )),
-            };
-
-            if let Some((severity, title, message)) = notif {
-                self.dispatch_notification(DispatchNotificationOpts {
-                    host_id: &metrics.host_id,
-                    rule_id: &rule.id,
-                    target: label,
-                    severity,
-                    title: &title,
-                    message: &message,
-                    force_direct: false,
-                })
-                .await;
-            }
-        }
-    }
-
-    pub async fn evaluate_node_offline_alerts(
+    /// Executes persistence and delivery for a non-trivial decision outside the mutex.
+    /// Pre-send persistence checks the in-flight sequence under lock so concurrent
+    /// cleanups can never leave a resurrected `pre_row` in SQLite.
+    async fn execute_decision(
         &self,
-        node_name: &str,
-        online: bool,
-        last_seen_at: i64,
-    ) {
-        self.evaluate_node_offline_alerts_at(
-            node_name,
-            online,
-            last_seen_at,
-            Utc::now().timestamp_millis(),
+        obs: &AlertObservation,
+        decision: AlertDecision,
+        seq: u64,
+        content: NotificationContent,
+    ) -> Option<Option<AlertStateRow>> {
+        if matches!(decision, AlertDecision::SuppressedRecover) {
+            let valid = {
+                let st = self.state.lock().await;
+                st.is_in_flight_valid(&obs.key, seq)
+            };
+            if !valid {
+                return None;
+            }
+            if let Err(err) = self.store.insert_alert_event_at(
+                &NewAlertEvent {
+                    host_id: obs.key.host_id.clone(),
+                    rule_id: obs.key.rule_id.clone(),
+                    target: obs.event_target.clone(),
+                    severity: "resolved".to_string(),
+                    title: content.title,
+                    message: content.message,
+                    channel_used: "suppressed".to_string(),
+                    delivered: false,
+                },
+                obs.now_ms,
+            ) {
+                tracing::warn!("failed to record suppressed resolved alert_event: {err}");
+            }
+            return None;
+        }
+
+        let route = resolve_notification_route(&self.config, obs.force_direct);
+        let has_channel = route != NotificationRoute::Unavailable;
+        let is_recover = matches!(decision, AlertDecision::Recover);
+        let (phase, since_ms, prev_ever_delivered) = match decision {
+            AlertDecision::Fire { since_ms, .. } => (PHASE_FIRING, since_ms, false),
+            AlertDecision::LevelChanged {
+                prev_since_ms,
+                ever_delivered,
+            } => (PHASE_FIRING, prev_since_ms, ever_delivered),
+            AlertDecision::Recover => (PHASE_RECOVERING, obs.now_ms, true),
+            _ => return None,
+        };
+
+        // Atomically verify in-flight validity and persist pre-send state before network I/O
+        // so an abrupt crash mid-send recovers via retry, while concurrent cleanup wins cleanly.
+        let (event_id, pre_row) = {
+            let st = self.state.lock().await;
+            if !st.is_in_flight_valid(&obs.key, seq) {
+                return None;
+            }
+            let event_id = match self.store.insert_alert_event_at(
+                &NewAlertEvent {
+                    host_id: obs.key.host_id.clone(),
+                    rule_id: obs.key.rule_id.clone(),
+                    target: obs.event_target.clone(),
+                    severity: content.severity.to_string(),
+                    title: content.title.clone(),
+                    message: content.message.clone(),
+                    channel_used: "pending".to_string(),
+                    delivered: false,
+                },
+                obs.now_ms,
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    tracing::warn!("failed to pre-record alert_event: {err}");
+                    0
+                }
+            };
+            let pre_row = AlertStateRow {
+                rule_id: obs.key.rule_id.clone(),
+                host_id: obs.key.host_id.clone(),
+                target: obs.key.target.clone(),
+                source: obs.source.clone(),
+                phase: phase.to_string(),
+                level: obs.level.clone(),
+                since_ms,
+                event_id,
+                delivered: false,
+                ever_delivered: prev_ever_delivered,
+                attempts: 0,
+                next_retry_at: has_channel.then_some(obs.now_ms + backoff_ms(1)),
+                force_direct: obs.force_direct,
+                updated_at: obs.now_ms,
+            };
+            self.persist_state(&pre_row);
+            (event_id, pre_row)
+        };
+
+        let res = self
+            .send_via_route(route, &obs.key.host_id, &content.title, &content.message)
+            .await;
+
+        if event_id > 0 {
+            let _ = self
+                .store
+                .update_alert_event_delivery(event_id, &res.channel, res.delivered);
+        }
+
+        if is_recover {
+            if res.delivered || !has_channel {
+                return Some(None);
+            }
+            let attempts = 1;
+            return Some(Some(AlertStateRow {
+                attempts,
+                next_retry_at: Some(obs.now_ms + backoff_ms(attempts)),
+                updated_at: obs.now_ms,
+                ..pre_row
+            }));
+        }
+
+        let attempts = if has_channel { 1 } else { 0 };
+        let next_row = AlertStateRow {
+            delivered: res.delivered,
+            ever_delivered: prev_ever_delivered || res.delivered,
+            attempts,
+            next_retry_at: (!res.delivered && has_channel)
+                .then_some(obs.now_ms + backoff_ms(attempts)),
+            updated_at: obs.now_ms,
+            ..pre_row
+        };
+        Some(Some(next_row))
+    }
+
+    pub async fn process_retries(&self) {
+        self.process_retries_at(Utc::now().timestamp_millis()).await;
+    }
+
+    pub async fn process_retries_at(&self, now_ms: i64) {
+        let Ok(rules) = self.store.get_alert_rules() else {
+            return;
+        };
+        self.sync_disabled_rules(&rules).await;
+
+        let due: Vec<(AlertStateRow, u64)> = {
+            let mut st = self.state.lock().await;
+            if !self.ensure_loaded(&mut st) {
+                return;
+            }
+            let items = st.due_retries(now_ms);
+            items
+                .into_iter()
+                .map(|row| {
+                    let seq = st.begin_in_flight(&AlertKey::from_row(&row));
+                    (row, seq)
+                })
+                .collect()
+        };
+
+        stream::iter(due)
+            .for_each_concurrent(MAX_CONCURRENT_RETRIES, |(row, seq)| async move {
+                let key = AlertKey::from_row(&row);
+                let next_state = self.retry_single(&row, now_ms).await;
+                let mut st = self.state.lock().await;
+                if !st.finish_in_flight(&key, seq) {
+                    return;
+                }
+                if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                    st.active.entry(key.clone())
+                {
+                    match next_state {
+                        Some(updated) => {
+                            self.persist_state(&updated);
+                            entry.insert(updated);
+                        }
+                        None => {
+                            entry.remove();
+                            self.drop_state_locked(&mut st, &key);
+                        }
+                    }
+                }
+            })
+            .await;
+    }
+
+    async fn retry_single(&self, row: &AlertStateRow, now_ms: i64) -> Option<AlertStateRow> {
+        let event = match self.store.get_alert_event_by_id(row.event_id) {
+            Ok(Some(ev)) => ev,
+            Ok(None) => {
+                // Original alert_event was pruned by retention cleanup; stop retrying.
+                return if row.phase == PHASE_RECOVERING {
+                    None
+                } else {
+                    Some(AlertStateRow {
+                        next_retry_at: None,
+                        updated_at: now_ms,
+                        ..row.clone()
+                    })
+                };
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "failed to load alert_event {} for retry: {err}",
+                    row.event_id
+                );
+                return Some(AlertStateRow {
+                    next_retry_at: Some(now_ms + backoff_ms(row.attempts + 1)),
+                    updated_at: now_ms,
+                    ..row.clone()
+                });
+            }
+        };
+
+        let route = resolve_notification_route(&self.config, row.force_direct);
+        if route == NotificationRoute::Unavailable {
+            return if row.phase == PHASE_RECOVERING {
+                None
+            } else {
+                Some(AlertStateRow {
+                    next_retry_at: None,
+                    updated_at: now_ms,
+                    ..row.clone()
+                })
+            };
+        }
+
+        let res = self
+            .send_via_route(route, &row.host_id, &event.title, &event.message)
+            .await;
+        let _ = self
+            .store
+            .update_alert_event_delivery(row.event_id, &res.channel, res.delivered);
+
+        if row.phase == PHASE_RECOVERING {
+            if res.delivered {
+                return None;
+            }
+            let attempts = row.attempts.saturating_add(1);
+            return Some(AlertStateRow {
+                attempts,
+                next_retry_at: Some(now_ms + backoff_ms(attempts)),
+                updated_at: now_ms,
+                ..row.clone()
+            });
+        }
+
+        let attempts = row.attempts.saturating_add(1);
+        Some(AlertStateRow {
+            delivered: res.delivered,
+            ever_delivered: row.ever_delivered || res.delivered,
+            attempts,
+            next_retry_at: (!res.delivered).then_some(now_ms + backoff_ms(attempts)),
+            updated_at: now_ms,
+            ..row.clone()
+        })
+    }
+
+    pub async fn clear_rule(&self, rule_id: &str) {
+        self.remove_states_where(|k, _| k.rule_id == rule_id).await;
+    }
+
+    pub async fn clear_host_and_source(&self, host_id: &str, source: &str) {
+        self.remove_states_where(|k, src| k.host_id == host_id || src == Some(source))
+            .await;
+    }
+
+    async fn cleanup_removed_by_kinds(&self, active_hosts: &HashSet<String>, kinds: &[&str]) {
+        let Ok(rules) = self.store.get_alert_rules() else {
+            return;
+        };
+        let rule_ids: HashSet<String> = rules
+            .into_iter()
+            .filter(|r| kinds.contains(&r.kind.as_str()))
+            .map(|r| r.id)
+            .collect();
+        self.remove_states_where(|k, _| {
+            rule_ids.contains(&k.rule_id) && !active_hosts.contains(&k.host_id)
+        })
+        .await;
+    }
+
+    /// Silently clears host-scoped alert states (hardware + node) for hosts no longer present.
+    pub async fn cleanup_removed_hosts(&self, active_hosts: &HashSet<String>) {
+        self.cleanup_removed_by_kinds(
+            active_hosts,
+            &["cpu", "memory", "temperature", "disk", "node"],
         )
         .await;
     }
 
-    pub async fn evaluate_node_offline_alerts_at(
-        &self,
-        node_name: &str,
-        online: bool,
-        last_seen_at: i64,
-        now_ms: i64,
-    ) {
-        let Ok(rules) = self.store.get_alert_rules() else {
-            return;
-        };
-        let Some(rule) = rules.iter().find(|r| r.id == "node_offline") else {
-            return;
-        };
-        if rule.enabled == 0 {
-            return;
-        }
-
-        let key = node_name.to_string();
-        enum Action {
-            None,
-            Resolved,
-            Offline(i64),
-        }
-
-        let action = {
-            let mut st = self.state.lock().await;
-            if online {
-                st.node_offline_since.remove(&key);
-                if st.node_offline_alerting.remove(&key) {
-                    Action::Resolved
-                } else {
-                    Action::None
-                }
-            } else {
-                let init_ts = if last_seen_at > 0 {
-                    last_seen_at
-                } else {
-                    now_ms
-                };
-                let started = *st.node_offline_since.entry(key.clone()).or_insert(init_ts);
-                let hold_ms = rule.duration_mins.max(1) * 60_000;
-                if now_ms - started >= hold_ms && st.node_offline_alerting.insert(key.clone()) {
-                    let mins = ((now_ms - started) as f64 / 60_000.0).round().max(1.0) as i64;
-                    Action::Offline(mins)
-                } else {
-                    Action::None
-                }
-            }
-        };
-
-        let notif = match action {
-            Action::None => None,
-            Action::Resolved => Some((
-                "resolved",
-                format!("节点已恢复上线：{node_name}"),
-                format!("子 Mac 节点 {node_name} 已重新连接并恢复心跳上报。"),
-            )),
-            Action::Offline(offline_mins) => Some((
-                "alert",
-                format!("子节点离线：{node_name}"),
-                format!(
-                    "子 Mac 节点 {node_name} 已连续 {offline_mins} 分钟未向 Hub 上报心跳，请检查电源、网络或 local.monitor.node 服务状态。"
-                ),
-            )),
-        };
-
-        if let Some((severity, title, message)) = notif {
-            self.dispatch_notification(DispatchNotificationOpts {
-                host_id: node_name,
-                rule_id: &rule.id,
-                target: node_name,
-                severity,
-                title: &title,
-                message: &message,
-                force_direct: false,
-            })
+    /// Silently clears `node`-kind alert states for paired nodes no longer present in SQLite.
+    pub async fn cleanup_removed_paired_nodes(&self, active_node_names: &HashSet<String>) {
+        self.cleanup_removed_by_kinds(active_node_names, &["node"])
             .await;
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::alerts::channels::get_alert_channels_status;
-    use std::sync::{Arc, Mutex as StdMutex};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-
-    fn test_config(dir: &std::path::Path, alerts_env: &str, vl_url: &str) -> AppConfig {
-        let mut cfg = crate::config::test_config(dir);
-        std::fs::write(&cfg.alerts_env_file, alerts_env).unwrap();
-        cfg.victoria_logs_url = vl_url.to_string();
-        cfg
-    }
-
-    async fn spawn_mock_alert_server(
-        webhook_status: u16,
-    ) -> (
-        String,
-        Arc<StdMutex<Vec<String>>>,
-        tokio::task::JoinHandle<()>,
-    ) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let base = format!("http://{addr}");
-        let log = Arc::new(StdMutex::new(Vec::new()));
-        let log_clone = Arc::clone(&log);
-
-        let handle = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
-                let log_req = Arc::clone(&log_clone);
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 8192];
-                    let Ok(n) = socket.read(&mut buf).await else {
-                        return;
-                    };
-                    if n == 0 {
-                        return;
-                    }
-                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-                    let first_line = req.lines().next().unwrap_or("");
-                    let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-                    log_req
-                        .lock()
-                        .unwrap()
-                        .push(format!("{first_line} | {body}"));
-
-                    let (code, reason, resp_body) = if first_line.starts_with("GET /health ") {
-                        (200, "OK", r#"{"status":"ok"}"#)
-                    } else if first_line.starts_with("POST /webhook ") {
-                        (
-                            webhook_status,
-                            if webhook_status < 400 { "OK" } else { "ERR" },
-                            r#"{"ok":true}"#,
-                        )
-                    } else if first_line.contains("/sendMessage") {
-                        (200, "OK", r#"{"ok":true}"#)
-                    } else {
-                        (404, "Not Found", r#"{"error":"not found"}"#)
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                        resp_body.len()
-                    );
-                    let _ = socket.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-
-        (base, log, handle)
-    }
-
-    #[tokio::test]
-    async fn webhook_delivery_and_telegram_fallback_persist_events() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = MonitorStore::open(&dir.path().join("data")).unwrap();
-        let http = reqwest::Client::new();
-
-        // 1. Healthy webhook
-        let (ok_base, ok_log, ok_srv) = spawn_mock_alert_server(200).await;
-        let cfg_ok = test_config(
-            dir.path(),
-            &format!(
-                "ALERT_WEBHOOK_URL={ok_base}/webhook\nALERT_WEBHOOK_HEADER=X-Test-Token\nALERT_WEBHOOK_SECRET=sec123\nTELEGRAM_BOT_TOKEN=tok\nTELEGRAM_CHAT_ID=1234567890\n"
-            ),
-            "http://127.0.0.1:9",
-        );
-
-        let status = get_alert_channels_status(&http, &cfg_ok).await;
-        assert!(status.hermes.configured);
-        assert!(status.hermes.healthy);
-        assert!(status.telegram_direct.configured);
-        assert_eq!(status.telegram_direct.chat_id.as_deref(), Some("123***890"));
-
-        let engine_ok = AlertEngine::with_telegram_api_base(
-            http.clone(),
-            cfg_ok.clone(),
-            store.clone(),
-            &ok_base,
-        );
-        let res1 = engine_ok
-            .dispatch_notification(DispatchNotificationOpts {
-                host_id: "test-mac",
-                rule_id: "test_dispatch",
-                target: "Webhook",
-                severity: "info",
-                title: "Test Alert",
-                message: "hello",
-                force_direct: false,
-            })
-            .await;
-        assert!(res1.delivered);
-        assert_eq!(res1.channel, "custom_webhook");
-        ok_srv.abort();
-        {
-            let reqs = ok_log.lock().unwrap();
-            assert!(reqs.iter().any(|r| r.starts_with("POST /webhook ")));
-        }
-
-        // 2. Failing webhook -> falls back to Telegram direct
-        let (err_base, err_log, err_srv) = spawn_mock_alert_server(500).await;
-        let cfg_err = test_config(
-            dir.path(),
-            &format!(
-                "ALERT_WEBHOOK_URL={err_base}/webhook\nTELEGRAM_BOT_TOKEN=tok\nTELEGRAM_CHAT_ID=1234567890\n"
-            ),
-            "http://127.0.0.1:9",
-        );
-        let engine_err =
-            AlertEngine::with_telegram_api_base(http.clone(), cfg_err, store.clone(), &err_base);
-        let res2 = engine_err
-            .dispatch_notification(DispatchNotificationOpts {
-                host_id: "test-mac",
-                rule_id: "test_dispatch",
-                target: "Webhook",
-                severity: "alert",
-                title: "Fallback Test",
-                message: "oops",
-                force_direct: false,
-            })
-            .await;
-        assert!(res2.delivered);
-        assert_eq!(res2.channel, "telegram_direct_fallback");
-        err_srv.abort();
-        let err_reqs = err_log.lock().unwrap();
-        assert!(err_reqs.iter().any(|r| r.contains("/bottok/sendMessage")));
-        assert!(err_reqs.iter().any(|r| r.contains("已自动降级直发")));
-
-        let events = store.get_recent_alert_events(10).unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].channel_used, "telegram_direct_fallback");
-        assert_eq!(events[1].channel_used, "custom_webhook");
-    }
-
-    #[tokio::test]
-    async fn service_debounce_and_hardware_sustain_windows() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = MonitorStore::open(&dir.path().join("data")).unwrap();
-        let http = reqwest::Client::new();
-        let (base, _log, srv) = spawn_mock_alert_server(200).await;
-        let cfg = test_config(
-            dir.path(),
-            &format!(
-                "ALERT_WEBHOOK_URL={base}/webhook\nTELEGRAM_BOT_TOKEN=tok\nTELEGRAM_CHAT_ID=1234567890\n"
-            ),
-            "http://127.0.0.1:9",
-        );
-        let engine = AlertEngine::with_telegram_api_base(http, cfg, store.clone(), &base);
-
-        let make_snap = |status: &str| ServiceStatusSnapshot {
-            id: "api-svc".to_string(),
-            badge: "#1".to_string(),
-            host: "mac-test".to_string(),
-            group: "host".to_string(),
-            name: "API Service".to_string(),
-            status: status.to_string(),
-            latency_ms: 12,
-            summary: format!("state={status}"),
-            layers: vec![],
-            log_service: "all".to_string(),
-            force_direct_telegram: false,
-            source: "config".to_string(),
-            editable: false,
-            checked_at: 1000,
-            uptime_24h: 100.0,
-            range: None,
-            uptime_pct: None,
-            strip: vec![],
-            buckets: None,
-        };
-
-        // 1st failure (threshold=2) -> silent
-        engine.evaluate_service_alerts(&[make_snap("down")]).await;
-        assert_eq!(store.get_recent_alert_events(10).unwrap().len(), 0);
-
-        // 2nd failure -> fires alert
-        engine.evaluate_service_alerts(&[make_snap("down")]).await;
-        assert_eq!(store.get_recent_alert_events(10).unwrap().len(), 1);
-        assert_eq!(
-            store.get_recent_alert_events(10).unwrap()[0].severity,
-            "alert"
-        );
-
-        // Recovery -> fires resolved
-        engine.evaluate_service_alerts(&[make_snap("up")]).await;
-        let evs = store.get_recent_alert_events(10).unwrap();
-        assert_eq!(evs.len(), 2);
-        assert_eq!(evs[0].severity, "resolved");
-
-        // Hardware CPU alert (default threshold 90, duration 5m)
-        let high = HardwareAlertMetrics {
-            host_id: "mac-test".to_string(),
-            cpu_pct: 95.0,
-            mem_pct: 50.0,
-            max_temp: 60.0,
-            disk_pct: 40.0,
-        };
-        engine.evaluate_hardware_alerts_at(&high, 1_000_000).await;
-        assert_eq!(store.get_recent_alert_events(10).unwrap().len(), 2);
-        engine
-            .evaluate_hardware_alerts_at(&high, 1_000_000 + 5 * 60_000)
-            .await;
-        assert_eq!(store.get_recent_alert_events(10).unwrap().len(), 3);
-        assert_eq!(
-            store.get_recent_alert_events(10).unwrap()[0].rule_id,
-            "cpu_high"
-        );
-
-        let low = HardwareAlertMetrics {
-            cpu_pct: 25.0,
-            ..high
-        };
-        engine
-            .evaluate_hardware_alerts_at(&low, 1_000_000 + 6 * 60_000)
-            .await;
-        let evs = store.get_recent_alert_events(10).unwrap();
-        assert_eq!(evs.len(), 4);
-        assert_eq!(evs[0].severity, "resolved");
-
-        srv.abort();
     }
 }

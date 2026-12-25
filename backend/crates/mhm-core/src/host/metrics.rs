@@ -3,18 +3,18 @@ use serde_json::{json, Value};
 
 use crate::host::overview::HostOverview;
 use crate::models::HostSummary;
-use crate::util::{rfc3339_from_millis, round_to};
+use crate::util::{opt_round, rfc3339_from_millis, round_to};
 
-fn avg(vals: &[f64]) -> f64 {
+fn avg_opt(vals: &[f64]) -> Option<f64> {
     if vals.is_empty() {
-        0.0
+        None
     } else {
-        vals.iter().sum::<f64>() / vals.len() as f64
+        Some(round_to(vals.iter().sum::<f64>() / vals.len() as f64, 1))
     }
 }
 
-fn max_val(vals: &[f64]) -> f64 {
-    vals.iter().copied().fold(0.0_f64, f64::max)
+fn max_opt(vals: &[f64]) -> Option<f64> {
+    opt_round(vals.iter().copied().reduce(f64::max), 1)
 }
 
 fn host_summary_brief(hosts: &[HostSummary]) -> Vec<Value> {
@@ -40,35 +40,25 @@ pub fn overview_to_metrics_json(
     all_hosts: &[HostSummary],
     include_series: bool,
 ) -> Value {
-    let cpus: Vec<f64> = ov.history.iter().map(|p| p.cpu).collect();
-    let mems: Vec<f64> = ov.history.iter().map(|p| p.mem).collect();
-    let gpus: Vec<f64> = ov.history.iter().map(|p| p.gpu).collect();
-    let temps: Vec<f64> = ov
-        .history
-        .iter()
-        .map(|p| p.temp)
-        .filter(|&t| t > 0.0)
-        .collect();
-    let powers: Vec<f64> = ov
-        .history
-        .iter()
-        .filter_map(|p| p.sys_power)
-        .filter(|&w| w > 0.0)
-        .collect();
+    let cpus: Vec<f64> = ov.history.iter().filter_map(|p| p.cpu).collect();
+    let mems: Vec<f64> = ov.history.iter().filter_map(|p| p.mem).collect();
+    let gpus: Vec<f64> = ov.history.iter().filter_map(|p| p.gpu).collect();
+    let temps: Vec<f64> = ov.history.iter().filter_map(|p| p.temp).collect();
+    let powers: Vec<f64> = ov.history.iter().filter_map(|p| p.sys_power).collect();
 
     let mut trend = json!({
         "range": ov.range.as_str(),
         "samples": ov.history.len(),
-        "avgCpuPct": round_to(avg(&cpus), 1),
-        "peakCpuPct": round_to(max_val(&cpus), 1),
-        "avgMemPct": round_to(avg(&mems), 1),
-        "peakMemPct": round_to(max_val(&mems), 1),
-        "avgGpuPct": round_to(avg(&gpus), 1),
-        "peakTempC": round_to(max_val(&temps), 1),
+        "avgCpuPct": avg_opt(&cpus),
+        "peakCpuPct": max_opt(&cpus),
+        "avgMemPct": avg_opt(&mems),
+        "peakMemPct": max_opt(&mems),
+        "avgGpuPct": avg_opt(&gpus),
+        "peakTempC": max_opt(&temps),
     });
     if !powers.is_empty() {
-        trend["avgSysPowerW"] = json!(round_to(avg(&powers), 1));
-        trend["peakSysPowerW"] = json!(round_to(max_val(&powers), 1));
+        trend["avgSysPowerW"] = json!(avg_opt(&powers));
+        trend["peakSysPowerW"] = json!(max_opt(&powers));
     }
     if include_series && !ov.history.is_empty() {
         let step = ov.history.len().div_ceil(24).max(1);
@@ -81,10 +71,10 @@ pub fn overview_to_metrics_json(
                 let ts_iso = rfc3339_from_millis(p.ts).unwrap_or_default();
                 json!({
                     "ts": ts_iso,
-                    "cpu": round_to(p.cpu, 1),
-                    "mem": round_to(p.mem, 1),
-                    "gpu": round_to(p.gpu, 1),
-                    "temp": round_to(p.temp, 1),
+                    "cpu": opt_round(p.cpu, 1),
+                    "mem": opt_round(p.mem, 1),
+                    "gpu": opt_round(p.gpu, 1),
+                    "temp": opt_round(p.temp, 1),
                 })
             })
             .collect();
@@ -92,10 +82,10 @@ pub fn overview_to_metrics_json(
     }
 
     let now_ms = Utc::now().timestamp_millis();
-    let power_val = if ov.power.sys_w > 0.0 || ov.power.chip_w > 0.0 {
+    let power_val = if ov.power.sys_w.is_some() || ov.power.chip_w.is_some() {
         json!({
-            "sysW": round_to(ov.power.sys_w, 2),
-            "chipW": round_to(ov.power.chip_w, 2),
+            "sysW": opt_round(ov.power.sys_w, 2),
+            "chipW": opt_round(ov.power.chip_w, 2),
         })
     } else {
         Value::Null
@@ -120,11 +110,10 @@ pub fn overview_to_metrics_json(
         })
         .collect();
 
-    let load_avg = [
-        round_to(ov.cpu.load_avg[0], 2),
-        round_to(ov.cpu.load_avg[1], 2),
-        round_to(ov.cpu.load_avg[2], 2),
-    ];
+    let load_avg = ov
+        .cpu
+        .load_avg
+        .map(|[a, b, c]| [round_to(a, 2), round_to(b, 2), round_to(c, 2)]);
 
     json!({
         "ts": ov.ts,
@@ -134,50 +123,42 @@ pub fn overview_to_metrics_json(
             "name": ov.host.name,
             "status": ov.host.status,
             "isLocal": ov.host.is_local,
-            "cores": ov.host.meta.core_count,
+            "cores": (ov.host.meta.core_count > 0).then_some(ov.host.meta.core_count),
             "uptimeSec": ov.host.uptime_sec,
         },
         "current": {
-            "cpuPct": round_to(ov.cpu.pct, 1),
+            "cpuPct": opt_round(ov.cpu.pct, 1),
             "loadAvg": load_avg,
             "memory": {
-                "usedGb": round_to(ov.memory.used_gb, 1),
-                "totalGb": round_to(ov.memory.total_gb, 1),
-                "usedPct": round_to(ov.memory.pct, 1),
+                "usedGb": opt_round(ov.memory.used_gb, 1),
+                "totalGb": opt_round(ov.memory.total_gb, 1),
+                "usedPct": opt_round(ov.memory.pct, 1),
                 "pressurePct": ov.memory.pressure_pct,
-                "swapUsedGb": round_to(ov.memory.swap_used_gb, 2),
-                "swapTotalGb": round_to(ov.memory.swap_total_gb, 2),
+                "swapUsedGb": opt_round(ov.memory.swap_used_gb, 2),
+                "swapTotalGb": opt_round(ov.memory.swap_total_gb, 2),
             },
             "gpu": {
-                "pct": round_to(ov.gpu.pct, 1),
-                "powerW": round_to(ov.gpu.power_w, 2),
+                "pct": opt_round(ov.gpu.pct, 1),
+                "powerW": opt_round(ov.gpu.power_w, 2),
             },
             "power": power_val,
             "thermal": {
-                "cpuTempC": if ov.thermal.cpu_avg > 0.0 {
-                    json!(round_to(ov.thermal.cpu_avg, 1))
-                } else {
-                    Value::Null
-                },
-                "gpuTempC": if ov.thermal.gpu_avg > 0.0 {
-                    json!(round_to(ov.thermal.gpu_avg, 1))
-                } else {
-                    Value::Null
-                },
-                "maxTempC": round_to(ov.thermal.max_temp, 1),
+                "cpuTempC": opt_round(ov.thermal.cpu_avg, 1),
+                "gpuTempC": opt_round(ov.thermal.gpu_avg, 1),
+                "maxTempC": opt_round(ov.thermal.max_temp, 1),
                 "fanRpm": ov.thermal.fan_rpm,
                 "hottestSensors": hottest,
             },
             "disk": {
-                "usedGb": round_to(ov.disk.used_gb, 1),
-                "totalGb": round_to(ov.disk.total_gb, 1),
-                "usedPct": round_to(ov.disk.pct, 1),
-                "readMBs": round_to(ov.disk.read_mb, 2),
-                "writeMBs": round_to(ov.disk.write_mb, 2),
+                "usedGb": opt_round(ov.disk.used_gb, 1),
+                "totalGb": opt_round(ov.disk.total_gb, 1),
+                "usedPct": opt_round(ov.disk.pct, 1),
+                "readMBs": opt_round(ov.disk.read_mb, 2),
+                "writeMBs": opt_round(ov.disk.write_mb, 2),
             },
             "network": {
-                "inMBs": round_to(ov.network.in_mb, 2),
-                "outMBs": round_to(ov.network.out_mb, 2),
+                "inMBs": opt_round(ov.network.in_mb, 2),
+                "outMBs": opt_round(ov.network.out_mb, 2),
             },
             "sampleAgeSec": ((now_ms - ov.ts).max(0)) / 1000,
         },
@@ -208,37 +189,37 @@ mod tests {
                     core_count: 12,
                     ..Default::default()
                 },
-                uptime_sec: 7200,
+                uptime_sec: Some(7200),
             },
             cpu: OverviewCpu {
-                pct: 27.4,
-                load_avg: [1.5, 1.2, 0.9],
+                pct: Some(27.4),
+                load_avg: Some([1.5, 1.2, 0.9]),
                 ..Default::default()
             },
             memory: OverviewMemory {
-                total_gb: 32.0,
-                used_gb: 16.0,
-                pct: 50.0,
+                total_gb: Some(32.0),
+                used_gb: Some(16.0),
+                pct: Some(50.0),
                 pressure_pct: Some(38),
-                swap_total_gb: 4.0,
-                swap_used_gb: 0.5,
+                swap_total_gb: Some(4.0),
+                swap_used_gb: Some(0.5),
                 ..Default::default()
             },
             gpu: OverviewGpu {
                 name: "Apple GPU".into(),
-                pct: 12.5,
-                power_w: 3.25,
+                pct: Some(12.5),
+                power_w: Some(3.25),
                 ..Default::default()
             },
             power: OverviewPower {
-                sys_w: 22.5,
-                chip_w: 10.1,
+                sys_w: Some(22.5),
+                chip_w: Some(10.1),
                 ..Default::default()
             },
             thermal: OverviewThermal {
-                cpu_avg: 58.2,
-                gpu_avg: 54.0,
-                max_temp: 71.0,
+                cpu_avg: Some(58.2),
+                gpu_avg: Some(54.0),
+                max_temp: Some(71.0),
                 fan_rpm: Some(1400),
                 fan_max_rpm: Some(4900),
                 sensors: vec![
@@ -275,34 +256,34 @@ mod tests {
                 ],
             },
             disk: OverviewDisk {
-                total_gb: 500.0,
-                used_gb: 250.0,
-                pct: 50.0,
-                read_mb: 4.2,
-                write_mb: 1.8,
+                total_gb: Some(500.0),
+                used_gb: Some(250.0),
+                pct: Some(50.0),
+                read_mb: Some(4.2),
+                write_mb: Some(1.8),
                 total_read_tb: None,
                 total_write_tb: None,
             },
             network: OverviewNetwork {
-                in_mb: 3.4,
-                out_mb: 1.2,
+                in_mb: Some(3.4),
+                out_mb: Some(1.2),
                 interfaces: vec![],
             },
             history: vec![HistoryPoint {
                 ts: 1_700_000_000_000,
-                cpu: 27.4,
-                mem: 50.0,
+                cpu: Some(27.4),
+                mem: Some(50.0),
                 mem_pressure: Some(38.0),
-                gpu: 12.5,
-                temp: 58.2,
+                gpu: Some(12.5),
+                temp: Some(58.2),
                 cpu_temp: Some(58.2),
                 gpu_temp: Some(54.0),
                 sys_power: Some(22.5),
-                disk_mb: 6.0,
-                disk_read_mb: 4.2,
-                disk_write_mb: 1.8,
-                net_in_mb: 3.4,
-                net_out_mb: 1.2,
+                disk_mb: Some(6.0),
+                disk_read_mb: Some(4.2),
+                disk_write_mb: Some(1.8),
+                net_in_mb: Some(3.4),
+                net_out_mb: Some(1.2),
             }],
             services: vec![],
         };
@@ -335,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn nas_metrics_emit_null_pressure_and_fan_and_real_sample_age() {
+    fn nas_metrics_emit_null_unknowns_and_real_sample_age() {
         let sampled_ts = Utc::now().timestamp_millis() - 42_000;
         let ov = HostOverview {
             ts: sampled_ts,
@@ -349,19 +330,19 @@ mod tests {
                     core_count: 4,
                     ..Default::default()
                 },
-                uptime_sec: 12_345,
+                uptime_sec: Some(12_345),
             },
             memory: OverviewMemory {
-                total_gb: 16.0,
-                used_gb: 8.0,
-                pct: 50.0,
+                total_gb: Some(16.0),
+                used_gb: Some(8.0),
+                pct: Some(50.0),
                 pressure_pct: None,
                 ..Default::default()
             },
             thermal: OverviewThermal {
-                cpu_avg: 0.0,
-                gpu_avg: 0.0,
-                max_temp: 48.0,
+                cpu_avg: None,
+                gpu_avg: None,
+                max_temp: Some(48.0),
                 fan_rpm: None,
                 fan_max_rpm: None,
                 sensors: vec![],
@@ -371,9 +352,20 @@ mod tests {
 
         let m = overview_to_metrics_json(&ov, &[], false);
         assert_eq!(m["host"]["isLocal"], false);
+        assert!(m["current"]["cpuPct"].is_null());
+        assert!(m["current"]["loadAvg"].is_null());
         assert!(m["current"]["memory"]["pressurePct"].is_null());
         assert!(m["current"]["thermal"]["fanRpm"].is_null());
+        assert!(m["current"]["power"].is_null());
+        assert!(m["trend"]["avgCpuPct"].is_null());
+        assert!(m["trend"]["peakTempC"].is_null());
         let age = m["current"]["sampleAgeSec"].as_i64().unwrap();
         assert!((41..=45).contains(&age), "unexpected sampleAgeSec={age}");
+
+        // core_count == 0 emits JSON null instead of 0
+        let mut unknown_cores_ov = ov;
+        unknown_cores_ov.host.meta.core_count = 0;
+        let m2 = overview_to_metrics_json(&unknown_cores_ov, &[], false);
+        assert!(m2["host"]["cores"].is_null());
     }
 }

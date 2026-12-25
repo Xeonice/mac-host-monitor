@@ -13,7 +13,7 @@ use crate::util::{rfc3339_from_millis, round_to};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceHistoryResult {
-    pub uptime_pct: f64,
+    pub uptime_pct: Option<f64>,
     pub strip: Vec<String>,
     pub buckets: Vec<ServiceBucket>,
 }
@@ -263,11 +263,8 @@ pub fn compute_service_history_at(
         });
     }
 
-    let uptime_pct = if grand_total > 0 {
-        round_to((grand_up as f64 / grand_total as f64) * 100.0, 2)
-    } else {
-        100.0
-    };
+    let uptime_pct =
+        (grand_total > 0).then(|| round_to((grand_up as f64 / grand_total as f64) * 100.0, 2));
 
     ServiceHistoryResult {
         uptime_pct,
@@ -304,7 +301,7 @@ pub fn enrich_snapshots_for_range(
         .map(|mut item| {
             let hist = compute_service_history(store, &item.host, &item.id, norm_range);
             item.range = Some(norm_range.to_string());
-            item.uptime_pct = Some(hist.uptime_pct);
+            item.uptime_pct = hist.uptime_pct;
             item.strip = hist.strip;
             item.buckets = Some(hist.buckets);
             item
@@ -315,7 +312,7 @@ pub fn enrich_snapshots_for_range(
 pub fn format_service_overview_item(snap: &ServiceStatusSnapshot, range: &str) -> Value {
     let norm_range = normalize_service_range(Some(range));
     let buckets = snap.buckets.as_deref().unwrap_or(&[]);
-    let uptime_pct = snap.uptime_pct.unwrap_or(snap.uptime_24h);
+    let uptime_pct = snap.uptime_pct;
     let total_probes: i64 = buckets.iter().map(|b| b.total).sum();
     let warn_probes: i64 = buckets.iter().map(|b| b.warn_count).sum();
     let down_probes: i64 = buckets.iter().map(|b| b.down_count).sum();
@@ -391,7 +388,8 @@ mod tests {
     fn computes_multirange_sla_buckets_and_incident_precedence() {
         let dir = tempfile::tempdir().unwrap();
         let store = MonitorStore::open(&dir.path().join("data")).unwrap();
-        let now = Utc::now().timestamp_millis();
+        // Fixed timestamp 40s into a 2-minute bucket so [now-30s..now-5s] stay in one bucket.
+        let now = 1_700_000_040_000_i64;
 
         store
             .record_service_check(&ServiceCheckHourlyInput {
@@ -441,7 +439,7 @@ mod tests {
 
         let h1 = compute_service_history_at(&store, "mac-a", "svc-1", "1h", now);
         assert_eq!(h1.buckets.len(), 30);
-        assert_eq!(h1.uptime_pct, 25.0);
+        assert_eq!(h1.uptime_pct, Some(25.0));
         let inc_b = h1.buckets.iter().find(|b| b.incident.is_some()).unwrap();
         assert_eq!(inc_b.status, "down");
         assert_eq!(inc_b.incident.as_ref().unwrap().summary, "conn refused");
@@ -464,8 +462,63 @@ mod tests {
         );
         let d30 = compute_service_history_at(&store, "mac-a", "svc-1", "30d", now);
         assert_eq!(d30.buckets.len(), 30);
-        assert_eq!(d30.uptime_pct, 25.0);
+        assert_eq!(d30.uptime_pct, Some(25.0));
         let d30_inc = d30.buckets.iter().find(|b| b.incident.is_some()).unwrap();
         assert_eq!(d30_inc.incident.as_ref().unwrap().status, "down");
+    }
+
+    #[test]
+    fn empty_window_returns_none_and_serializes_explicit_null_without_24h_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MonitorStore::open(&dir.path().join("data")).unwrap();
+        let now = 1_700_000_040_000_i64;
+
+        // Only checks from 3 hours ago -> 1h window is completely empty
+        store
+            .record_service_check(&ServiceCheckHourlyInput {
+                ts: now - 3 * 3_600_000,
+                host_id: "sub-a".into(),
+                service_id: "api".into(),
+                status: "up".into(),
+                latency_ms: 15,
+                summary: "ok".into(),
+                layers_json: "[]".into(),
+            })
+            .unwrap();
+
+        let h1 = compute_service_history_at(&store, "sub-a", "api", "1h", now);
+        assert_eq!(h1.uptime_pct, None);
+
+        let snap = ServiceStatusSnapshot {
+            id: "api".into(),
+            badge: String::new(),
+            host: "sub-a".into(),
+            group: "host".into(),
+            name: "API".into(),
+            status: "up".into(),
+            latency_ms: 15,
+            summary: "ok".into(),
+            layers: vec![],
+            log_service: "api".into(),
+            force_direct_telegram: false,
+            source: "dropin".into(),
+            editable: true,
+            checked_at: now - 3 * 3_600_000,
+            uptime_24h: Some(90.0),
+            range: Some("1h".into()),
+            uptime_pct: None,
+            strip: h1.strip,
+            buckets: Some(h1.buckets),
+        };
+
+        // Explicit `"uptimePct": null` in serialized ServiceStatusSnapshot (not omitted!)
+        let snap_val = serde_json::to_value(&snap).unwrap();
+        assert!(snap_val.as_object().unwrap().contains_key("uptimePct"));
+        assert!(snap_val["uptimePct"].is_null());
+
+        // format_service_overview_item must NOT fall back to uptime_24h (90.0)
+        let ov_item = format_service_overview_item(&snap, "1h");
+        assert!(ov_item.as_object().unwrap().contains_key("uptimePct"));
+        assert!(ov_item["uptimePct"].is_null());
     }
 }

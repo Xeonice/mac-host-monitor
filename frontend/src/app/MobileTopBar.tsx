@@ -1,5 +1,7 @@
 import React from 'react';
 import { useI18n } from '../shared/i18n';
+import { formatMetric } from '../shared/lib/format';
+import { isHostOnline } from '../shared/lib/host';
 import type { HostSummary, OverviewPayload } from '../shared/types';
 import { ChevronDownIcon, MoonIcon, MoreDotsIcon, SunIcon } from '../shared/ui/icons';
 
@@ -32,9 +34,11 @@ export const MobileTopBar: React.FC<MobileTopBarProps> = ({
         onClick={onOpenHostSheet}
         aria-label={t.sidebar.switchHost}
       >
-        <span className={`sdot ${activeHost?.status === 'up' ? 'up' : 'off'}`} />
+        <span className={`sdot ${isHostOnline(activeHost) ? 'up' : 'off'}`} />
         <span className="m-host-name">{activeHost?.name || 'Host Monitor'}</span>
-        {overview && <span className="m-host-cpu tnum">{Math.round(overview.cpu.pct)}%</span>}
+        {overview && (
+          <span className="m-host-cpu tnum">{formatMetric(overview.cpu.pct, 0, '%')}</span>
+        )}
         <ChevronDownIcon size={10} strokeWidth={1.8} aria-hidden="true" />
       </button>
 

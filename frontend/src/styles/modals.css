@@ -232,13 +232,17 @@
   position: fixed;
   right: 22px;
   bottom: 22px;
+  max-width: min(460px, calc(100vw - 44px));
   background: rgba(29, 29, 31, 0.92);
   color: #ffffff;
   padding: 9px 15px;
   border-radius: 10px;
   font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
   z-index: 100;
+  cursor: pointer;
 }
 
 .perf-controls {

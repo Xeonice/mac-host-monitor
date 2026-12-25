@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -70,6 +71,11 @@ pub fn round_to(val: f64, places: i32) -> f64 {
     (val * factor).round() / factor
 }
 
+/// Rounds an optional float to `places` decimal places, preserving `None`.
+pub fn opt_round(val: Option<f64>, places: i32) -> Option<f64> {
+    val.map(|v| round_to(v, places))
+}
+
 pub fn xml_escape(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -106,9 +112,22 @@ pub fn list_yaml_files(dir: &Path) -> Vec<(String, PathBuf)> {
     files
 }
 
-/// Formats a Unix millisecond timestamp as RFC 3339.
+/// Formats a Unix millisecond timestamp as RFC 3339 (UTC).
 pub fn rfc3339_from_millis(ms: i64) -> Option<String> {
     chrono::DateTime::from_timestamp_millis(ms).map(|d| d.to_rfc3339())
+}
+
+/// Formats a Unix millisecond timestamp as local-timezone RFC 3339 (whole seconds, explicit offset).
+/// Returns `None` for non-positive timestamps (unset/never seen).
+pub fn local_rfc3339_from_millis(ms: i64) -> Option<String> {
+    if ms <= 0 {
+        return None;
+    }
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_millis_opt(ms)
+        .single()
+        .map(|d| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
 }
 
 /// Replaces disallowed characters (matched by `disallowed`) with `sep`, trims
@@ -127,10 +146,113 @@ pub fn slugify(raw: &str, disallowed: &Regex, sep: char, max_len: usize) -> Opti
     }
 }
 
+/// Like `slugify`, but returns `None` when the resulting string contains no ASCII
+/// alphanumeric character (so punctuation-only inputs such as `"-"` or `"___"` count as empty).
+pub fn slugify_alnum(raw: &str, disallowed: &Regex, sep: char, max_len: usize) -> Option<String> {
+    let out = slugify(raw, disallowed, sep, max_len)?;
+    if out.chars().any(|c| c.is_ascii_alphanumeric()) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// Normalizes an arbitrary string into a lowercase service ID (`[a-z0-9-_]`),
 /// bounded to `max_len` characters and using `fallback` if empty.
 pub fn sanitize_service_id(raw: &str, max_len: usize, fallback: impl FnOnce() -> String) -> String {
-    slugify(&raw.to_lowercase(), &NON_SERVICE_ID_RE, '-', max_len).unwrap_or_else(fallback)
+    slugify_alnum(&raw.to_lowercase(), &NON_SERVICE_ID_RE, '-', max_len).unwrap_or_else(fallback)
+}
+
+/// Normalizes an arbitrary string into an optional lowercase service ID (`[a-z0-9-_]`).
+/// Returns `None` when no ASCII alphanumeric character remains (e.g. `""`, `"-"`, `"___"`).
+pub fn sanitize_service_id_opt(raw: &str, max_len: usize) -> Option<String> {
+    slugify_alnum(&raw.to_lowercase(), &NON_SERVICE_ID_RE, '-', max_len)
+}
+
+/// Computes a deterministic 8-hex-character SHA-256 suffix for `identity_key`.
+pub fn short_identity_hash(identity_key: &str) -> String {
+    let digest = Sha256::digest(identity_key.as_bytes());
+    hex::encode(&digest[..4])
+}
+
+/// Rules for allocating a collision-free stable identifier via [`allocate_stable_id`].
+pub struct StableIdSpec<'a, S> {
+    pub sep: char,
+    pub empty_prefix: &'a str,
+    pub max_len: usize,
+    pub sanitize: S,
+}
+
+fn join_id_with_suffix(
+    base: Option<&str>,
+    suffix: &str,
+    sep: char,
+    empty_prefix: &str,
+    max_len: usize,
+) -> String {
+    let max_base = max_len.saturating_sub(1 + suffix.len());
+    let prefix = base
+        .map(|b| {
+            let truncated: String = b.chars().take(max_base).collect();
+            truncated.trim_end_matches(sep).to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| empty_prefix.to_string());
+    format!("{prefix}{sep}{suffix}")
+}
+
+/// Allocates a stable, collision-free identifier shared by service definitions and log sources.
+///
+/// Rules:
+/// 1. Explicit `explicit_id` that sanitizes to a non-empty alphanumeric string is used directly.
+///    Punctuation-only values (e.g. `"-"`) count as omitted.
+/// 2. Else if an existing object with the same identity already has an ID (`existing_id`), reuse it.
+/// 3. Else walk candidates in order: `base` -> `base{sep}{hash8}` -> `base{sep}{hash8}{sep}2`, ...
+///    (substituting `empty_prefix` when `base` is empty) and pick the first unused one.
+pub fn allocate_stable_id<S, T>(
+    spec: &StableIdSpec<'_, S>,
+    explicit_id: Option<&str>,
+    name: &str,
+    identity_key: &str,
+    existing_id: Option<&str>,
+    is_taken: T,
+) -> String
+where
+    S: Fn(&str, usize) -> Option<String>,
+    T: Fn(&str) -> bool,
+{
+    if let Some(raw) = explicit_id {
+        if let Some(clean) = (spec.sanitize)(raw, spec.max_len) {
+            return clean;
+        }
+    }
+    if let Some(existing) = existing_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return existing.to_string();
+    }
+
+    let base = (spec.sanitize)(name, spec.max_len);
+    if let Some(b) = base.as_deref() {
+        if !is_taken(b) {
+            return b.to_string();
+        }
+    }
+
+    let short_hash = short_identity_hash(identity_key);
+    let suffixes = std::iter::once(short_hash.clone())
+        .chain((2u32..).map(|i| format!("{short_hash}{}{i}", spec.sep)));
+    for suffix in suffixes {
+        let candidate = join_id_with_suffix(
+            base.as_deref(),
+            &suffix,
+            spec.sep,
+            spec.empty_prefix,
+            spec.max_len,
+        );
+        if !is_taken(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
 }
 
 pub fn find_executable(candidates: &[&str]) -> Option<PathBuf> {

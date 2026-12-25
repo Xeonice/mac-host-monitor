@@ -1,8 +1,14 @@
 import React from 'react';
 import { useI18n } from '../../shared/i18n';
 import { copyToClipboard } from '../../shared/lib/clipboard';
-import { formatBytesGb, formatRate } from '../../shared/lib/format';
-import { countServiceStatuses } from '../../shared/lib/services';
+import {
+  EM_DASH,
+  formatBytesGb,
+  formatMetric,
+  formatMetricPair,
+  formatRate,
+} from '../../shared/lib/format';
+import { countServiceStatuses, formatServiceSummary } from '../../shared/lib/services';
 import type { OverviewPayload, TimeRange } from '../../shared/types';
 import { TimeRangeControl } from '../../shared/ui/TimeRangeControl';
 import { AreaChart } from './AreaChart';
@@ -13,6 +19,9 @@ interface PerfViewProps {
   onRangeChange: (r: TimeRange) => void;
   onGoServices: () => void;
   endpointHost?: string;
+  hostOffline?: boolean;
+  isMac?: boolean;
+  streamDisconnected?: boolean;
   onToast?: (msg: string) => void;
 }
 
@@ -22,13 +31,16 @@ export const PerfView: React.FC<PerfViewProps> = ({
   onRangeChange,
   onGoServices,
   endpointHost,
+  hostOffline = false,
+  isMac = true,
+  streamDisconnected = false,
   onToast,
 }) => {
   const { t, td } = useI18n();
   const p = t.perf;
 
-  const fmtUptime = (sec: number): string => {
-    if (!sec || sec <= 0) return '—';
+  const fmtUptime = (sec: number | null): string => {
+    if (sec == null || !Number.isFinite(sec) || sec <= 0) return EM_DASH;
     const d = Math.floor(sec / 86400);
     const h = Math.floor((sec % 86400) / 3600);
     const m = Math.floor((sec % 3600) / 60);
@@ -40,8 +52,8 @@ export const PerfView: React.FC<PerfViewProps> = ({
   const hist = data.history;
   const tsSeries = hist.map((x) => x.ts);
   const cpuSeries = hist.map((x) => x.cpu);
-  const memPressureSeries = hist.map((x) => x.memPressure ?? x.mem);
   const hasMemPressureHistory = hist.some((x) => x.memPressure != null);
+  const memPressureSeries = hist.map((x) => x.memPressure ?? null);
   const memUsedSeries = hist.map((x) => x.mem);
   const gpuSeries = hist.map((x) => x.gpu);
   const sysPowerSeries = hist.map((x) => x.sysPower);
@@ -54,12 +66,18 @@ export const PerfView: React.FC<PerfViewProps> = ({
   const netInSeries = hist.map((x) => x.netInMb);
   const netOutSeries = hist.map((x) => x.netOutMb);
 
+  const memTotal = data.memory.totalGb;
+  const memUsed = data.memory.usedGb;
   const b = data.memory.breakdown;
-  const totalRam = data.memory.totalGb || 64;
-  const appPct = b ? Math.min(100, (b.appGb / totalRam) * 100) : data.memory.pct * 0.65;
-  const wiredPct = b ? Math.min(100 - appPct, (b.wiredGb / totalRam) * 100) : data.memory.pct * 0.2;
-  const compPct = b ? Math.min(100 - appPct - wiredPct, (b.compressedGb / totalRam) * 100) : data.memory.pct * 0.15;
-  const cachePct = b ? Math.min(100 - appPct - wiredPct - compPct, (b.cachedGb / totalRam) * 100) : 0;
+  const hasValidMemTotal = memTotal != null && memTotal > 0;
+  const memUsedBarPct = hasValidMemTotal
+    ? Math.min(100, Math.max(0, data.memory.pct ?? (memUsed != null ? (memUsed / memTotal) * 100 : 0)))
+    : 0;
+  const appPct = hasValidMemTotal && b ? Math.min(100, (b.appGb / memTotal) * 100) : 0;
+  const wiredPct = hasValidMemTotal && b ? Math.min(100 - appPct, (b.wiredGb / memTotal) * 100) : 0;
+  const compPct = hasValidMemTotal && b ? Math.min(100 - appPct - wiredPct, (b.compressedGb / memTotal) * 100) : 0;
+  const cachePct =
+    hasValidMemTotal && b ? Math.min(100 - appPct - wiredPct - compPct, (b.cachedGb / memTotal) * 100) : 0;
 
   const pressurePct = data.memory.pressurePct;
   const pressureLabel =
@@ -86,17 +104,38 @@ export const PerfView: React.FC<PerfViewProps> = ({
       ? Math.round((fanRpm / fanMaxRpm) * 100)
       : null;
 
-  const { up: svcUp, warn: svcWarn, down: svcDown, total: svcTotal } = countServiceStatuses(data.services);
-  const avgUptime = svcTotal
-    ? (data.services.reduce((a, s) => a + s.uptime24h, 0) / svcTotal).toFixed(2)
-    : '100.00';
+  const { warn: svcWarn, down: svcDown, total: svcTotal } = countServiceStatuses(data.services);
+  const knownUptimes = data.services
+    .map((s) => s.uptime24h)
+    .filter((v): v is number => v != null && Number.isFinite(v));
+  const avgUptime =
+    knownUptimes.length > 0
+      ? (knownUptimes.reduce((a, v) => a + v, 0) / knownUptimes.length).toFixed(2)
+      : null;
 
   const coreTiersSummary = (() => {
     const sCount = data.cpu.cores.filter((c) => c.tier === 'S').length;
     const pCount = data.cpu.cores.filter((c) => c.tier === 'P').length;
     if (sCount && pCount) return `${sCount} S-Core + ${pCount} P-Core`;
-    return p.coresUnit(data.host.meta.coreCount || data.cpu.cores.length);
+    const coreCount = data.host.meta.coreCount || data.cpu.cores.length;
+    return coreCount > 0 ? p.coresUnit(coreCount) : '';
   })();
+
+  const hostMetaLine = [
+    data.host.meta.chip
+      ? coreTiersSummary
+        ? `${data.host.meta.chip} (${coreTiersSummary})`
+        : data.host.meta.chip
+      : coreTiersSummary || null,
+    memTotal != null ? `${memTotal} GB ${isMac ? p.unifiedMemory : p.memory}` : null,
+    data.host.meta.osVersion || null,
+    `${p.uptimePrefix} ${fmtUptime(data.host.uptimeSec)}`,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  const diskUsed = data.disk.usedGb;
+  const diskTotal = data.disk.totalGb;
 
   return (
     <div>
@@ -104,10 +143,7 @@ export const PerfView: React.FC<PerfViewProps> = ({
         <div className="perf-title-block">
           <div className="page-title">{p.title}</div>
           <div className="page-sub tnum perf-meta-line">
-            <span>
-              {data.host.meta.chip} ({coreTiersSummary}) · {data.memory.totalGb} GB {p.unifiedMemory} · {data.host.meta.osVersion} ·{' '}
-              {p.uptimePrefix} {fmtUptime(data.host.uptimeSec)}
-            </span>
+            <span>{hostMetaLine}</span>
             {(data.host.meta.tailscaleIp || data.host.meta.lanIp || endpointHost) && (
               <button
                 type="button"
@@ -121,16 +157,28 @@ export const PerfView: React.FC<PerfViewProps> = ({
                   });
                 }}
               >
-                <span className="sdot up" />
+                <span className={`sdot ${hostOffline ? 'off' : 'up'}`} />
                 <span>{data.host.meta.tailscaleIp || data.host.meta.lanIp || endpointHost}</span>
               </button>
             )}
           </div>
         </div>
         <div className="perf-controls">
-          <span style={{ fontSize: 11.5, color: 'var(--w-text-2)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-            <span className="sdot up" />
-            {p.live2s}
+          <span
+            style={{
+              fontSize: 11.5,
+              color: hostOffline
+                ? 'var(--w-text-3)'
+                : streamDisconnected
+                  ? 'var(--w-orange)'
+                  : 'var(--w-text-2)',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+            }}
+          >
+            <span className={`sdot ${hostOffline ? 'off' : streamDisconnected ? 'warn' : 'up'}`} />
+            {hostOffline ? p.hostOffline : streamDisconnected ? p.streamReconnecting : p.live2s}
           </span>
           <TimeRangeControl value={range} onChange={onRangeChange} />
         </div>
@@ -143,19 +191,27 @@ export const PerfView: React.FC<PerfViewProps> = ({
             <div>
               <div className="card-kicker">{p.cpuKicker}</div>
               <div className="big-val tnum">
-                {data.cpu.pct.toFixed(1)}
-                <span>%</span>
+                {data.cpu.pct != null ? (
+                  <>
+                    {data.cpu.pct.toFixed(1)}
+                    <span>%</span>
+                  </>
+                ) : (
+                  EM_DASH
+                )}
               </div>
             </div>
             <div className="top-right-stat tnum">
               <div>
-                {p.cpuUser} <strong>{data.cpu.breakdown.user.toFixed(1)}%</strong> · {p.cpuSystem}{' '}
-                <strong>{data.cpu.breakdown.system.toFixed(1)}%</strong>
+                {p.cpuUser} <strong>{formatMetric(data.cpu.breakdown?.user, 1, '%')}</strong> · {p.cpuSystem}{' '}
+                <strong>{formatMetric(data.cpu.breakdown?.system, 1, '%')}</strong>
               </div>
-              {data.cpu.sFreqMhz > 0 && (
+              {data.cpu.sFreqMhz != null && data.cpu.sFreqMhz > 0 && (
                 <div>
-                  {p.sCore} <strong>{(data.cpu.sFreqMhz / 1000).toFixed(2)} GHz</strong> · {p.pCore}{' '}
-                  <strong>{(data.cpu.pFreqMhz / 1000).toFixed(2)} GHz</strong>
+                  {p.sCore} <strong>{formatMetric(data.cpu.sFreqMhz / 1000, 2, ' GHz')}</strong> · {p.pCore}{' '}
+                  <strong>
+                    {formatMetric(data.cpu.pFreqMhz != null ? data.cpu.pFreqMhz / 1000 : null, 2, ' GHz')}
+                  </strong>
                 </div>
               )}
             </div>
@@ -193,20 +249,20 @@ export const PerfView: React.FC<PerfViewProps> = ({
             <div className="kv-item">
               <span className="kv-k">{p.loadAvg}</span>
               <span className="kv-v">
-                {data.cpu.loadAvg.map((v) => Number(v || 0).toFixed(2)).join(' / ')}
+                {data.cpu.loadAvg ? data.cpu.loadAvg.map((v) => v.toFixed(2)).join(' / ') : EM_DASH}
               </span>
             </div>
             <div className="kv-item">
               <span className="kv-k">{p.cpuPower}</span>
-              <span className="kv-v">{data.cpu.powerW.toFixed(2)} W</span>
+              <span className="kv-v">{formatMetric(data.cpu.powerW, 2, ' W')}</span>
             </div>
             <div className="kv-item">
               <span className="kv-k">{p.activeRatio}</span>
-              <span className="kv-v">{data.cpu.activeRatioPct.toFixed(1)}%</span>
+              <span className="kv-v">{formatMetric(data.cpu.activeRatioPct, 1, '%')}</span>
             </div>
             <div className="kv-item">
               <span className="kv-k">{p.idlePct}</span>
-              <span className="kv-v">{data.cpu.breakdown.idle.toFixed(1)}%</span>
+              <span className="kv-v">{formatMetric(data.cpu.breakdown?.idle, 1, '%')}</span>
             </div>
           </div>
         </div>
@@ -214,10 +270,21 @@ export const PerfView: React.FC<PerfViewProps> = ({
         <div className="card">
           <div className="card-top">
             <div>
-              <div className="card-kicker">{p.memKicker}</div>
+              <div className="card-kicker">{isMac ? p.memKicker : p.memKickerGeneric}</div>
               <div className="big-val tnum">
-                {data.memory.usedGb.toFixed(1)}
-                <span>/ {data.memory.totalGb.toFixed(0)} GB</span>
+                {memUsed != null && memTotal != null ? (
+                  <>
+                    {memUsed.toFixed(1)}
+                    <span>/ {memTotal.toFixed(0)} GB</span>
+                  </>
+                ) : memUsed != null ? (
+                  <>
+                    {memUsed.toFixed(1)}
+                    <span>GB</span>
+                  </>
+                ) : (
+                  EM_DASH
+                )}
               </div>
             </div>
             <div className="top-right-stat tnum">
@@ -228,29 +295,36 @@ export const PerfView: React.FC<PerfViewProps> = ({
                     {pressurePct}% ({pressureLabel})
                   </strong>
                 ) : (
-                  <strong>—</strong>
+                  <strong>{EM_DASH}</strong>
                 )}
               </div>
               <div>
-                Swap <strong>{data.memory.swapUsedGb.toFixed(2)} / {data.memory.swapTotalGb.toFixed(2)} GB</strong>
+                Swap <strong>{formatMetricPair(data.memory.swapUsedGb, data.memory.swapTotalGb, 2, ' GB')}</strong>
               </div>
             </div>
           </div>
 
-          <div className="seg-bar" title={p.memBarTitle}>
-            <span style={{ width: `${appPct}%`, background: 'var(--w-blue)' }} />
-            <span style={{ width: `${wiredPct}%`, background: 'var(--w-graphite)' }} />
-            <span style={{ width: `${compPct}%`, background: 'var(--w-slate)', opacity: 0.65 }} />
-            <span style={{ width: `${cachePct}%`, background: 'var(--w-track)' }} />
-          </div>
-          {b && (
-            <div className="seg-legend tnum">
-              <span className="leg"><i style={{ background: 'var(--w-blue)' }} />{p.memApp} {b.appGb.toFixed(1)} GB</span>
-              <span className="leg"><i style={{ background: 'var(--w-graphite)' }} />{p.memWired} {b.wiredGb.toFixed(1)} GB</span>
-              <span className="leg"><i style={{ background: 'var(--w-slate)', opacity: 0.65 }} />{p.memCompressed} {b.compressedGb.toFixed(1)} GB</span>
-              <span className="leg"><i style={{ background: 'var(--w-text-3)', opacity: 0.35 }} />{p.memCached} {b.cachedGb.toFixed(1)} GB</span>
-            </div>
-          )}
+          {hasValidMemTotal &&
+            (b ? (
+              <>
+                <div className="seg-bar" title={p.memBarTitle}>
+                  <span style={{ width: `${appPct}%`, background: 'var(--w-blue)' }} />
+                  <span style={{ width: `${wiredPct}%`, background: 'var(--w-graphite)' }} />
+                  <span style={{ width: `${compPct}%`, background: 'var(--w-slate)', opacity: 0.65 }} />
+                  <span style={{ width: `${cachePct}%`, background: 'var(--w-track)' }} />
+                </div>
+                <div className="seg-legend tnum">
+                  <span className="leg"><i style={{ background: 'var(--w-blue)' }} />{p.memApp} {b.appGb.toFixed(1)} GB</span>
+                  <span className="leg"><i style={{ background: 'var(--w-graphite)' }} />{p.memWired} {b.wiredGb.toFixed(1)} GB</span>
+                  <span className="leg"><i style={{ background: 'var(--w-slate)', opacity: 0.65 }} />{p.memCompressed} {b.compressedGb.toFixed(1)} GB</span>
+                  <span className="leg"><i style={{ background: 'var(--w-text-3)', opacity: 0.35 }} />{p.memCached} {b.cachedGb.toFixed(1)} GB</span>
+                </div>
+              </>
+            ) : (
+              <div className="seg-bar">
+                <span style={{ width: `${memUsedBarPct}%`, background: 'var(--w-blue)' }} />
+              </div>
+            ))}
 
           <AreaChart
             id="mem"
@@ -280,15 +354,19 @@ export const PerfView: React.FC<PerfViewProps> = ({
           <div className="kv-strip c3 tnum">
             <div className="kv-item">
               <span className="kv-k">{p.memUsedPct}</span>
-              <span className="kv-v">{data.memory.pct.toFixed(1)}%</span>
+              <span className="kv-v">{formatMetric(data.memory.pct, 1, '%')}</span>
             </div>
             <div className="kv-item">
               <span className="kv-k">{p.memAvail}</span>
-              <span className="kv-v">{Math.max(0, data.memory.totalGb - data.memory.usedGb).toFixed(1)} GB</span>
+              <span className="kv-v">
+                {memTotal != null && memUsed != null
+                  ? formatMetric(Math.max(0, memTotal - memUsed), 1, ' GB')
+                  : EM_DASH}
+              </span>
             </div>
             <div className="kv-item">
               <span className="kv-k">{p.memPower}</span>
-              <span className="kv-v">{data.memory.powerW.toFixed(2)} W</span>
+              <span className="kv-v">{formatMetric(data.memory.powerW, 2, ' W')}</span>
             </div>
           </div>
         </div>
@@ -299,15 +377,23 @@ export const PerfView: React.FC<PerfViewProps> = ({
         <div className="card">
           <div className="card-top">
             <div>
-              <div className="card-kicker">{p.gpuAndPower(data.gpu.name)}</div>
+              <div className="card-kicker">{p.gpuAndPower(data.gpu.name || 'GPU')}</div>
               <div className="big-val tnum">
-                {data.gpu.pct.toFixed(1)}
-                <span>% {data.gpu.freqMhz > 0 ? `· ${data.gpu.freqMhz} MHz` : ''}</span>
+                {data.gpu.pct != null ? (
+                  <>
+                    {data.gpu.pct.toFixed(1)}
+                    <span>
+                      %{data.gpu.freqMhz != null && data.gpu.freqMhz > 0 ? ` · ${data.gpu.freqMhz} MHz` : ''}
+                    </span>
+                  </>
+                ) : (
+                  EM_DASH
+                )}
               </div>
             </div>
             <div className="top-right-stat tnum">
-              <div>{p.sysPower} <strong>{data.power.sysW.toFixed(1)} W</strong></div>
-              <div>{p.vramActive} <strong>{data.gpu.memUsedGb.toFixed(1)} / {data.gpu.memAllocGb.toFixed(1)} GB</strong></div>
+              <div>{p.sysPower} <strong>{formatMetric(data.power.sysW, 1, ' W')}</strong></div>
+              <div>{p.vramActive} <strong>{formatMetricPair(data.gpu.memUsedGb, data.gpu.memAllocGb, 1, ' GB')}</strong></div>
             </div>
           </div>
           <AreaChart
@@ -332,12 +418,12 @@ export const PerfView: React.FC<PerfViewProps> = ({
             ]}
           />
           <div className="pwr-list tnum">
-            <div className="pwr-row"><span>{p.socPower}</span><b>{data.power.chipW.toFixed(2)} W</b></div>
-            <div className="pwr-row"><span>{p.dcInPower}</span><b>{data.power.dcInW.toFixed(2)} W</b></div>
-            <div className="pwr-row"><span>{p.cpuPower}</span><b>{data.power.cpuW.toFixed(2)} W</b></div>
-            <div className="pwr-row"><span>{p.gpuPower}</span><b>{data.power.gpuW.toFixed(2)} W</b></div>
-            <div className="pwr-row"><span>{p.anePower}</span><b>{data.power.aneW.toFixed(2)} W</b></div>
-            <div className="pwr-row"><span>{p.ramDcsPower}</span><b>{data.power.ramDcsW.toFixed(2)} W</b></div>
+            <div className="pwr-row"><span>{p.socPower}</span><b>{formatMetric(data.power.chipW, 2, ' W')}</b></div>
+            <div className="pwr-row"><span>{p.dcInPower}</span><b>{formatMetric(data.power.dcInW, 2, ' W')}</b></div>
+            <div className="pwr-row"><span>{p.cpuPower}</span><b>{formatMetric(data.power.cpuW, 2, ' W')}</b></div>
+            <div className="pwr-row"><span>{p.gpuPower}</span><b>{formatMetric(data.power.gpuW, 2, ' W')}</b></div>
+            <div className="pwr-row"><span>{p.anePower}</span><b>{formatMetric(data.power.aneW, 2, ' W')}</b></div>
+            <div className="pwr-row"><span>{p.ramDcsPower}</span><b>{formatMetric(data.power.ramDcsW, 2, ' W')}</b></div>
           </div>
         </div>
 
@@ -346,17 +432,28 @@ export const PerfView: React.FC<PerfViewProps> = ({
             <div>
               <div className="card-kicker">{p.thermalKicker(data.thermal.sensors.length)}</div>
               <div className="big-val tnum">
-                {(data.thermal.gpuAvg || data.thermal.maxTemp).toFixed(1)}
-                <span>°C GPU</span>
+                {data.thermal.gpuAvg != null ? (
+                  <>
+                    {data.thermal.gpuAvg.toFixed(1)}
+                    <span>°C GPU</span>
+                  </>
+                ) : data.thermal.maxTemp != null ? (
+                  <>
+                    {data.thermal.maxTemp.toFixed(1)}
+                    <span>°C {p.peak}</span>
+                  </>
+                ) : (
+                  EM_DASH
+                )}
               </div>
             </div>
             <div className="top-right-stat tnum">
               <div>
-                {p.cpuAvg} <strong>{data.thermal.cpuAvg.toFixed(1)}°C</strong> · {p.peak}{' '}
-                <strong>{data.thermal.maxTemp.toFixed(1)}°C</strong>
+                {p.cpuAvg} <strong>{formatMetric(data.thermal.cpuAvg, 1, '°C')}</strong> · {p.peak}{' '}
+                <strong>{formatMetric(data.thermal.maxTemp, 1, '°C')}</strong>
               </div>
               <div>
-                {p.fan} fan0{' '}
+                {isMac ? `${p.fan} fan0 ` : `${p.fan} `}
                 {fanRpm != null ? (
                   <>
                     <strong>
@@ -365,7 +462,7 @@ export const PerfView: React.FC<PerfViewProps> = ({
                     {fanPct != null ? ` (${fanPct}%)` : ''}
                   </>
                 ) : (
-                  <strong>—</strong>
+                  <strong>{EM_DASH}</strong>
                 )}
               </div>
             </div>
@@ -397,27 +494,29 @@ export const PerfView: React.FC<PerfViewProps> = ({
               },
             ]}
           />
-          <div className="thermal-grid tnum">
-            {data.thermal.sensors.slice(0, 19).map((s) => (
-              <div key={s.rawName} className={`th-cell ${s.temp >= 78 ? 'hot' : ''}`} title={`${s.rawName}: ${s.temp}°C`}>
-                <span>{s.name}</span>
-                <b>{Math.round(s.temp)}°</b>
+          {(data.thermal.sensors.length > 0 || fanRpm != null) && (
+            <div className="thermal-grid tnum">
+              {data.thermal.sensors.slice(0, 19).map((s) => (
+                <div key={s.rawName} className={`th-cell ${s.temp >= 78 ? 'hot' : ''}`} title={`${s.rawName}: ${s.temp}°C`}>
+                  <span>{s.name}</span>
+                  <b>{Math.round(s.temp)}°</b>
+                </div>
+              ))}
+              <div
+                className="th-cell"
+                title={
+                  fanRpm != null
+                    ? fanMaxRpm != null
+                      ? `${isMac ? 'fan0' : p.fan}: ${fanRpm} / ${fanMaxRpm} RPM`
+                      : `${isMac ? 'fan0' : p.fan}: ${fanRpm} RPM`
+                    : `${isMac ? 'fan0' : p.fan}: ${EM_DASH}`
+                }
+              >
+                <span>Fan</span>
+                <b>{fanRpm ?? EM_DASH}</b>
               </div>
-            ))}
-            <div
-              className="th-cell"
-              title={
-                fanRpm != null
-                  ? fanMaxRpm != null
-                    ? `fan0: ${fanRpm} / ${fanMaxRpm} RPM`
-                    : `fan0: ${fanRpm} RPM`
-                  : 'fan0: —'
-              }
-            >
-              <span>Fan</span>
-              <b>{fanRpm ?? '—'}</b>
             </div>
-          </div>
+          )}
         </div>
       </div>
 
@@ -426,21 +525,35 @@ export const PerfView: React.FC<PerfViewProps> = ({
         <div className="card">
           <div className="card-top">
             <div>
-              <div className="card-kicker">{p.diskKicker}</div>
+              <div className="card-kicker">{isMac ? p.diskKicker : p.diskKickerGeneric}</div>
               <div className="big-val tnum">
-                {data.disk.usedGb.toFixed(1)}
-                <span>/ {data.disk.totalGb.toFixed(1)} GB</span>
+                {diskUsed != null && diskTotal != null ? (
+                  <>
+                    {diskUsed.toFixed(1)}
+                    <span>/ {diskTotal.toFixed(1)} GB</span>
+                  </>
+                ) : diskUsed != null ? (
+                  <>
+                    {diskUsed.toFixed(1)}
+                    <span>GB</span>
+                  </>
+                ) : (
+                  EM_DASH
+                )}
               </div>
             </div>
             <div className="top-right-stat tnum">
               <div>
-                {p.read} <strong>{formatRate(data.disk.readMb)}</strong> · {p.write} <strong>{formatRate(data.disk.writeMb)}</strong>
+                {p.read} <strong>{formatRate(data.disk.readMb)}</strong> · {p.write}{' '}
+                <strong>{formatRate(data.disk.writeMb)}</strong>
               </div>
             </div>
           </div>
-          <div className="seg-bar">
-            <span style={{ width: `${Math.min(100, data.disk.pct)}%`, background: 'var(--w-blue)' }} />
-          </div>
+          {data.disk.pct != null && (
+            <div className="seg-bar">
+              <span style={{ width: `${Math.min(100, data.disk.pct)}%`, background: 'var(--w-blue)' }} />
+            </div>
+          )}
           <AreaChart
             id="disk"
             label={p.totalThroughput}
@@ -469,12 +582,21 @@ export const PerfView: React.FC<PerfViewProps> = ({
             ]}
           />
           <div className="kv-strip c3 tnum">
-            <div className="kv-item"><span className="kv-k">{p.usedSpace}</span><span className="kv-v">{data.disk.pct.toFixed(1)}%</span></div>
+            <div className="kv-item">
+              <span className="kv-k">{p.usedSpace}</span>
+              <span className="kv-v">{formatMetric(data.disk.pct, 1, '%')}</span>
+            </div>
             {typeof data.disk.totalReadTb === 'number' && data.disk.totalReadTb > 0 && (
-              <div className="kv-item"><span className="kv-k">{p.totalRead}</span><span className="kv-v">{data.disk.totalReadTb.toFixed(2)} TB</span></div>
+              <div className="kv-item">
+                <span className="kv-k">{p.totalRead}</span>
+                <span className="kv-v">{data.disk.totalReadTb.toFixed(2)} TB</span>
+              </div>
             )}
             {typeof data.disk.totalWriteTb === 'number' && data.disk.totalWriteTb > 0 && (
-              <div className="kv-item"><span className="kv-k">{p.totalWrite}</span><span className="kv-v">{data.disk.totalWriteTb.toFixed(2)} TB</span></div>
+              <div className="kv-item">
+                <span className="kv-k">{p.totalWrite}</span>
+                <span className="kv-v">{data.disk.totalWriteTb.toFixed(2)} TB</span>
+              </div>
             )}
           </div>
         </div>
@@ -484,13 +606,22 @@ export const PerfView: React.FC<PerfViewProps> = ({
             <div>
               <div className="card-kicker">{p.netKicker}</div>
               <div className="big-val tnum">
-                {formatRate(data.network.inMb)}
-                <span>{p.downlink}</span>
+                {data.network.inMb != null ? (
+                  <>
+                    {formatRate(data.network.inMb)}
+                    <span>{p.downlink}</span>
+                  </>
+                ) : (
+                  EM_DASH
+                )}
               </div>
             </div>
             <div className="top-right-stat tnum">
               <div>{p.uplink} <strong>{formatRate(data.network.outMb)}</strong></div>
-              <div>Tailscale IP <strong>{data.host.meta.tailscaleIp || data.host.meta.lanIp}</strong></div>
+              <div>
+                {data.host.meta.tailscaleIp ? 'Tailscale IP' : p.lanIp}{' '}
+                <strong>{data.host.meta.tailscaleIp || data.host.meta.lanIp || EM_DASH}</strong>
+              </div>
             </div>
           </div>
           <AreaChart
@@ -533,12 +664,12 @@ export const PerfView: React.FC<PerfViewProps> = ({
         <div className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <span className={`sdot ${svcDown ? 'down' : svcWarn ? 'warn' : 'up'}`} />
+              <span className={`sdot ${hostOffline ? 'off' : svcDown ? 'down' : svcWarn ? 'warn' : 'up'}`} />
               <strong style={{ fontSize: 13 }}>
-                {svcDown || svcWarn ? p.svcSummary(svcUp, svcWarn, svcDown) : p.svcAllUp(svcTotal)}
+                {formatServiceSummary(data.services, t.services, hostOffline)}
               </strong>
               <span className="tnum" style={{ fontSize: 12, color: 'var(--w-text-2)' }}>
-                · {p.uptime24h(avgUptime)}
+                · {avgUptime != null ? p.uptime24h(avgUptime) : EM_DASH}
               </span>
             </div>
             <button className="btn link" onClick={onGoServices}>{p.viewAllServices}</button>

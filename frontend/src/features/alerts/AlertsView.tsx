@@ -1,8 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { api, errorText } from '../../shared/api';
+import { useAsyncResource } from '../../shared/hooks/useAsyncResource';
 import { useI18n } from '../../shared/i18n';
 import { formatLocalTime } from '../../shared/lib/format';
 import type { AlertsPayload } from '../../shared/types';
+import { AsyncState, StaleNotice } from '../../shared/ui/AsyncState';
 
 interface AlertsViewProps {
   onToast: (msg: string) => void;
@@ -11,22 +13,16 @@ interface AlertsViewProps {
 export const AlertsView: React.FC<AlertsViewProps> = ({ onToast }) => {
   const { t, td } = useI18n();
   const av = t.alerts;
-  const [data, setData] = useState<AlertsPayload | null>(null);
+  const { data, loading, error, lastLoadedAt, reload } = useAsyncResource<AlertsPayload>(
+    () => api.getAlerts(),
+    [],
+  );
   const [sending, setSending] = useState<string | null>(null);
-
-  const load = async () => {
-    const res = await api.getAlerts();
-    setData(res);
-  };
-
-  useEffect(() => {
-    void load();
-  }, []);
 
   const toggleRule = async (id: string, curEnabled: number) => {
     try {
       await api.updateRule(id, { enabled: curEnabled === 0 });
-      await load();
+      await reload();
       onToast(av.toastRuleUpdated);
     } catch (err) {
       onToast(errorText(err));
@@ -38,7 +34,7 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ onToast }) => {
     try {
       const res = await api.sendTestAlert(mode);
       onToast(res.delivered ? av.toastDelivered(res.channel) : av.toastFailed);
-      await load();
+      await reload();
     } catch (err) {
       onToast(errorText(err));
     } finally {
@@ -47,7 +43,15 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ onToast }) => {
   };
 
   if (!data) {
-    return <div className="card" style={{ padding: 28, textAlign: 'center', color: 'var(--w-text-3)' }}>{av.loading}</div>;
+    return (
+      <AsyncState
+        card
+        loading={loading}
+        error={error}
+        loadingText={av.loading}
+        onRetry={() => void reload()}
+      />
+    );
   }
 
   return (
@@ -58,6 +62,10 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ onToast }) => {
           <div className="page-sub">{av.sub}</div>
         </div>
       </div>
+
+      {error && (
+        <StaleNotice error={error} lastLoadedAt={lastLoadedAt} onRetry={() => void reload()} />
+      )}
 
       <div className="bento-2">
         <div className="card">
@@ -72,7 +80,15 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ onToast }) => {
           </div>
           <div style={{ fontSize: 12, color: 'var(--w-text-2)', marginBottom: 12 }}>
             {av.webhookDescPrefix}
-            <span className="mono">{data.channels.hermes.endpoint}</span>
+            {data.channels.hermes.configured ? (
+              <span className="mono">{data.channels.hermes.endpoint}</span>
+            ) : (
+              <>
+                {av.webhookUnconfiguredPrefix}
+                <span className="mono">~/.config/macmini-monitor/alerts.env</span>
+                {av.webhookUnconfiguredSuffix}
+              </>
+            )}
             {av.webhookDescSuffix}
           </div>
           <button
@@ -123,13 +139,15 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ onToast }) => {
           <div className="tbl-body inline-body tnum">
             {data.rules.map((r) => (
               <div className="tbl-row tbl-grid-rules" key={r.id}>
-                <div className="tbl-cell ellip">
+                <div className="tbl-cell tbl-cell-wrap">
                   <strong>{td(r.name)}</strong>
                 </div>
-                <div className="tbl-cell" style={{ color: 'var(--w-text-2)' }}>
-                  {r.kind === 'service' || r.kind === 'hermes'
-                    ? av.consecutiveFails(r.threshold)
-                    : `> ${r.threshold}${r.kind === 'temperature' ? '°C' : '%'} · ${r.duration_mins}m`}
+                <div className="tbl-cell" style={{ color: 'var(--w-text-2)', whiteSpace: 'nowrap' }}>
+                  {r.kind === 'node'
+                    ? av.nodeOfflineMins(r.duration_mins)
+                    : r.kind === 'service' || r.kind === 'hermes'
+                      ? av.consecutiveFails(r.threshold)
+                      : `> ${r.threshold}${r.kind === 'temperature' ? '°C' : '%'} · ${r.duration_mins}m`}
                 </div>
                 <div className="tbl-cell">
                   <span className={`pill-tag ${r.channel === 'telegram_direct' ? 'warn' : ''}`}>
@@ -151,9 +169,7 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ onToast }) => {
         <div className="card inline-tbl-card">
           <div className="card-kicker" style={{ padding: '12px 14px 8px' }}>{av.eventsTitle}</div>
           {data.events.length === 0 ? (
-            <div style={{ padding: 24, textAlign: 'center', color: 'var(--w-text-3)', fontSize: 12 }}>
-              {av.eventsEmpty}
-            </div>
+            <AsyncState empty emptyText={av.eventsEmpty} />
           ) : (
             <>
               <div className="tbl-head tbl-grid-events">
@@ -162,25 +178,44 @@ export const AlertsView: React.FC<AlertsViewProps> = ({ onToast }) => {
                 <div className="tbl-hcell right">{av.colChannel}</div>
               </div>
               <div className="tbl-body inline-body tnum">
-                {data.events.map((ev) => (
-                  <div className="tbl-row tbl-grid-events" key={ev.id}>
-                    <div className="tbl-cell" style={{ color: 'var(--w-text-3)', whiteSpace: 'nowrap' }}>
-                      {formatLocalTime(ev.ts, t.langTag)}
+                {data.events.map((ev) => {
+                  const isSuppressed = ev.delivered === 0 && ev.channel_used === 'suppressed';
+                  const isUndelivered = ev.delivered === 0 && !isSuppressed;
+                  const sevCls =
+                    ev.severity === 'alert'
+                      ? 'down'
+                      : ev.severity === 'warn'
+                        ? 'warn'
+                        : ev.severity === 'resolved'
+                          ? 'up'
+                          : '';
+                  return (
+                    <div className="tbl-row tbl-grid-events" key={ev.id}>
+                      <div className="tbl-cell" style={{ color: 'var(--w-text-3)', whiteSpace: 'nowrap' }}>
+                        {formatLocalTime(ev.ts, t.langTag)}
+                      </div>
+                      <div className="tbl-cell tbl-cell-wrap">
+                        <strong>{td(ev.title)}</strong>
+                        {isSuppressed && <div className="ev-sub">{av.suppressedHint}</div>}
+                      </div>
+                      <div className="tbl-cell right">
+                        {isSuppressed ? (
+                          <span className="pill-tag" title={av.suppressedHint}>
+                            {av.statusSuppressed}
+                          </span>
+                        ) : isUndelivered ? (
+                          <span className="pill-tag down" title={ev.channel_used || undefined}>
+                            {av.statusUndelivered}
+                          </span>
+                        ) : (
+                          <span className={`pill-tag ${sevCls}`} title={ev.channel_used}>
+                            {ev.channel_used}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <div className="tbl-cell ellip" title={td(ev.title)}>
-                      <strong>{td(ev.title)}</strong>
-                    </div>
-                    <div className="tbl-cell right">
-                      <span
-                        className={`pill-tag ${
-                          ev.severity === 'alert' ? 'down' : ev.severity === 'warn' ? 'warn' : ev.severity === 'resolved' ? 'up' : ''
-                        }`}
-                      >
-                        {ev.channel_used}
-                      </span>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </>
           )}

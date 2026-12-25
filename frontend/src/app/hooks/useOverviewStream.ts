@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useRef } from 'react';
 import { api, apiUrl } from '../../shared/api';
+import { useAsyncResource } from '../../shared/hooks/useAsyncResource';
+import { useEventSource } from '../../shared/hooks/useEventSource';
 import type {
   NodesStreamPayload,
   OverviewPayload,
@@ -7,6 +9,8 @@ import type {
   TimeRange,
   VersionStreamPayload,
 } from '../../shared/types';
+
+const EMPTY_SERVICES: ServiceStatus[] = [];
 
 interface UseOverviewStreamParams {
   selectedHost: string;
@@ -21,59 +25,79 @@ export function useOverviewStream({
   onVersionEvent,
   onNodesEvent,
 }: UseOverviewStreamParams) {
-  const [overview, setOverview] = useState<OverviewPayload | null>(null);
-  const [services, setServices] = useState<ServiceStatus[]>([]);
-  const [checkedAt, setCheckedAt] = useState(0);
-
   const onVersionEventRef = useRef(onVersionEvent);
   onVersionEventRef.current = onVersionEvent;
   const onNodesEventRef = useRef(onNodesEvent);
   onNodesEventRef.current = onNodesEvent;
 
-  // Live SSE stream for overview metrics + real-time version / backend-upgrade push
-  useEffect(() => {
-    if (!selectedHost) return;
-    void api.getOverview(selectedHost, range).then((ov) => {
-      setOverview(ov);
-      setServices(ov.services);
-    });
-    const es = new EventSource(apiUrl('/api/stream', { host: selectedHost, range }));
-    es.addEventListener('overview', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data) as OverviewPayload;
-        setOverview(parsed);
-        setServices(parsed.services);
-        if (parsed.services.length) {
-          setCheckedAt(parsed.services[0].checkedAt || Date.now());
+  const {
+    data: overview,
+    loading,
+    error,
+    lastLoadedAt,
+    reload,
+    setData,
+  } = useAsyncResource<OverviewPayload>(
+    () => api.getOverview(selectedHost, range),
+    [selectedHost, range],
+    { enabled: Boolean(selectedHost), resetKey: selectedHost },
+  );
+
+  const streamUrl = selectedHost ? apiUrl('/api/stream', { host: selectedHost, range }) : null;
+
+  const { reconnecting: streamReconnecting } = useEventSource(streamUrl, {
+    enabled: Boolean(selectedHost),
+    events: {
+      overview: (raw) => {
+        try {
+          const parsed = JSON.parse(raw) as OverviewPayload;
+          setData(parsed, { clearError: true });
+        } catch {
+          // ignore parse error
         }
-      } catch {
-        // ignore parse error
-      }
-    });
-    es.addEventListener('version', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data) as VersionStreamPayload;
-        onVersionEventRef.current(parsed);
-      } catch {
-        // ignore parse error
-      }
-    });
-    es.addEventListener('nodes', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data) as NodesStreamPayload;
-        onNodesEventRef.current(parsed);
-      } catch {
-        // ignore parse error
-      }
-    });
-    return () => es.close();
-  }, [selectedHost, range]);
+      },
+      version: (raw) => {
+        try {
+          const parsed = JSON.parse(raw) as VersionStreamPayload;
+          onVersionEventRef.current(parsed);
+        } catch {
+          // ignore parse error
+        }
+      },
+      nodes: (raw) => {
+        try {
+          const parsed = JSON.parse(raw) as NodesStreamPayload;
+          onNodesEventRef.current(parsed);
+        } catch {
+          // ignore parse error
+        }
+      },
+    },
+  });
+
+  const setServices = useCallback(
+    (items: ServiceStatus[]) => {
+      setData((prev) => (prev ? { ...prev, services: items } : prev));
+    },
+    [setData],
+  );
+
+  const retry = useCallback(() => {
+    void reload();
+  }, [reload]);
+
+  const services = overview?.services ?? EMPTY_SERVICES;
+  const checkedAt = services[0]?.checkedAt || 0;
 
   return {
     overview,
     services,
-    setServices,
     checkedAt,
-    setCheckedAt,
+    lastLoadedAt,
+    loading,
+    error,
+    streamReconnecting,
+    setServices,
+    retry,
   };
 }

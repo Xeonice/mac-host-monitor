@@ -8,13 +8,15 @@ import { ServicesView } from '../features/services/ServicesView';
 import { UpdateModal } from '../features/update/UpdateModal';
 import { useUpdateFlow } from '../features/update/useUpdateFlow';
 import { useI18n } from '../shared/i18n';
+import { isHostOnline, isMacHost } from '../shared/lib/host';
 import type { TimeRange } from '../shared/types';
+import { AsyncState, OfflineHostNotice, StaleNotice } from '../shared/ui/AsyncState';
 import { useHosts } from './hooks/useHosts';
 import { useOverviewStream } from './hooks/useOverviewStream';
 import { useServiceDetails } from './hooks/useServiceDetails';
 import { useTheme } from './hooks/useTheme';
 import { useToast } from './hooks/useToast';
-import { getEndpointHost, resolveHostItems } from './hostDisplay';
+import { getEndpointHost } from './hostDisplay';
 import { MobileSheet } from './MobileSheet';
 import { MobileTabBar } from './MobileTabBar';
 import { MobileTopBar } from './MobileTopBar';
@@ -24,9 +26,10 @@ import { Sidebar } from './Sidebar';
 export const App: React.FC = () => {
   const { t } = useI18n();
   const { dark, setDark, toggleDark } = useTheme();
-  const { toast, showToast } = useToast();
+  const { toast, showToast, dismissToast } = useToast();
   const {
     hosts,
+    hostList,
     selectedHost,
     setSelectedHost,
     latestPairedNotice,
@@ -45,7 +48,17 @@ export const App: React.FC = () => {
   const mainRef = useRef<HTMLElement | null>(null);
 
   const update = useUpdateFlow({ onToast: showToast });
-  const { overview, services, setServices, checkedAt, setCheckedAt } = useOverviewStream({
+  const {
+    overview,
+    services,
+    checkedAt: overviewCheckedAt,
+    lastLoadedAt: overviewLastLoadedAt,
+    loading: overviewLoading,
+    error: overviewError,
+    streamReconnecting,
+    setServices,
+    retry: retryOverview,
+  } = useOverviewStream({
     selectedHost,
     range,
     onVersionEvent: update.handleVersionStreamEvent,
@@ -55,15 +68,25 @@ export const App: React.FC = () => {
     svcRange,
     setSvcRange,
     displayedServices,
+    checkedAt: servicesCheckedAt,
+    hasLoadedServices,
+    intervalSeconds,
+    configIssues,
+    servicesLoading,
+    servicesError,
+    servicesLastLoadedAt,
     refreshingSvc,
     handleRefreshServices,
     handleServicesUpdated,
+    retryServices,
   } = useServiceDetails({
     tab,
     selectedHost,
+    overviewLoaded: overview !== null,
+    overviewLastLoadedAt,
+    overviewCheckedAt,
     services,
     setServices,
-    setCheckedAt,
     onToast: showToast,
   });
 
@@ -81,10 +104,18 @@ export const App: React.FC = () => {
     setTab('logs');
   };
 
-  const serviceBadge = getServiceBadge(services);
-  const hostItems = resolveHostItems(hosts, overview);
-  const activeHostObj = hostItems.find((h) => h.name === selectedHost) || hostItems[0];
+  const activeHostObj = hosts.find((h) => h.name === selectedHost) || hosts[0];
+  const activeHostOffline = Boolean(activeHostObj && !isHostOnline(activeHostObj));
+  const activeHostIsMac = isMacHost(activeHostObj);
+  const serviceBadge = getServiceBadge(services, activeHostOffline);
   const endpointHost = getEndpointHost(overview);
+  const needsHost = tab === 'perf' || tab === 'services' || tab === 'containers';
+  const updateStatus = {
+    versionInfo: update.versionInfo,
+    job: update.updateJob,
+    reconnecting: update.updateReconnecting,
+    isRunning: update.isUpdateRunning,
+  };
 
   return (
     <div className="app-layout">
@@ -99,17 +130,14 @@ export const App: React.FC = () => {
       />
 
       <Sidebar
-        hostItems={hostItems}
+        hostList={hostList}
         selectedHost={selectedHost}
         overview={overview}
         tab={tab}
         serviceBadge={serviceBadge}
         dark={dark}
         endpointHost={endpointHost}
-        versionInfo={update.versionInfo}
-        updateJob={update.updateJob}
-        updateReconnecting={update.updateReconnecting}
-        isUpdateRunning={update.isUpdateRunning}
+        updateStatus={updateStatus}
         onSelectHost={setSelectedHost}
         onSelectTab={handleSelectTab}
         onOpenNodeWizard={() => setShowNodeWizard(true)}
@@ -123,39 +151,81 @@ export const App: React.FC = () => {
 
       <main ref={mainRef} className={`main ${tab === 'containers' || tab === 'logs' ? 'locked' : ''}`}>
         <div className="main-inner">
-          {tab === 'perf' &&
-            (overview ? (
-              <PerfView
-                data={overview}
-                range={range}
-                onRangeChange={setRange}
-                onGoServices={() => setTab('services')}
-                endpointHost={endpointHost}
-                onToast={showToast}
-              />
-            ) : (
-              <div className="card" style={{ padding: 36, textAlign: 'center', color: 'var(--w-text-3)' }}>
-                {t.sidebar.connectingStream}
-              </div>
-            ))}
-
-          {tab === 'services' && (
-            <ServicesView
-              services={displayedServices}
-              hosts={hosts}
-              hostName={selectedHost}
-              range={svcRange}
-              onRangeChange={setSvcRange}
-              checkedAt={checkedAt}
-              refreshing={refreshingSvc}
-              onRefresh={() => void handleRefreshServices()}
-              onServicesUpdated={handleServicesUpdated}
-              onJumpLogs={jumpToLogs}
-              onToast={showToast}
+          {needsHost && !selectedHost ? (
+            <AsyncState
+              card
+              loading={hostList.loading}
+              error={hostList.error}
+              empty={!hostList.loading && !hostList.error}
+              loadingText={t.common.loadingHosts}
+              emptyText={t.common.noHosts}
+              onRetry={hostList.retry}
             />
-          )}
+          ) : (
+            <>
+              {needsHost && activeHostOffline && (
+                <OfflineHostNotice lastSeenAt={activeHostObj?.lastSeenAt} />
+              )}
 
-          {tab === 'containers' && <ContainersView host={selectedHost} onJumpLogs={jumpToLogs} />}
+              {tab === 'perf' &&
+                (overview ? (
+                  <>
+                    {overviewError && (
+                      <StaleNotice
+                        error={overviewError}
+                        lastLoadedAt={overviewLastLoadedAt}
+                        onRetry={retryOverview}
+                      />
+                    )}
+                    <PerfView
+                      data={overview}
+                      range={range}
+                      onRangeChange={setRange}
+                      onGoServices={() => setTab('services')}
+                      endpointHost={endpointHost}
+                      hostOffline={activeHostOffline}
+                      isMac={activeHostIsMac}
+                      streamDisconnected={Boolean(overviewError || streamReconnecting)}
+                      onToast={showToast}
+                    />
+                  </>
+                ) : (
+                  <AsyncState
+                    card
+                    loading={overviewLoading}
+                    error={overviewError}
+                    loadingText={t.sidebar.connectingStream}
+                    onRetry={retryOverview}
+                  />
+                ))}
+
+              {tab === 'services' && (
+                <ServicesView
+                  services={displayedServices}
+                  hasLoaded={hasLoadedServices}
+                  loading={servicesLoading}
+                  error={servicesError}
+                  lastLoadedAt={servicesLastLoadedAt}
+                  intervalSeconds={intervalSeconds}
+                  configIssues={configIssues}
+                  hosts={hosts}
+                  hostName={selectedHost}
+                  hostOffline={activeHostOffline}
+                  range={svcRange}
+                  onRangeChange={setSvcRange}
+                  checkedAt={servicesCheckedAt}
+                  refreshing={refreshingSvc}
+                  onRefresh={() => void handleRefreshServices()}
+                  onRetry={retryServices}
+                  onServicesUpdated={handleServicesUpdated}
+                  onJumpLogs={jumpToLogs}
+                  onToast={showToast}
+                />
+              )}
+
+              {tab === 'containers' && <ContainersView host={selectedHost} onJumpLogs={jumpToLogs} />}
+            </>
+          )}
 
           {tab === 'logs' && (
             <LogsView initialService={logTargetService} selectedHost={selectedHost} managedHosts={hosts} />
@@ -170,15 +240,12 @@ export const App: React.FC = () => {
       {mobileSheet && (
         <MobileSheet
           mode={mobileSheet}
-          hostItems={hostItems}
+          hostList={hostList}
           selectedHost={selectedHost}
           overview={overview}
           dark={dark}
           endpointHost={endpointHost}
-          versionInfo={update.versionInfo}
-          updateJob={update.updateJob}
-          updateReconnecting={update.updateReconnecting}
-          isUpdateRunning={update.isUpdateRunning}
+          updateStatus={updateStatus}
           onSelectHost={setSelectedHost}
           onSetDark={setDark}
           onOpenNodeWizard={() => setShowNodeWizard(true)}
@@ -244,7 +311,11 @@ export const App: React.FC = () => {
           </span>
         </div>
       )}
-      {toast && <div className="toast">{toast}</div>}
+      {toast && (
+        <div className="toast" role="status" aria-live="polite" onClick={dismissToast}>
+          {toast}
+        </div>
+      )}
     </div>
   );
 };

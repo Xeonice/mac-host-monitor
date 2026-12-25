@@ -1,15 +1,13 @@
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
-    http::{HeaderValue, Method, StatusCode},
+    http::StatusCode,
     middleware::{self, Next},
     response::{Redirect, Response},
     routing::{any, delete, get, patch, post},
     Router,
 };
-use tower_http::{
-    cors::{AllowOrigin, Any, CorsLayer},
-    services::ServeDir,
-};
+use std::sync::Arc;
+use tower_http::services::ServeDir;
 
 use mhm_core::fleet::hub_ipc::verify_hub_local_token;
 
@@ -19,6 +17,7 @@ use crate::gateway::{
     node_telemetry_handler, nodes_pair_complete_handler,
 };
 use crate::mcp_http::{mcp_delete_handler, mcp_get_handler, mcp_post_handler};
+use crate::origin::{origin_check_middleware, OriginPolicy};
 use crate::proxy::{spa_fallback_handler, victoria_proxy_handler};
 use crate::response::json_error;
 use crate::routes::alerts::{alerts_handler, alerts_rule_patch_handler, alerts_test_handler};
@@ -44,34 +43,6 @@ use crate::routes::system::{
 };
 use crate::state::AppState;
 use crate::stream::stream_handler;
-
-pub fn build_cors_layer(origins: &[String]) -> Option<CorsLayer> {
-    if origins.is_empty() {
-        return None;
-    }
-    let layer = CorsLayer::new()
-        .allow_methods([
-            Method::GET,
-            Method::POST,
-            Method::PATCH,
-            Method::DELETE,
-            Method::OPTIONS,
-        ])
-        .allow_headers(Any);
-    if origins.iter().any(|o| o == "*") {
-        Some(layer.allow_origin(Any))
-    } else {
-        let parsed: Vec<HeaderValue> = origins
-            .iter()
-            .filter_map(|o| HeaderValue::from_str(o).ok())
-            .collect();
-        if parsed.is_empty() {
-            None
-        } else {
-            Some(layer.allow_origin(AllowOrigin::list(parsed)))
-        }
-    }
-}
 
 fn register_node_protocol_routes(router: Router<AppState>) -> Router<AppState> {
     router
@@ -181,14 +152,24 @@ pub fn build_management_router(state: AppState, cors_origins: &[String]) -> Rout
         .nest_service("/assets", ServeDir::new(assets_dir))
         .fallback(spa_fallback_handler);
 
+    let origin_policy = Arc::new(OriginPolicy::from_origins(cors_origins));
+
+    // Layer order (outer runs first):
+    // 1. CorsLayer (if configured)
+    // 2. cf_access_middleware (unauthenticated requests still get 401 before CSRF check)
+    // 3. origin_check_middleware (blocks cross-site state-changing browser requests with 403)
     let router = register_node_protocol_routes(base_router)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&origin_policy),
+            origin_check_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             cf_access_middleware,
         ))
         .with_state(state);
 
-    if let Some(cors) = build_cors_layer(cors_origins) {
+    if let Some(cors) = origin_policy.build_cors_layer() {
         router.layer(cors)
     } else {
         router

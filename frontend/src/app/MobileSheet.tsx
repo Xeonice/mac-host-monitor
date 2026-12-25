@@ -1,28 +1,23 @@
 import React from 'react';
-import { getDisplayUpdateProgress } from '../features/update/updateState';
+import { getDisplayUpdateProgress, type UpdateStatusSummary } from '../features/update/updateState';
 import { LOCALE_OPTIONS, useI18n } from '../shared/i18n';
-import type {
-  HostSummary,
-  OverviewPayload,
-  UpdateJobStatePayload,
-  VersionPayload,
-} from '../shared/types';
+import { formatMetric } from '../shared/lib/format';
+import { isHostOnline } from '../shared/lib/host';
+import type { OverviewPayload } from '../shared/types';
 import { createBackdropCloseHandler } from '../shared/ui/Modal';
 import { SegmentedControl } from '../shared/ui/SegmentedControl';
 import { ChevronRightIcon } from '../shared/ui/icons';
 import { getHostCpuValue, getHostSubLabel } from './hostDisplay';
+import { HostListSection, type HostListViewState } from './HostListState';
 
 interface MobileSheetProps {
   mode: 'host' | 'more';
-  hostItems: HostSummary[];
+  hostList: HostListViewState;
   selectedHost: string;
   overview: OverviewPayload | null;
   dark: boolean;
   endpointHost: string;
-  versionInfo: VersionPayload | null;
-  updateJob: UpdateJobStatePayload | null;
-  updateReconnecting: boolean;
-  isUpdateRunning: boolean;
+  updateStatus: UpdateStatusSummary;
   onSelectHost: (name: string) => void;
   onSetDark: (dark: boolean) => void;
   onOpenNodeWizard: () => void;
@@ -32,21 +27,19 @@ interface MobileSheetProps {
 
 export const MobileSheet: React.FC<MobileSheetProps> = ({
   mode,
-  hostItems,
+  hostList,
   selectedHost,
   overview,
   dark,
   endpointHost,
-  versionInfo,
-  updateJob,
-  updateReconnecting,
-  isUpdateRunning,
+  updateStatus,
   onSelectHost,
   onSetDark,
   onOpenNodeWizard,
   onOpenUpdateModal,
   onClose,
 }) => {
+  const { versionInfo, job: updateJob, reconnecting: updateReconnecting, isRunning: isUpdateRunning } = updateStatus;
   const { locale, setLocale, t } = useI18n();
 
   return (
@@ -68,33 +61,38 @@ export const MobileSheet: React.FC<MobileSheetProps> = ({
                 {t.sidebar.addNode}
               </button>
             </div>
-            {hostItems.map((h) => {
-              const isSelected = (selectedHost || h.name) === h.name;
-              const subLabel = getHostSubLabel(h, overview, t.wizard.offlineBadge, {
-                includeOsVersion: true,
-              });
-              const cpuVal = getHostCpuValue(h, overview, isSelected);
-              return (
-                <button
-                  key={h.id}
-                  type="button"
-                  className={`m-sheet-row ${isSelected ? 'active' : ''}`}
-                  onClick={() => {
-                    onSelectHost(h.name);
-                    onClose();
-                  }}
-                >
-                  <div>
-                    <div className="m-sheet-host-name">
-                      <span className={`sdot ${h.status === 'up' ? 'up' : 'off'}`} />
-                      {h.name}
+            <HostListSection
+              hostList={hostList}
+              renderHost={(h) => {
+                const isSelected = (selectedHost || h.name) === h.name;
+                const subLabel = getHostSubLabel(h, overview, t.wizard.offlineBadge, {
+                  includeOsVersion: true,
+                });
+                const cpuVal = getHostCpuValue(h, overview, isSelected);
+                return (
+                  <button
+                    key={h.id}
+                    type="button"
+                    className={`m-sheet-row ${isSelected ? 'active' : ''}`}
+                    onClick={() => {
+                      onSelectHost(h.name);
+                      onClose();
+                    }}
+                  >
+                    <div>
+                      <div className="m-sheet-host-name">
+                        <span className={`sdot ${isHostOnline(h) ? 'up' : 'off'}`} />
+                        {h.name}
+                      </div>
+                      <div className="m-sheet-sub">{subLabel}</div>
                     </div>
-                    <div className="m-sheet-sub">{subLabel}</div>
-                  </div>
-                  {cpuVal !== null && <span className="tnum m-sheet-pct">{cpuVal}%</span>}
-                </button>
-              );
-            })}
+                    {cpuVal !== null && (
+                      <span className="tnum m-sheet-pct">{formatMetric(cpuVal, 0, '%')}</span>
+                    )}
+                  </button>
+                );
+              }}
+            />
           </>
         ) : (
           <>

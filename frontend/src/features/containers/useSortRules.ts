@@ -7,11 +7,17 @@ export interface SortRule<K extends string> {
   dir: SortDir;
 }
 
+export type SortValue = number | string | null | undefined;
+
 export interface SortColumnDef<K extends string, T> {
   key: K;
   label: string;
   defaultDir: SortDir;
-  compare: (a: T, b: T) => number;
+  getValue: (item: T) => SortValue;
+}
+
+function isMissingSortValue(v: SortValue): v is null | undefined {
+  return v == null || (typeof v === 'number' && !Number.isFinite(v));
 }
 
 export interface SortRulesController<K extends string> {
@@ -31,11 +37,23 @@ export function sortByRules<K extends string, T>(
 ): T[] {
   const list = [...items];
   if (rules.length === 0) return list;
-  const cmpMap = new Map(cols.map((c) => [c.key, c.compare]));
+  const colMap = new Map(cols.map((c) => [c.key, c.getValue]));
   list.sort((a, b) => {
     for (const rule of rules) {
-      const compare = cmpMap.get(rule.key);
-      const cmp = compare ? compare(a, b) : 0;
+      const getValue = colMap.get(rule.key);
+      if (!getValue) continue;
+      const va = getValue(a);
+      const vb = getValue(b);
+      const aMissing = isMissingSortValue(va);
+      const bMissing = isMissingSortValue(vb);
+      if (aMissing && bMissing) continue;
+      // Unknown values always sort last in both ascending and descending order
+      if (aMissing) return 1;
+      if (bMissing) return -1;
+      const cmp =
+        typeof va === 'number' && typeof vb === 'number'
+          ? va - vb
+          : String(va).localeCompare(String(vb));
       if (cmp !== 0) return cmp * (rule.dir === 'asc' ? 1 : -1);
     }
     return tieBreak(a, b);

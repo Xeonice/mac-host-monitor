@@ -8,7 +8,10 @@ use crate::alerts::engine::AlertEngine;
 use crate::config::AppConfig;
 use crate::models::ServiceStatusSnapshot;
 use crate::services::batch::collect_shared_batch;
-use crate::services::definitions::{load_services_config, normalize_group, ServiceDef};
+use crate::services::definitions::{
+    load_services_config_with_cache, normalize_group, ServiceConfigCache, ServiceConfigIssue,
+    ServiceDef, DEFAULT_PROBE_INTERVAL_SECONDS,
+};
 use crate::services::history::{compute_service_history, persist_service_check};
 use crate::services::labels::{load_effective_service_definitions, merge_effective_definitions};
 use crate::services::probe::{futures_util_join_all, run_single_probe};
@@ -31,9 +34,18 @@ fn resolve_service_log_name(cfg: &AppConfig, def: &ServiceDef) -> String {
     configured.to_string()
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LocalServiceSnapshots {
+    pub checked_at: i64,
+    pub interval_seconds: u64,
+    pub config_issues: Vec<ServiceConfigIssue>,
+    pub snapshots: Vec<ServiceStatusSnapshot>,
+}
+
 pub struct ProbePassOutput {
     pub interval_seconds: u64,
     pub definitions: Vec<ServiceDef>,
+    pub config_issues: Vec<ServiceConfigIssue>,
     pub snapshots: Vec<ServiceStatusSnapshot>,
     pub checked_at: i64,
 }
@@ -61,7 +73,24 @@ pub async fn run_probe_pass(
     persist: bool,
     host_override: Option<&str>,
 ) -> ProbePassOutput {
-    let scfg = load_services_config(cfg);
+    run_probe_pass_with_cache(http, cfg, store, persist, host_override, None).await
+}
+
+async fn run_probe_pass_with_cache(
+    http: &reqwest::Client,
+    cfg: &AppConfig,
+    store: &MonitorStore,
+    persist: bool,
+    host_override: Option<&str>,
+    config_cache: Option<&StdMutex<ServiceConfigCache>>,
+) -> ProbePassOutput {
+    let scfg = match config_cache {
+        Some(cache_mutex) => {
+            let mut guard = cache_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            load_services_config_with_cache(cfg, host_override, Some(&mut guard))
+        }
+        None => load_services_config_with_cache(cfg, host_override, None),
+    };
     let ctx = collect_shared_batch(&scfg.services).await;
     let all_defs = merge_effective_definitions(scfg.services, &ctx);
     let local_host = host_override
@@ -95,7 +124,7 @@ pub async fn run_probe_pass(
             editable: source == "dropin",
             source,
             checked_at: now,
-            uptime_24h: 100.0,
+            uptime_24h: None,
             range: None,
             uptime_pct: None,
             strip: Vec::new(),
@@ -116,6 +145,7 @@ pub async fn run_probe_pass(
     ProbePassOutput {
         interval_seconds: scfg.interval_seconds,
         definitions: all_defs,
+        config_issues: scfg.config_issues,
         snapshots,
         checked_at: now,
     }
@@ -124,6 +154,7 @@ pub async fn run_probe_pass(
 struct ProbeSchedulerState {
     snapshots: Vec<ServiceStatusSnapshot>,
     definitions: Vec<ServiceDef>,
+    config_issues: Vec<ServiceConfigIssue>,
     interval_seconds: u64,
     last_cycle_at: i64,
 }
@@ -133,7 +164,8 @@ impl Default for ProbeSchedulerState {
         Self {
             snapshots: Vec::new(),
             definitions: Vec::new(),
-            interval_seconds: 30,
+            config_issues: Vec::new(),
+            interval_seconds: DEFAULT_PROBE_INTERVAL_SECONDS,
             last_cycle_at: 0,
         }
     }
@@ -150,6 +182,7 @@ struct CycleCoord {
 pub struct ProbeScheduler {
     state: RwLock<ProbeSchedulerState>,
     coord: StdMutex<CycleCoord>,
+    config_cache: Arc<StdMutex<ServiceConfigCache>>,
     alerts: RwLock<Option<Arc<AlertEngine>>>,
     finished_tx: watch::Sender<u64>,
     started: AtomicBool,
@@ -195,6 +228,7 @@ impl ProbeScheduler {
         Arc::new(Self {
             state: RwLock::new(ProbeSchedulerState::default()),
             coord: StdMutex::new(CycleCoord::default()),
+            config_cache: Arc::new(StdMutex::new(ServiceConfigCache::default())),
             alerts: RwLock::new(None),
             finished_tx,
             started: AtomicBool::new(false),
@@ -240,7 +274,7 @@ impl ProbeScheduler {
             loop {
                 let started_at = Instant::now();
                 me.run_periodic_cycle(&http, &cfg, &store).await;
-                let interval = Duration::from_secs(me.state.read().await.interval_seconds.max(15));
+                let interval = Duration::from_secs(me.state.read().await.interval_seconds);
                 let remaining = interval.saturating_sub(started_at.elapsed());
                 if remaining.is_zero() {
                     if *stop_rx.borrow() {
@@ -298,28 +332,47 @@ impl ProbeScheduler {
         (st.last_cycle_at, st.snapshots.clone())
     }
 
+    pub async fn snapshots_full(&self) -> LocalServiceSnapshots {
+        let st = self.state.read().await;
+        LocalServiceSnapshots {
+            checked_at: st.last_cycle_at,
+            interval_seconds: st.interval_seconds,
+            config_issues: st.config_issues.clone(),
+            snapshots: st.snapshots.clone(),
+        }
+    }
+
+    pub async fn config_issues(&self) -> Option<Vec<ServiceConfigIssue>> {
+        let st = self.state.read().await;
+        (st.last_cycle_at > 0).then(|| st.config_issues.clone())
+    }
+
     pub async fn meta(&self) -> (usize, i64) {
         let st = self.state.read().await;
         (st.snapshots.len(), st.last_cycle_at)
     }
 
-    pub async fn definitions_with_interval(&self, cfg: &AppConfig) -> (u64, Vec<ServiceDef>) {
+    pub async fn definitions_with_meta(
+        &self,
+        cfg: &AppConfig,
+    ) -> (u64, Vec<ServiceDef>, Vec<ServiceConfigIssue>) {
         self.wait_ready().await;
-        let (cached_interval, cached_defs, has_cycle) = {
+        let (cached_interval, cached_defs, cached_issues, has_cycle) = {
             let st = self.state.read().await;
             (
                 st.interval_seconds,
                 st.definitions.clone(),
+                st.config_issues.clone(),
                 st.last_cycle_at > 0,
             )
         };
-        let (interval, defs) = if has_cycle {
-            (cached_interval, cached_defs)
+        let (interval, defs, issues) = if has_cycle {
+            (cached_interval, cached_defs, cached_issues)
         } else {
             load_effective_service_definitions(cfg).await
         };
         let cleaned = defs.into_iter().map(|d| d.without_source_file()).collect();
-        (interval, cleaned)
+        (interval, cleaned, issues)
     }
 
     async fn execute_runner_loop(
@@ -338,9 +391,18 @@ impl ProbeScheduler {
             let st = store.clone();
             let persist = self.persist;
             let host_override = self.host_override.clone();
+            let cache = Arc::clone(&self.config_cache);
 
             match tokio::spawn(async move {
-                run_probe_pass(&h, &c, &st, persist, host_override.as_deref()).await
+                run_probe_pass_with_cache(
+                    &h,
+                    &c,
+                    &st,
+                    persist,
+                    host_override.as_deref(),
+                    Some(&cache),
+                )
+                .await
             })
             .await
             {
@@ -349,6 +411,7 @@ impl ProbeScheduler {
                         let mut state = self.state.write().await;
                         state.interval_seconds = output.interval_seconds;
                         state.definitions = output.definitions;
+                        state.config_issues = output.config_issues;
                         state.snapshots = output.snapshots.clone();
                         state.last_cycle_at = output.checked_at;
                     }
@@ -357,7 +420,9 @@ impl ProbeScheduler {
                         if let Some(alerts) = self.alerts.read().await.clone() {
                             let snaps = output.snapshots;
                             if let Err(err) = tokio::spawn(async move {
-                                alerts.evaluate_service_alerts(&snaps).await;
+                                alerts
+                                    .evaluate_service_alerts_for_source("hub", &snaps, true)
+                                    .await;
                             })
                             .await
                             {

@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 use crate::config::AppConfig;
 use crate::services::batch::{collect_shared_batch, SharedBatchContext};
 use crate::services::definitions::{
-    load_services_config, parse_tcp_target, sanitize_id, AtomicCheckDef, ServiceDef,
+    load_services_config, parse_tcp_target, sanitize_id, AtomicCheckDef, ServiceConfigIssue,
+    ServiceDef,
 };
 use crate::util::strip_k8s_pod_suffix;
 
@@ -233,12 +234,14 @@ pub(super) fn merge_effective_definitions(
 }
 
 /// Loads effective service definitions (config + drop-ins + container/Pod label-discovered
-/// services) without running Tailscale or launchctl commands.
-pub async fn load_effective_service_definitions(cfg: &AppConfig) -> (u64, Vec<ServiceDef>) {
+/// services) along with effective probe interval and config issues.
+pub async fn load_effective_service_definitions(
+    cfg: &AppConfig,
+) -> (u64, Vec<ServiceDef>, Vec<ServiceConfigIssue>) {
     let scfg = load_services_config(cfg);
     let ctx = collect_shared_batch(&[]).await;
     let defs = merge_effective_definitions(scfg.services, &ctx);
-    (scfg.interval_seconds, defs)
+    (scfg.interval_seconds, defs, scfg.config_issues)
 }
 
 #[cfg(test)]
@@ -387,11 +390,17 @@ mod tests {
         assert_eq!(caddy_def.name, "Auto Caddy");
         assert_eq!(caddy_def.source.as_deref(), Some("discovered"));
 
-        // Discovery uses effective definitions blob, so auto-discovered caddy-edge is alreadyMonitored=true
-        let blob = serde_json::to_string(&effective).unwrap().to_lowercase();
-        let candidates =
-            crate::services::discovery::discover_docker_containers_from_socket(&sock_path, &blob)
-                .await;
+        // Discovery uses exact MonitoredTargets from effective definitions, so auto-discovered caddy-edge is alreadyMonitored=true
+        let test_cfg = crate::config::test_config(dir.path());
+        let monitored = crate::services::targets::MonitoredTargets::from_definitions(
+            &test_cfg,
+            &effective,
+            &crate::services::targets::LocalHostIdentity::default(),
+        );
+        let candidates = crate::services::discovery::discover_docker_containers_from_socket(
+            &sock_path, &monitored,
+        )
+        .await;
         let caddy_cand = candidates
             .iter()
             .find(|c| c["key"] == "docker:caddy-edge")

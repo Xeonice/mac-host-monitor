@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api, errorText } from '../../shared/api';
+import { useAsyncResource } from '../../shared/hooks/useAsyncResource';
 import { useI18n } from '../../shared/i18n';
+import { isMacHost } from '../../shared/lib/host';
 import type {
   HostSummary,
   NodesOverviewPayload,
   PairingTokenPayload,
 } from '../../shared/types';
+import { AsyncState, StaleNotice } from '../../shared/ui/AsyncState';
 import { createBackdropCloseHandler } from '../../shared/ui/Modal';
 import { useEscapeKey } from '../../shared/ui/useEscapeKey';
 import { NodeListPanel } from './NodeListPanel';
@@ -37,11 +40,20 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
   const wz = t.wizard;
 
   const [tab, setTab] = useState<'pair' | 'nodes'>('pair');
-  const [nodesPayload, setNodesPayload] = useState<NodesOverviewPayload | null>(null);
+  const {
+    data: nodesPayload,
+    loading: nodesLoading,
+    error: nodesError,
+    lastLoadedAt: nodesLastLoadedAt,
+    reload: loadNodes,
+  } = useAsyncResource<NodesOverviewPayload>(() => api.getNodes(), []);
+
   const [token, setToken] = useState<PairingTokenPayload | null>(null);
+  const [tokenError, setTokenError] = useState('');
   const [issuing, setIssuing] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const openedAtRef = useRef<number>(Date.now());
+  const autoIssuedRef = useRef(false);
 
   const [cmdMode, setCmdMode] = useState<'fresh' | 'join'>('fresh');
   const [cmdExpanded, setCmdExpanded] = useState(false);
@@ -51,46 +63,36 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
   const [menuNodeId, setMenuNodeId] = useState<string | null>(null);
   const [confirmUnpairId, setConfirmUnpairId] = useState<string | null>(null);
 
-  const loadNodes = async (): Promise<NodesOverviewPayload | null> => {
-    try {
-      const payload = await api.getNodes();
-      setNodesPayload(payload);
-      return payload;
-    } catch {
-      return null;
-    }
-  };
-
   const issueToken = async (hubUrlOverride?: string, prevTokenId?: string | null) => {
     setIssuing(true);
+    setTokenError('');
     try {
+      const issued = await api.createPairingToken(hubUrlOverride || selectedHubUrl || undefined);
+      setToken(issued);
+      setTokenError('');
+      setNowMs(Date.now());
+      // Revoke old code only after the replacement code is successfully issued
       if (prevTokenId) {
         void api.revokePairingToken(prevTokenId).catch(() => {});
       }
-      const issued = await api.createPairingToken(hubUrlOverride || selectedHubUrl || undefined);
-      setToken(issued);
-      setNowMs(Date.now());
-    } catch {
-      onToast(wz.toastRegenFailed);
+    } catch (err) {
+      const msg = errorText(err);
+      setTokenError(msg);
+      onToast(msg || wz.toastRegenFailed);
     } finally {
       setIssuing(false);
     }
   };
 
+  // Auto-issue the initial pairing token once the first nodes payload arrives
   useEffect(() => {
-    let active = true;
-    void (async () => {
-      const data = await loadNodes();
-      if (!active) return;
-      const defaultUrl = data?.gateway.recommendedUrl || '';
-      setSelectedHubUrl((cur) => cur || defaultUrl);
-      await issueToken(defaultUrl || undefined, null);
-    })();
-    return () => {
-      active = false;
-    };
+    if (!nodesPayload || autoIssuedRef.current) return;
+    autoIssuedRef.current = true;
+    const defaultUrl = nodesPayload.gateway?.recommendedUrl || '';
+    setSelectedHubUrl((cur) => cur || defaultUrl);
+    void issueToken(defaultUrl || undefined, null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [nodesPayload]);
 
   const closePopovers = () => {
     setEpOpen(false);
@@ -120,6 +122,7 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
     if (pairedNotice && pairedNotice.ts >= openedAtRef.current) {
       void loadNodes();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pairedNotice]);
 
   const effectiveHosts = nodesPayload?.hosts?.length ? nodesPayload.hosts : propHosts;
@@ -127,13 +130,15 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
   const endpointOptions = useMemo<EndpointOption[]>(() => {
     const gw = nodesPayload?.gateway;
     const opts: EndpointOption[] = [];
-    const rec = gw?.recommendedUrl || selectedHubUrl || 'http://127.0.0.1:8096';
-    opts.push({
-      id: 'mesh',
-      url: rec,
-      title: wz.epMeshTitle,
-      sub: wz.epMeshSub,
-    });
+    const rec = gw?.recommendedUrl || selectedHubUrl || '';
+    if (rec) {
+      opts.push({
+        id: 'mesh',
+        url: rec,
+        title: wz.epMeshTitle,
+        sub: wz.epMeshSub,
+      });
+    }
     if (
       gw &&
       gw.tailscaleIp &&
@@ -165,15 +170,15 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
     return opts;
   }, [nodesPayload?.gateway, selectedHubUrl, wz.epHttpsSub, wz.epHttpsTitle, wz.epMeshSub, wz.epMeshTitle]);
 
-  const activeHubUrl = selectedHubUrl || token?.hubUrl || endpointOptions[0]?.url || 'http://127.0.0.1:8096';
+  const activeHubUrl = selectedHubUrl || token?.hubUrl || endpointOptions[0]?.url || '';
   const sessionPaired = Boolean(pairedNotice && pairedNotice.ts >= openedAtRef.current);
 
   const macNodes = useMemo(
-    () => effectiveHosts.filter((h) => h.source !== 'beszel'),
+    () => effectiveHosts.filter((h) => isMacHost(h)),
     [effectiveHosts],
   );
   const beszelNodes = useMemo(
-    () => effectiveHosts.filter((h) => h.source === 'beszel'),
+    () => effectiveHosts.filter((h) => !isMacHost(h)),
     [effectiveHosts],
   );
 
@@ -201,7 +206,13 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
     setConfirmUnpairId(null);
     try {
       const res = await api.rotateNodeToken(node.id);
-      onToast(wz.toastRotated(res.nodeName, res.pushedLive));
+      const vectorErrors = res.vectorErrors ?? [];
+      if (vectorErrors.length > 0) {
+        const shownFiles = vectorErrors.slice(0, 3).map((err) => err.file);
+        onToast(wz.toastRotatedVectorErrors(res.nodeName, shownFiles, vectorErrors.length));
+      } else {
+        onToast(wz.toastRotated(res.nodeName, res.pushedLive));
+      }
       await loadNodes();
     } catch (e) {
       onToast(errorText(e));
@@ -220,6 +231,8 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
       onToast(errorText(e));
     }
   };
+
+  const showInitialPairState = tab === 'pair' && !nodesPayload && (nodesLoading || Boolean(nodesError));
 
   return (
     <div className="modal-backdrop upd-backdrop" onMouseDown={createBackdropCloseHandler(onClose)}>
@@ -260,9 +273,19 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
           </div>
         </div>
 
-        {tab === 'pair' ? (
+        {showInitialPairState ? (
+          <div className="nm-body">
+            <AsyncState
+              loading={nodesLoading}
+              error={nodesError}
+              loadingText={wz.loadingGateway}
+              onRetry={() => void loadNodes()}
+            />
+          </div>
+        ) : tab === 'pair' ? (
           <PairingPanel
             token={token}
+            tokenError={tokenError}
             issuing={issuing}
             nowMs={nowMs}
             cmdMode={cmdMode}
@@ -283,26 +306,47 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
             onViewNodes={openNodesTab}
             onToast={onToast}
           />
+        ) : !nodesPayload && effectiveHosts.length === 0 && (nodesLoading || nodesError) ? (
+          <div className="nm-body">
+            <AsyncState
+              loading={nodesLoading}
+              error={nodesError}
+              loadingText={t.common.loadingHosts}
+              onRetry={() => void loadNodes()}
+            />
+          </div>
         ) : (
-          <NodeListPanel
-            macNodes={macNodes}
-            beszelNodes={beszelNodes}
-            hubVersion={nodesPayload?.hubVersion}
-            targetTag={targetTag}
-            nodeUpdates={nodeUpdates}
-            menuNodeId={menuNodeId}
-            confirmUnpairId={confirmUnpairId}
-            onOpenHubUpdate={onOpenHubUpdate}
-            onSelectHostAndClose={selectHostAndClose}
-            onTriggerNodeUpdate={(node) => void triggerNodeUpdate(node)}
-            onToggleMenu={(nodeId) => {
-              setConfirmUnpairId(null);
-              setMenuNodeId((cur) => (cur === nodeId ? null : nodeId));
-            }}
-            onSetConfirmUnpairId={setConfirmUnpairId}
-            onRotateToken={(node) => void handleRotateToken(node)}
-            onUnpairNode={(node) => void handleUnpairNode(node)}
-          />
+          <>
+            {nodesError && nodesPayload && (
+              <div style={{ padding: '0 20px' }}>
+                <StaleNotice
+                  compact
+                  error={nodesError}
+                  lastLoadedAt={nodesLastLoadedAt}
+                  onRetry={() => void loadNodes()}
+                />
+              </div>
+            )}
+            <NodeListPanel
+              macNodes={macNodes}
+              beszelNodes={beszelNodes}
+              hubVersion={nodesPayload?.hubVersion}
+              targetTag={targetTag}
+              nodeUpdates={nodeUpdates}
+              menuNodeId={menuNodeId}
+              confirmUnpairId={confirmUnpairId}
+              onOpenHubUpdate={onOpenHubUpdate}
+              onSelectHostAndClose={selectHostAndClose}
+              onTriggerNodeUpdate={(node) => void triggerNodeUpdate(node)}
+              onToggleMenu={(nodeId) => {
+                setConfirmUnpairId(null);
+                setMenuNodeId((cur) => (cur === nodeId ? null : nodeId));
+              }}
+              onSetConfirmUnpairId={setConfirmUnpairId}
+              onRotateToken={(node) => void handleRotateToken(node)}
+              onUnpairNode={(node) => void handleUnpairNode(node)}
+            />
+          </>
         )}
       </div>
     </div>

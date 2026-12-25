@@ -13,6 +13,53 @@
   flex-wrap: wrap;
   margin-bottom: 14px;
 }
+.cfg-issues {
+  margin-bottom: 14px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--w-orange-soft);
+  border: 0.5px solid rgba(255, 149, 0, 0.45);
+  font-size: 12px;
+}
+.cfg-issues > summary {
+  cursor: pointer;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  color: var(--w-text);
+  list-style: none;
+}
+.cfg-issues > summary::-webkit-details-marker { display: none; }
+.cfg-issues-list {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.cfg-issue-row {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--w-card);
+  border: 0.5px solid var(--w-border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cfg-issue-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 11.5px;
+}
+.cfg-issue-detail {
+  font-size: 11px;
+  color: var(--w-text-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 .svc-group-title {
   font-size: 12px;
   font-weight: 600;

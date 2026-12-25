@@ -13,16 +13,6 @@ APP_RUNTIME_DIR="$DATA_ROOT/app"
 LOG_DIR="$HOME/Library/Logs/macmini-monitor"
 LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
 
-# 底层组件默认仅绑定本机回环；对外统一经监控主进程 (:8095) + Cloudflare Tunnel / Tailscale 暴露
-BESZEL_HTTP="${BESZEL_HTTP:-127.0.0.1:8090}"
-VICTORIALOGS_HTTP="${VICTORIALOGS_HTTP:-127.0.0.1:9428}"
-VICTORIALOGS_RETENTION="${VICTORIALOGS_RETENTION:-14d}"
-VICTORIALOGS_MAX_DISK="${VICTORIALOGS_MAX_DISK:-10GiB}"
-WEB_HOST="${WEB_HOST:-127.0.0.1}"
-WEB_PORT="${WEB_PORT:-8095}"
-NODE_GATEWAY_HOST="${NODE_GATEWAY_HOST:-0.0.0.0}"
-NODE_GATEWAY_PORT="${NODE_GATEWAY_PORT:-8096}"
-
 CORE_LABELS=(
   "local.monitor.victorialogs"
   "local.monitor.vector"
@@ -121,6 +111,35 @@ query_local_host_name() {
     "$mhm_bin" deploy host-name
 }
 
+refresh_effective_config() {
+  local mhm_bin="${1:-}"
+  if [[ -z "$mhm_bin" ]]; then
+    mhm_bin="$(resolve_installed_mhm || true)"
+  fi
+  if [[ -n "$mhm_bin" && -x "$mhm_bin" ]] && "$mhm_bin" deploy settings --help >/dev/null 2>&1; then
+    local settings_out=""
+    if settings_out="$(MONITOR_CONFIG_DIR="$CONFIG_DIR" MONITOR_DATA_DIR="$DATA_ROOT" "$mhm_bin" deploy settings 2>/dev/null)" && [[ -n "$settings_out" ]]; then
+      eval "$settings_out"
+      return 0
+    fi
+  fi
+  # 无 mhm 或旧版 mhm 时仅回退 环境变量 -> 默认值（不自行解析 monitor.env，不认通用 HOST）
+  EFF_WEB_HOST="${WEB_HOST:-127.0.0.1}"
+  EFF_WEB_PORT="${PORT:-${WEB_PORT:-8095}}"
+  EFF_WEB_URL="http://127.0.0.1:${EFF_WEB_PORT}"
+  EFF_NODE_GATEWAY_HOST="${NODE_GATEWAY_HOST:-0.0.0.0}"
+  EFF_NODE_GATEWAY_PORT="${NODE_GATEWAY_PORT:-8096}"
+  EFF_NODE_GATEWAY_ENABLED="${NODE_GATEWAY_ENABLED:-true}"
+  EFF_GATEWAY_URL="http://127.0.0.1:${EFF_NODE_GATEWAY_PORT}"
+  EFF_VICTORIALOGS_HTTP="${VICTORIALOGS_HTTP:-127.0.0.1:9428}"
+  EFF_VICTORIALOGS_URL="${VICTORIALOGS_URL:-http://${EFF_VICTORIALOGS_HTTP}}"
+  EFF_VICTORIALOGS_URL="${EFF_VICTORIALOGS_URL%/}"
+  EFF_BESZEL_HTTP="${BESZEL_HTTP:-127.0.0.1:8090}"
+  EFF_BESZEL_URL="http://${EFF_BESZEL_HTTP}"
+}
+
+refresh_effective_config
+
 BESZEL_BIN="$(resolve_bin beszel || true)"
 BESZEL_AGENT_BIN="$(resolve_bin beszel-agent || true)"
 VICTORIALOGS_BIN="$(resolve_bin victoria-logs || true)"
@@ -173,19 +192,11 @@ ensure_dirs() {
 }
 
 write_plists() {
-  local mhm_bin
-  mhm_bin="$(require_deploy_mhm)"
+  local mhm_bin="${1:-}"
+  mhm_bin="$(require_deploy_mhm "$mhm_bin")"
   local args=(
     deploy write-plists hub
-    --web-host "$WEB_HOST"
-    --web-port "$WEB_PORT"
-    --gateway-host "$NODE_GATEWAY_HOST"
-    --gateway-port "$NODE_GATEWAY_PORT"
-    --beszel-http "$BESZEL_HTTP"
     --victorialogs-bin "${VICTORIALOGS_BIN:-victoria-logs}"
-    --victorialogs-http "$VICTORIALOGS_HTTP"
-    --victorialogs-retention "$VICTORIALOGS_RETENTION"
-    --victorialogs-max-disk "$VICTORIALOGS_MAX_DISK"
     --vector-bin "${VECTOR_BIN:-vector}"
     --search-path "$SEARCH_PATH"
   )
@@ -194,6 +205,37 @@ write_plists() {
   fi
   MONITOR_CONFIG_DIR="$CONFIG_DIR" MONITOR_DATA_DIR="$DATA_ROOT" \
     "$mhm_bin" "${args[@]}"
+}
+
+sync_hub_runtime_files() {
+  local strict="${1:-false}"
+  if has_beszel; then
+    cp "$REPO_DIR/scripts/run-beszel-agent.sh" "$CONFIG_DIR/run-beszel-agent.sh" || return 1
+    chmod 700 "$CONFIG_DIR/run-beszel-agent.sh" || return 1
+  fi
+  cp "$REPO_DIR/scripts/watchdog-self.sh" "$CONFIG_DIR/watchdog-self.sh" || return 1
+  cp "$REPO_DIR/scripts/run-cloudflared.sh" "$CONFIG_DIR/run-cloudflared.sh" || return 1
+  chmod 700 "$CONFIG_DIR/watchdog-self.sh" "$CONFIG_DIR/run-cloudflared.sh" || return 1
+
+  local mhm_bin=""
+  mhm_bin="$(resolve_installed_mhm || true)"
+  if [[ -z "$mhm_bin" || ! -x "$mhm_bin" ]] || ! "$mhm_bin" deploy --help >/dev/null 2>&1; then
+    if [[ "$strict" == "true" ]]; then
+      require_deploy_mhm "$mhm_bin" >/dev/null || return 1
+    else
+      echo "[WARN] 当前已安装的 mhm 缺失或版本过旧（不支持 deploy 子命令），跳过重生成 plist，照旧加载现有配置。" >&2
+      refresh_effective_config
+      return 0
+    fi
+  fi
+
+  write_plists "$mhm_bin" || return 1
+  refresh_effective_config "$mhm_bin"
+
+  if "$mhm_bin" deploy sync-vector-sinks --help >/dev/null 2>&1; then
+    MONITOR_CONFIG_DIR="$CONFIG_DIR" MONITOR_DATA_DIR="$DATA_ROOT" \
+      "$mhm_bin" deploy sync-vector-sinks --no-reload || return 1
+  fi
 }
 
 render_initial_agent_env() {
@@ -282,12 +324,12 @@ PY
   return 0
 }
 
-# 全新 Mac 首次部署时，自动为本机 Beszel 创建管理员用户并注册初始本机节点，免去手动访问 :8090 点配
+# 全新 Mac 首次部署时，自动为本机 Beszel 创建管理员用户并注册初始本机节点，免去手动访问 Beszel 后台点配
 bootstrap_beszel_local_host() {
   local db_path="$DATA_ROOT/beszel/data.db"
 
   for _ in $(seq 1 25); do
-    curl -fsS "http://${BESZEL_HTTP}/api/health" >/dev/null 2>&1 && break
+    curl -fsS "${EFF_BESZEL_URL}/api/health" >/dev/null 2>&1 && break
     sleep 0.4
   done
   [[ ! -f "$db_path" ]] && return 0
@@ -326,7 +368,7 @@ PY
 
   "$BESZEL_BIN" superuser upsert "$admin_email" "$admin_pass" --dir="$DATA_ROOT/beszel" >/dev/null 2>&1 || true
 
-  python3 - "http://${BESZEL_HTTP}" "$admin_email" "$admin_pass" "$host_name" <<'PY'
+  python3 - "${EFF_BESZEL_URL}" "$admin_email" "$admin_pass" "$host_name" <<'PY'
 import json, sys, urllib.error, urllib.request
 
 base, email, pw, host_name = sys.argv[1:5]
@@ -389,9 +431,9 @@ except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace").strip()
     except Exception:
         pass
-    print(f"[WARN] Beszel 自动注册失败（可手动访问 http://127.0.0.1:8090 添加）：HTTP {e.code} {detail}")
+    print(f"[WARN] Beszel 自动注册失败（可手动访问 {base} 添加）：HTTP {e.code} {detail}")
 except Exception as e:
-    print(f"[WARN] Beszel 自动注册跳过（可手动访问 http://127.0.0.1:8090 添加）：{e}")
+    print(f"[WARN] Beszel 自动注册跳过（可手动访问 {base} 添加）：{e}")
 PY
 }
 
@@ -513,7 +555,7 @@ cmd_build() {
     launchctl kickstart -k "gui/${UID_NUM}/local.monitor.web" >/dev/null 2>&1 || bootstrap_label "local.monitor.web"
   fi
   for _ in $(seq 1 20); do
-    if curl -fsS "http://127.0.0.1:${WEB_PORT}/api/health" >/dev/null 2>&1; then
+    if curl -fsS "${EFF_WEB_URL}/api/health" >/dev/null 2>&1; then
       break
     fi
     sleep 0.4
@@ -546,7 +588,7 @@ cmd_tailscale_on() {
   local ts
   ts="$(find_tailscale)"
   "$ts" serve --https=8443 off >/dev/null 2>&1 || true
-  "$ts" serve --bg --https=443 --yes "http://127.0.0.1:${WEB_PORT}"
+  "$ts" serve --bg --https=443 --yes "${EFF_WEB_URL}"
   "$ts" serve status
 }
 
@@ -672,18 +714,10 @@ cmd_install() {
 
   install_prepared_bundle
 
-  if has_beszel; then
-    cp "$REPO_DIR/scripts/run-beszel-agent.sh" "$CONFIG_DIR/run-beszel-agent.sh"
-    chmod 700 "$CONFIG_DIR/run-beszel-agent.sh"
-  fi
-  cp "$REPO_DIR/scripts/watchdog-self.sh" "$CONFIG_DIR/watchdog-self.sh"
-  cp "$REPO_DIR/scripts/run-cloudflared.sh" "$CONFIG_DIR/run-cloudflared.sh"
-  chmod 700 "$CONFIG_DIR/watchdog-self.sh" "$CONFIG_DIR/run-cloudflared.sh"
-
   local resolved_host
   resolved_host="$(query_local_host_name)"
-  echo ">>> 生成 LaunchAgents（本机默认主机名：${resolved_host}）..."
-  write_plists
+  echo ">>> 生成 LaunchAgents 并同步日志去向（本机默认主机名：${resolved_host}）..."
+  sync_hub_runtime_files "true"
 
   echo ">>> 启动日志与存储底座 (VictoriaLogs)..."
   bootstrap_label "local.monitor.victorialogs"
@@ -704,7 +738,7 @@ cmd_install() {
     echo "[INFO] 未安装 Beszel（本机与配对子 Mac 已使用原生监控采集，Linux/NAS 可后续选装）。"
   fi
 
-  echo ">>> 启动采集器、一体化监控台 (:${WEB_PORT})、节点网关 (:${NODE_GATEWAY_PORT}) 与看门狗..."
+  echo ">>> 启动采集器、一体化监控台 (:${EFF_WEB_PORT})、节点网关 (:${EFF_NODE_GATEWAY_PORT}) 与看门狗..."
   bootstrap_label "local.monitor.vector"
   bootstrap_label "local.monitor.web"
   bootstrap_label "local.monitor.watchdog"
@@ -718,7 +752,7 @@ cmd_install() {
   cmd_status
 }
 
-cmd_start() {
+start_services_only() {
   for label in "${CORE_LABELS[@]}"; do
     bootstrap_label "$label"
   done
@@ -735,6 +769,31 @@ cmd_start() {
   fi
   sleep 1
   cmd_status
+}
+
+cmd_start() {
+  local regen_rc=0
+  if [[ -f "$LAUNCH_AGENTS_DIR/local.monitor.web.plist" ]]; then
+    if ! sync_hub_runtime_files "false"; then
+      regen_rc=1
+      echo "[WARN] 配置没有更新，按现有配置启动全部服务。" >&2
+    fi
+  fi
+  start_services_only
+  return "$regen_rc"
+}
+
+cmd_restart() {
+  local regen_rc=0
+  if [[ -f "$LAUNCH_AGENTS_DIR/local.monitor.web.plist" ]]; then
+    if ! sync_hub_runtime_files "false"; then
+      regen_rc=1
+      echo "[WARN] 配置没有更新，按现有配置重启全部服务。" >&2
+    fi
+  fi
+  cmd_stop
+  start_services_only
+  return "$regen_rc"
 }
 
 cmd_stop() {
@@ -775,32 +834,37 @@ cmd_status() {
   fi
 
   echo "================ HTTP 健康检查 ================"
-  if curl -fsS "http://127.0.0.1:${WEB_PORT}/api/health" >/dev/null 2>&1; then
-    echo "  [OK] 一体化监控台   -> http://127.0.0.1:${WEB_PORT} (唯一主入口)"
+  refresh_effective_config
+  if curl -fsS "${EFF_WEB_URL}/api/health" >/dev/null 2>&1; then
+    echo "  [OK] 一体化监控台   -> ${EFF_WEB_URL} (唯一主入口)"
   else
-    echo "  [ERR] 一体化监控台未响应 (http://127.0.0.1:${WEB_PORT})"
+    echo "  [ERR] 一体化监控台未响应 (${EFF_WEB_URL})"
   fi
 
-  if curl -fsS "http://127.0.0.1:${NODE_GATEWAY_PORT}/api/node/ping" >/dev/null 2>&1; then
-    echo "  [OK] 节点接入网关   -> http://${NODE_GATEWAY_HOST}:${NODE_GATEWAY_PORT} (配对与子机回传)"
+  local gw_enabled_lc
+  gw_enabled_lc="$(printf '%s' "$EFF_NODE_GATEWAY_ENABLED" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$gw_enabled_lc" == "false" || "$gw_enabled_lc" == "0" ]]; then
+    echo "  [OFF] 节点接入网关已禁用 (NODE_GATEWAY_ENABLED=${EFF_NODE_GATEWAY_ENABLED})"
+  elif curl -fsS "${EFF_GATEWAY_URL}/api/node/ping" >/dev/null 2>&1; then
+    echo "  [OK] 节点接入网关   -> http://${EFF_NODE_GATEWAY_HOST}:${EFF_NODE_GATEWAY_PORT} (配对与子机回传)"
   elif [[ -f "$LAUNCH_AGENTS_DIR/${NODE_AGENT_LABEL}.plist" ]]; then
     echo "  [NODE] 子节点模式   -> outbound 主动连接 Hub"
   else
-    echo "  [WARN] 节点接入网关未响应 (127.0.0.1:${NODE_GATEWAY_PORT})"
+    echo "  [WARN] 节点接入网关未响应 (${EFF_GATEWAY_URL})"
   fi
 
-  if curl -fsS "http://${BESZEL_HTTP}/api/health" >/dev/null 2>&1; then
-    echo "  [OK] Beszel 兼容层  -> ${BESZEL_HTTP} (可选 Linux/NAS 扩展)"
+  if curl -fsS "${EFF_BESZEL_URL}/api/health" >/dev/null 2>&1; then
+    echo "  [OK] Beszel 兼容层  -> ${EFF_BESZEL_HTTP} (可选 Linux/NAS 扩展)"
   else
     echo "  [OPTIONAL] Beszel 未启用（原生 Mac Hub/Sub-Node 无需此组件）"
   fi
 
-  if curl -fsS "http://${VICTORIALOGS_HTTP}/health" >/dev/null 2>&1; then
-    echo "  [OK] VictoriaLogs   -> ${VICTORIALOGS_HTTP} (同域 /select/vmui/)"
+  if curl -fsS "${EFF_VICTORIALOGS_URL}/health" >/dev/null 2>&1; then
+    echo "  [OK] VictoriaLogs   -> ${EFF_VICTORIALOGS_HTTP} (同域 /select/vmui/)"
   elif [[ -f "$LAUNCH_AGENTS_DIR/${NODE_AGENT_LABEL}.plist" ]]; then
     echo "  [NODE] 日志转发至 Hub /api/node/logs/ingest"
   else
-    echo "  [ERR] VictoriaLogs 未响应"
+    echo "  [ERR] VictoriaLogs 未响应 (${EFF_VICTORIALOGS_URL})"
   fi
 
   local ts_bin
@@ -818,16 +882,17 @@ cmd_logs() {
   local svc="${1:-all}"
   case "$svc" in
     web)                  tail -n 60 -f "$LOG_DIR/web.log" ;;
-    node|node-agent)      tail -n 60 -f "$LOG_DIR/node-agent.log" "$LOG_DIR/node-agent.err.log" ;;
+    node|node-agent)      tail -n 60 -f "$LOG_DIR/node-agent.log" ;;
     beszel-hub|hub)       tail -n 60 -f "$LOG_DIR/beszel-hub.log" ;;
     beszel-agent|agent)   tail -n 60 -f "$LOG_DIR/beszel-agent.log" ;;
     victorialogs|vl|logs) tail -n 60 -f "$LOG_DIR/victorialogs.log" "$LOG_DIR/victorialogs.err.log" ;;
     vector)               tail -n 60 -f "$LOG_DIR/vector.log" "$LOG_DIR/vector.err.log" ;;
     watchdog)             tail -n 60 -f "$LOG_DIR/watchdog.log" ;;
     cloudflared|tunnel)   tail -n 60 -f "$LOG_DIR/cloudflared.log" ;;
+    updater)              tail -n 60 -f "$LOG_DIR/updater.log" ;;
     all)                  tail -n 25 "$LOG_DIR"/*.log ;;
     *)
-      echo "可选服务名：web | node | beszel-hub | beszel-agent | victorialogs | vector | watchdog | cloudflared | all" >&2
+      echo "可选服务名：web | node | beszel-hub | beszel-agent | victorialogs | vector | watchdog | cloudflared | updater | all" >&2
       exit 1
       ;;
   esac
@@ -848,22 +913,22 @@ usage() {
 命令:
   install | apply [--reset-config]
                     构建前后端、自动检测本机环境（支持 Apple Silicon 与 Intel Mac），
-                    启动 Hub 主控服务 (:${WEB_PORT}) 与节点网关 (:${NODE_GATEWAY_PORT})（Beszel 为可选扩展）
+                    启动 Hub 主控服务 (:${EFF_WEB_PORT}) 与节点网关 (:${EFF_NODE_GATEWAY_PORT})（Beszel 为可选扩展）
   install-node      仅分发 Sub-Node 运行时与 mhm CLI（供 --node 配对脚本调用，不启动 Hub 服务）
   upgrade-node      保留已有 node.env 节点身份，就地升级 Sub-Node 运行时并重写 local.monitor.node.plist
   build             本地开发快速构建前后端与 CLI，并仅平滑重启 Web 进程（不断日志与 Tunnel）
   update [args]     通过 mhm CLI 检查或升级至最新官方 GitHub Release（如 update --check）
-  start             启动全部服务
+  start             启动全部服务（Hub 模式下自动按 monitor.env 同步 plist 与日志去向）
   stop              停止全部服务
-  restart           重启全部服务
+  restart           重启全部服务（修改 monitor.env 后执行此命令即可生效）
   status            查看服务 PID、HTTP 健康状态与入口状态
   sync-key          将 Beszel Hub 公钥同步到 beszel-agent.env 并重启 Agent
   bootstrap-beszel  补齐 Beszel 管理员用户与本机系统注册（适用于 systems 为空时）
   tunnel-on         启动 Cloudflare Tunnel LaunchAgent（需先配置 ~/.config/macmini-monitor/cloudflared.env）
   tunnel-off        停止 Cloudflare Tunnel LaunchAgent
-  tailscale-on      开启 Tailscale Serve HTTPS 入口 (443 -> 127.0.0.1:${WEB_PORT})
+  tailscale-on      开启 Tailscale Serve HTTPS 入口 (443 -> ${EFF_WEB_URL})
   tailscale-off     关闭 Tailscale Serve 代理
-  logs [service]    查看运行日志（web | node | beszel-hub | beszel-agent | victorialogs | vector | watchdog | cloudflared | all）
+  logs [service]    查看运行日志（web | node | beszel-hub | beszel-agent | victorialogs | vector | watchdog | cloudflared | updater | all）
   uninstall         卸载 LaunchAgents（保留历史数据）
 EOF
 }
@@ -876,7 +941,7 @@ case "${1:-}" in
   update)        shift; cmd_update "$@" ;;
   start)         cmd_start ;;
   stop)          cmd_stop ;;
-  restart)       cmd_stop; cmd_start ;;
+  restart)       cmd_restart ;;
   status)        cmd_status ;;
   sync-key)         sync_beszel_key "true" && bootstrap_label "local.monitor.beszel-agent" && sleep 1 && cmd_status ;;
   bootstrap-beszel) sync_beszel_key "false" || true; bootstrap_beszel_local_host; launchctl kickstart -k "gui/${UID_NUM}/local.monitor.beszel-agent" >/dev/null 2>&1 || true; sleep 1; cmd_status ;;

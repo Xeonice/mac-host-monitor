@@ -28,6 +28,18 @@ export function getServiceStatusLabel(
   return sv.statusEmpty;
 }
 
+export function formatServiceSummary(
+  services: readonly Pick<ServiceStatus, 'status'>[],
+  sv: Pick<AppMessages['services'], 'allHealthy' | 'mixedSummary' | 'offlineSummary' | 'emptyServices'>,
+  hostOffline = false,
+): string {
+  const { total, up, warn, down } = countServiceStatuses(services);
+  if (total === 0) return sv.emptyServices;
+  if (hostOffline) return sv.offlineSummary(up, warn, down);
+  if (down || warn) return sv.mixedSummary(up, warn, down);
+  return sv.allHealthy(total);
+}
+
 export function buildLogServiceOptions(params: {
   services: readonly LogServiceStat[];
   selected: string;

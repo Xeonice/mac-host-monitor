@@ -38,6 +38,19 @@ export interface ActivePairingTokenSummary {
   expiresAt: number;
 }
 
+export interface VectorSinkSyncError {
+  file: string;
+  error: string;
+}
+
+export interface RotateNodeTokenResponse {
+  nodeId: string;
+  nodeName: string;
+  rotated: boolean;
+  pushedLive: boolean;
+  vectorErrors?: VectorSinkSyncError[];
+}
+
 export interface NodesGatewayInfo {
   enabled: boolean;
   port: number;
@@ -88,6 +101,29 @@ export interface ServiceBucket {
 
 export type ServiceGroup = 'host' | 'k8s' | 'monitor';
 
+export type ServiceConfigIssueCode =
+  | 'read_failed'
+  | 'parse_failed'
+  | 'invalid_service'
+  | 'duplicate_id';
+
+export interface ServiceConfigIssue {
+  host: string;
+  file: string;
+  code: ServiceConfigIssueCode;
+  serviceId: string | null;
+  detail: string;
+  usingLastGood: boolean;
+}
+
+export interface ServicesResponse {
+  checkedAt: number;
+  range: TimeRange;
+  intervalSeconds: number | null;
+  configIssues: ServiceConfigIssue[];
+  services: ServiceStatus[];
+}
+
 export interface ServiceStatus {
   id: string;
   badge: string;
@@ -102,9 +138,9 @@ export interface ServiceStatus {
   source?: 'config' | 'dropin' | 'discovered';
   editable?: boolean;
   checkedAt: number;
-  uptime24h: number;
+  uptime24h: number | null;
   range?: TimeRange;
-  uptimePct?: number;
+  uptimePct?: number | null;
   strip: Array<'up' | 'warn' | 'down' | 'empty'>;
   buckets?: ServiceBucket[];
 }
@@ -176,19 +212,19 @@ export interface LogHostStat {
 
 export interface HistoryPoint {
   ts: number;
-  cpu: number;
-  mem: number;
-  memPressure?: number;
-  gpu: number;
-  temp: number;
-  cpuTemp?: number;
-  gpuTemp?: number;
-  sysPower?: number;
-  diskMb: number;
-  diskReadMb?: number;
-  diskWriteMb?: number;
-  netInMb: number;
-  netOutMb: number;
+  cpu: number | null;
+  mem: number | null;
+  memPressure?: number | null;
+  gpu: number | null;
+  temp: number | null;
+  cpuTemp?: number | null;
+  gpuTemp?: number | null;
+  sysPower?: number | null;
+  diskMb: number | null;
+  diskReadMb?: number | null;
+  diskWriteMb?: number | null;
+  netInMb: number | null;
+  netOutMb: number | null;
 }
 
 export interface OverviewPayload {
@@ -208,66 +244,66 @@ export interface OverviewPayload {
       lanIp: string;
       tailscaleIp: string;
     };
-    uptimeSec: number;
+    uptimeSec: number | null;
   };
   cpu: {
-    pct: number;
-    breakdown: { user: number; system: number; idle: number };
-    loadAvg: number[];
-    pFreqMhz: number;
-    sFreqMhz: number;
-    powerW: number;
-    activeRatioPct: number;
+    pct: number | null;
+    breakdown: { user: number; system: number; idle: number } | null;
+    loadAvg: [number, number, number] | null;
+    pFreqMhz: number | null;
+    sFreqMhz: number | null;
+    powerW: number | null;
+    activeRatioPct: number | null;
     cores: Array<{ label: string; pct: number; tier: 'P' | 'S' }>;
   };
   memory: {
-    totalGb: number;
-    usedGb: number;
-    pct: number;
+    totalGb: number | null;
+    usedGb: number | null;
+    pct: number | null;
     pressurePct: number | null;
-    pressureLevel: number;
-    swapTotalGb: number;
-    swapUsedGb: number;
-    powerW: number;
+    pressureLevel: number | null;
+    swapTotalGb: number | null;
+    swapUsedGb: number | null;
+    powerW: number | null;
     breakdown: { appGb: number; wiredGb: number; compressedGb: number; cachedGb: number; freeGb: number } | null;
   };
   gpu: {
     name: string;
-    pct: number;
-    freqMhz: number;
-    memUsedGb: number;
-    memAllocGb: number;
-    powerW: number;
+    pct: number | null;
+    freqMhz: number | null;
+    memUsedGb: number | null;
+    memAllocGb: number | null;
+    powerW: number | null;
   };
   power: {
-    sysW: number;
-    chipW: number;
-    dcInW: number;
-    cpuW: number;
-    gpuW: number;
-    aneW: number;
-    ramDcsW: number;
+    sysW: number | null;
+    chipW: number | null;
+    dcInW: number | null;
+    cpuW: number | null;
+    gpuW: number | null;
+    aneW: number | null;
+    ramDcsW: number | null;
   };
   thermal: {
-    cpuAvg: number;
-    gpuAvg: number;
-    maxTemp: number;
+    cpuAvg: number | null;
+    gpuAvg: number | null;
+    maxTemp: number | null;
     fanRpm: number | null;
     fanMaxRpm: number | null;
     sensors: Array<{ name: string; rawName: string; temp: number }>;
   };
   disk: {
-    totalGb: number;
-    usedGb: number;
-    pct: number;
-    readMb: number;
-    writeMb: number;
+    totalGb: number | null;
+    usedGb: number | null;
+    pct: number | null;
+    readMb: number | null;
+    writeMb: number | null;
     totalReadTb?: number;
     totalWriteTb?: number;
   };
   network: {
-    inMb: number;
-    outMb: number;
+    inMb: number | null;
+    outMb: number | null;
     interfaces: Array<{
       name: string;
       txRateMb: number;
@@ -286,9 +322,9 @@ export interface ContainerRow {
   image: string;
   status: string;
   health: number;
-  cpu: number;
-  memory: number;
-  net: number;
+  cpu: number | null;
+  memory: number | null;
+  net: number | null;
   updated: string;
 }
 

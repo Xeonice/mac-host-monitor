@@ -3,6 +3,16 @@ import type { AppMessages } from './messages';
 export const zhMessages: AppMessages = {
   langTag: 'zh-CN',
   pageTitle: 'Mac Host Monitor — 主机状态监控',
+  common: {
+    loading: '加载中…',
+    retry: '重试',
+    loadFailed: (err) => `加载失败：${err}`,
+    staleNotice: (time, err) => `刷新失败（${err}），当前显示 ${time} 的数据`,
+    offlineHostNotice: (lastSeen) =>
+      lastSeen ? `主机离线（最后上报 ${lastSeen}），以下是离线前的数据` : '主机离线，以下是离线前的数据',
+    loadingHosts: '正在加载主机列表…',
+    noHosts: '暂无已纳管主机',
+  },
   sidebar: {
     managedHosts: '已纳管主机',
     addNode: '+ 接入',
@@ -16,7 +26,7 @@ export const zhMessages: AppMessages = {
     light: '浅色',
     dark: '深色',
     entryTooltip: '当前访问入口',
-    connectingStream: '正在连接本机监控流…',
+    connectingStream: '正在连接监控流…',
     toastRefreshed: '服务探活已刷新',
     perfShort: '性能',
     servicesShort: '服务',
@@ -33,8 +43,12 @@ export const zhMessages: AppMessages = {
   perf: {
     title: '性能概览',
     unifiedMemory: '统一内存',
+    memory: '内存',
     uptimePrefix: '运行',
     live2s: '实时 2s',
+    hostOffline: '离线',
+    streamReconnecting: '实时连接已断开，正在重连…',
+    lanIp: '局域网 IP',
     ranges: { '1h': '1 小时', '24h': '24 小时', '7d': '7 天', '30d': '30 天' },
     coresUnit: (n) => `${n} 核`,
     uptimeDayHour: (d, h) => `${d} 天 ${h} 小时`,
@@ -52,6 +66,7 @@ export const zhMessages: AppMessages = {
     activeRatio: '活跃比率',
     idlePct: '空闲率',
     memKicker: '统一内存 · Memory',
+    memKickerGeneric: '内存 · Memory',
     memPressure: '内存压力',
     pressureHigh: '高压',
     pressureElevated: '偏高',
@@ -73,7 +88,7 @@ export const zhMessages: AppMessages = {
     gpuPower: 'GPU 功耗',
     anePower: '神经网络引擎 (ANE)',
     ramDcsPower: 'DCS / RAM 功耗',
-    thermalKicker: (count) => `温度与散热 · ${count} 路传感器`,
+    thermalKicker: (count) => (count > 0 ? `温度与散热 · ${count} 路传感器` : '温度与散热'),
     cpuAvg: 'CPU 平均',
     peak: '峰值',
     fan: '风扇',
@@ -81,6 +96,7 @@ export const zhMessages: AppMessages = {
     cpuAvgTemp: 'CPU 均温',
     gpuAvgTemp: 'GPU 均温',
     diskKicker: '存储与磁盘 I/O · disk0 (NVMe)',
+    diskKickerGeneric: '存储与磁盘 I/O',
     read: '读取',
     write: '写入',
     totalThroughput: '总吞吐',
@@ -93,8 +109,6 @@ export const zhMessages: AppMessages = {
     ifaceTunnel: 'Tailscale / 隧道',
     ifaceBridge: '容器网桥',
     ifaceLocal: '本地接口',
-    svcAllUp: (total) => `${total} 项核心服务全部运行正常`,
-    svcSummary: (up, warn, down) => `${up} 项正常 · ${warn} 项降级 · ${down} 项故障`,
     uptime24h: (pct) => `24h 可用率 ${pct}%`,
     viewAllServices: '查看全部服务详情 →',
   },
@@ -102,7 +116,23 @@ export const zhMessages: AppMessages = {
     title: '核心服务状态',
     allHealthy: (total) => `全部 ${total} 项核心服务运行正常`,
     mixedSummary: (up, warn, down) => `${up} 正常 · ${warn} 降级 · ${down} 故障`,
-    lastChecked: (ts) => `最近巡检 ${ts}（每 30 秒自动探测）`,
+    offlineSummary: (up, warn, down) => `离线前最后一次巡检：${up} 正常 · ${warn} 降级 · ${down} 故障`,
+    lastChecked: (ts, intervalSeconds) =>
+      intervalSeconds != null
+        ? `最近巡检 ${ts}（每 ${intervalSeconds} 秒自动探测）`
+        : `最近巡检 ${ts}（自动定时探测）`,
+    lastCheckedOffline: (ts) => `最近巡检 ${ts}`,
+    configIssuesSummary: (count) => `发现 ${count} 项服务配置问题`,
+    issueCodes: {
+      read_failed: '配置文件读取失败',
+      parse_failed: '配置文件解析失败',
+      invalid_service: '服务配置无效',
+      duplicate_id: '服务 ID 重复',
+    },
+    usingLastGood: '正沿用上一次可用的配置',
+    issueServiceId: (id) => `服务 ID：${id}`,
+    toastDefNotFound: '未找到该服务的配置定义，可能已被修改或移除',
+    emptyServices: '该主机暂无监控服务',
     filterAll: '全部',
     filterHost: '宿主机',
     filterK8s: 'K8s',
@@ -148,6 +178,8 @@ export const zhMessages: AppMessages = {
     sub: (c, p) => `运行中容器 ${c} 个 · 宿主机高占用进程 ${p} 个（每 10 秒刷新）`,
     tabContainers: (n) => `容器 (${n})`,
     tabProcesses: (n) => `宿主机进程 (${n})`,
+    tabContainersLabel: '容器',
+    tabProcessesLabel: '宿主机进程',
     searchPlaceholder: '过滤名称 / PID…',
     sortLabel: '排序',
     unsorted: '未排序',
@@ -178,6 +210,7 @@ export const zhMessages: AppMessages = {
     sub: (total, svcCount, sinceLabel) => `直连本机 VictoriaLogs（${sinceLabel} 已采集 ${total} 条 · 覆盖 ${svcCount} 个服务 · 保留 14 天）`,
     liveTailOn: 'Live Tail：开',
     liveTailOff: 'Live Tail：关',
+    liveTailReconnecting: 'Live Tail：正在重连…',
     openVmui: '原版 vmui ↗',
     allHosts: (n) => `全部主机 (${n})`,
     allServices: (n) => `全部服务 (${n})`,
@@ -213,6 +246,8 @@ export const zhMessages: AppMessages = {
     statusNotReady: '未就绪',
     statusDisabled: '未启用',
     webhookDescPrefix: '目标地址：',
+    webhookUnconfiguredPrefix: '未配置（可在 ',
+    webhookUnconfiguredSuffix: ' 选配）',
     webhookDescSuffix: '。可对接 AI 排障网关（如 Hermes）或任意告警 Webhook；不可用或未配置时自动走 Telegram 直发。',
     sending: '发送中…',
     testWebhook: '测试 Webhook 通道',
@@ -228,8 +263,12 @@ export const zhMessages: AppMessages = {
     colStrategy: '策略',
     colEnabled: '启用',
     consecutiveFails: (n) => `连续 ${n} 次`,
+    nodeOfflineMins: (mins) => `离线超过 ${mins} 分钟`,
     strategyDirect: '强制直发',
     strategyFallback: 'Webhook + 降级',
+    statusSuppressed: '无需通知',
+    suppressedHint: '告警当时未送达，恢复时不再通知',
+    statusUndelivered: '未送达',
     eventsTitle: '最近告警与测试记录',
     eventsEmpty: '暂无告警记录，当前全部运行平稳',
     colTime: '时间',
@@ -254,7 +293,11 @@ export const zhMessages: AppMessages = {
     logAll: '不限 / 全部日志',
     editTitle: '编辑监控服务',
     addTitle: '添加监控服务',
-    sub: '将保存为独立声明文件 ~/.config/macmini-monitor/services.d/ui-*.yaml，30 秒热生效',
+    sub: (intervalSeconds) =>
+      intervalSeconds != null
+        ? `将保存为独立声明文件 ~/.config/macmini-monitor/services.d/ui-*.yaml，${intervalSeconds} 秒热生效`
+        : '将保存为独立声明文件 ~/.config/macmini-monitor/services.d/ui-*.yaml，下次探测周期热生效',
+    beszelProbeHint: '检查由 Hub 执行，地址请填这台主机的 IP 或域名',
     close: '关闭',
     nameLabel: '服务名称',
     namePlaceholder: '例如：Redis 缓存 / My API',
@@ -293,8 +336,10 @@ export const zhMessages: AppMessages = {
     toastUpdated: (name) => `已更新服务：${name}`,
     toastAdded: (name) => `已纳管服务：${name}`,
     zeroCfgTitle: '进阶：容器标签与 Drop-in 零配置约定',
-    zeroCfgDesc:
-      '在任意 Hub 或子 Mac 上按下方约定声明，无需逐个手工建单，每 30 秒自动纳管并同步日志：',
+    zeroCfgDesc: (intervalSeconds) =>
+      intervalSeconds != null
+        ? `在任意 Hub 或子 Mac 上按下方约定声明，无需逐个手工建单，每 ${intervalSeconds} 秒自动纳管并同步日志：`
+        : '在任意 Hub 或子 Mac 上按下方约定声明，无需逐个手工建单，会自动纳管并同步日志：',
   },
   discoverModal: {
     title: '扫描本机可监控服务',
@@ -350,7 +395,13 @@ export const zhMessages: AppMessages = {
     viewDashboard: '查看监控面板',
     rotateToken: '轮换节点凭证',
     toastRotated: (name, live) =>
-      live ? `已轮换凭证并实时推送给 ${name}` : `已轮换 ${name} 凭证（节点重连时需重新 join）`,
+      live
+        ? `已轮换凭证并实时推送给 ${name}`
+        : `已轮换 ${name} 凭证（节点离线拿不到新令牌，请在该机上重新执行 mhm join）`,
+    toastRotatedVectorErrors: (name, files, total) => {
+      const fileList = total > files.length ? `${files.join('、')} 等共 ${total} 个文件` : files.join('、');
+      return `已轮换 ${name} 凭证，但日志转发配置未更新（${fileList}），请在该机修好后执行 mhm deploy sync-vector-sinks`;
+    },
     unpairNode: '解绑节点…',
     confirmUnpairTitle: (name) => `确认解绑「${name}」？`,
     confirmUnpairBtn: '确认解绑',
@@ -360,6 +411,8 @@ export const zhMessages: AppMessages = {
     toastUpdateDone: (name, ver) => `${name} 已更新至 ${ver}`,
     toastUpdateFailed: (name, reason) => `${name} 更新失败：${reason}`,
     updateTimeoutErr: '更新等待超时，请检查子节点日志后重试',
+    loadingGateway: '正在获取网关地址与配对码…',
+    noGatewayUrl: '尚未获取到 Hub 网关地址，请稍后重试',
     toastRegenFailed: '刷新配对码失败',
     emptyNodesHint: '当前仅本机 Hub，点击上方「配对新 Mac」接入更多 Mac。',
     beszelGroupTitle: 'Linux / NAS (Beszel)',

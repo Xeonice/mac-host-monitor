@@ -49,42 +49,37 @@ impl OverviewRange {
     }
 }
 
-fn deserialize_u64_flexible<'de, D>(deserializer: D) -> Result<u64, D::Error>
+fn deserialize_opt_u64_flexible<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
     let Some(v) = val else {
-        return Ok(0);
+        return Ok(None);
     };
     if let Some(u) = v.as_u64() {
-        Ok(u)
+        Ok(Some(u))
     } else if let Some(i) = v.as_i64() {
-        Ok(i.max(0) as u64)
+        Ok((i >= 0).then_some(i as u64))
     } else if let Some(f) = v.as_f64() {
-        Ok(if f.is_finite() && f > 0.0 {
-            f.round() as u64
-        } else {
-            0
-        })
+        Ok((f.is_finite() && f >= 0.0).then(|| f.round() as u64))
     } else {
-        Ok(0)
+        Ok(None)
     }
 }
 
-fn deserialize_load_avg<'de, D>(deserializer: D) -> Result<[f64; 3], D::Error>
+fn deserialize_opt_load_avg<'de, D>(deserializer: D) -> Result<Option<[f64; 3]>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let vals: Option<Vec<f64>> = Option::deserialize(deserializer)?;
     let Some(v) = vals else {
-        return Ok([0.0, 0.0, 0.0]);
+        return Ok(None);
     };
-    Ok([
-        v.first().copied().unwrap_or(0.0),
-        v.get(1).copied().unwrap_or(0.0),
-        v.get(2).copied().unwrap_or(0.0),
-    ])
+    if v.len() < 3 {
+        return Ok(None);
+    }
+    Ok(Some([v[0], v[1], v[2]]))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -112,8 +107,8 @@ pub struct OverviewHost {
     pub status: String,
     pub is_local: bool,
     pub meta: OverviewHostMeta,
-    #[serde(default, deserialize_with = "deserialize_u64_flexible")]
-    pub uptime_sec: u64,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_flexible")]
+    pub uptime_sec: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -164,28 +159,28 @@ pub struct CpuCoreUsage {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OverviewCpu {
-    pub pct: f64,
-    pub breakdown: CpuBreakdown,
-    #[serde(default, deserialize_with = "deserialize_load_avg")]
-    pub load_avg: [f64; 3],
-    pub p_freq_mhz: i64,
-    pub s_freq_mhz: i64,
-    pub power_w: f64,
-    pub active_ratio_pct: f64,
+    pub pct: Option<f64>,
+    pub breakdown: Option<CpuBreakdown>,
+    #[serde(default, deserialize_with = "deserialize_opt_load_avg")]
+    pub load_avg: Option<[f64; 3]>,
+    pub p_freq_mhz: Option<i64>,
+    pub s_freq_mhz: Option<i64>,
+    pub power_w: Option<f64>,
+    pub active_ratio_pct: Option<f64>,
     pub cores: Vec<CpuCoreUsage>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OverviewMemory {
-    pub total_gb: f64,
-    pub used_gb: f64,
-    pub pct: f64,
+    pub total_gb: Option<f64>,
+    pub used_gb: Option<f64>,
+    pub pct: Option<f64>,
     pub pressure_pct: Option<i64>,
-    pub pressure_level: i64,
-    pub swap_total_gb: f64,
-    pub swap_used_gb: f64,
-    pub power_w: f64,
+    pub pressure_level: Option<i64>,
+    pub swap_total_gb: Option<f64>,
+    pub swap_used_gb: Option<f64>,
+    pub power_w: Option<f64>,
     pub breakdown: Option<MemoryBreakdown>,
 }
 
@@ -193,23 +188,23 @@ pub struct OverviewMemory {
 #[serde(rename_all = "camelCase", default)]
 pub struct OverviewGpu {
     pub name: String,
-    pub pct: f64,
-    pub freq_mhz: i64,
-    pub mem_used_gb: f64,
-    pub mem_alloc_gb: f64,
-    pub power_w: f64,
+    pub pct: Option<f64>,
+    pub freq_mhz: Option<i64>,
+    pub mem_used_gb: Option<f64>,
+    pub mem_alloc_gb: Option<f64>,
+    pub power_w: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OverviewPower {
-    pub sys_w: f64,
-    pub chip_w: f64,
-    pub dc_in_w: f64,
-    pub cpu_w: f64,
-    pub gpu_w: f64,
-    pub ane_w: f64,
-    pub ram_dcs_w: f64,
+    pub sys_w: Option<f64>,
+    pub chip_w: Option<f64>,
+    pub dc_in_w: Option<f64>,
+    pub cpu_w: Option<f64>,
+    pub gpu_w: Option<f64>,
+    pub ane_w: Option<f64>,
+    pub ram_dcs_w: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -223,9 +218,9 @@ pub struct SensorReading {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OverviewThermal {
-    pub cpu_avg: f64,
-    pub gpu_avg: f64,
-    pub max_temp: f64,
+    pub cpu_avg: Option<f64>,
+    pub gpu_avg: Option<f64>,
+    pub max_temp: Option<f64>,
     pub fan_rpm: Option<i64>,
     pub fan_max_rpm: Option<i64>,
     pub sensors: Vec<SensorReading>,
@@ -234,11 +229,11 @@ pub struct OverviewThermal {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OverviewDisk {
-    pub total_gb: f64,
-    pub used_gb: f64,
-    pub pct: f64,
-    pub read_mb: f64,
-    pub write_mb: f64,
+    pub total_gb: Option<f64>,
+    pub used_gb: Option<f64>,
+    pub pct: Option<f64>,
+    pub read_mb: Option<f64>,
+    pub write_mb: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_read_tb: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -248,8 +243,8 @@ pub struct OverviewDisk {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OverviewNetwork {
-    pub in_mb: f64,
-    pub out_mb: f64,
+    pub in_mb: Option<f64>,
+    pub out_mb: Option<f64>,
     pub interfaces: Vec<NativeNetInterface>,
 }
 
@@ -257,21 +252,17 @@ pub struct OverviewNetwork {
 #[serde(rename_all = "camelCase", default)]
 pub struct HistoryPoint {
     pub ts: i64,
-    pub cpu: f64,
-    pub mem: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<f64>,
+    pub mem: Option<f64>,
     pub mem_pressure: Option<f64>,
-    pub gpu: f64,
-    pub temp: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<f64>,
+    pub temp: Option<f64>,
     pub cpu_temp: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_temp: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sys_power: Option<f64>,
-    pub disk_mb: f64,
-    pub disk_read_mb: f64,
-    pub disk_write_mb: f64,
-    pub net_in_mb: f64,
-    pub net_out_mb: f64,
+    pub disk_mb: Option<f64>,
+    pub disk_read_mb: Option<f64>,
+    pub disk_write_mb: Option<f64>,
+    pub net_in_mb: Option<f64>,
+    pub net_out_mb: Option<f64>,
 }

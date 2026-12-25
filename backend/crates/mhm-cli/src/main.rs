@@ -33,10 +33,14 @@ async fn main() {
 
 async fn run_cli() -> Result<()> {
     let cli = Cli::parse();
+    if let Commands::Serve(args) = cli.command {
+        let cfg = AppConfig::from_env_paths();
+        return commands::serve::run_serve(cfg, args).await;
+    }
     let cfg = AppConfig::from_env();
 
     match cli.command {
-        Commands::Serve(args) => commands::serve::run_serve(cfg, args).await?,
+        Commands::Serve(_) => unreachable!(),
         Commands::Version { json } => commands::update::run_version(&cfg, json)?,
         Commands::Metrics(args) => commands::metrics::run_metrics(cfg, args).await?,
         Commands::Top(args) => commands::metrics::run_top(cfg, args).await?,
@@ -51,7 +55,9 @@ async fn run_cli() -> Result<()> {
             commands::nodes::run_leave(&cfg, skip_launchd, json).await?
         }
         Commands::NodeAgent => commands::nodes::run_node_agent_cmd(cfg).await?,
-        Commands::Doctor { json } => commands::doctor::run_doctor_cmd(cfg, json).await?,
+        Commands::Doctor { host, json } => {
+            commands::doctor::run_doctor_cmd(cfg, host, json).await?
+        }
         Commands::Triage(args) => commands::doctor::run_triage(cfg, args).await?,
         Commands::LogSource { action } => commands::logs::run_log_source(cfg, action).await?,
         Commands::Mcp => commands::serve::run_mcp(cfg).await?,

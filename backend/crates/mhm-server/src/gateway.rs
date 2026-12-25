@@ -23,6 +23,7 @@ use mhm_core::logs::victoria_logs_ingest_url;
 use mhm_core::models::PairedNodeRow;
 
 use crate::response::json_error;
+use crate::routes::JsonBody;
 use crate::state::AppState;
 
 pub(crate) async fn node_ping_handler(State(state): State<AppState>) -> Json<Value> {
@@ -35,11 +36,8 @@ pub(crate) async fn node_ping_handler(State(state): State<AppState>) -> Json<Val
 
 pub(crate) async fn nodes_pair_complete_handler(
     State(state): State<AppState>,
-    body: Result<Json<CompletePairingInput>, axum::extract::rejection::JsonRejection>,
+    JsonBody(input): JsonBody<CompletePairingInput>,
 ) -> Response {
-    let Ok(Json(input)) = body else {
-        return json_error(StatusCode::BAD_REQUEST, "Invalid pairing payload");
-    };
     match state
         .fleet()
         .complete_pairing(state.config(), state.store(), input)
@@ -79,11 +77,8 @@ impl FromRequestParts<AppState> for AuthenticatedNode {
 pub(crate) async fn node_telemetry_handler(
     State(state): State<AppState>,
     AuthenticatedNode(node): AuthenticatedNode,
-    body: Result<Json<NodeTelemetryPayload>, axum::extract::rejection::JsonRejection>,
+    JsonBody(payload): JsonBody<NodeTelemetryPayload>,
 ) -> Response {
-    let Ok(Json(payload)) = body else {
-        return json_error(StatusCode::BAD_REQUEST, "Invalid telemetry payload");
-    };
     state
         .fleet()
         .ingest_telemetry(state.store(), state.alerts(), &node, payload)
@@ -261,11 +256,8 @@ pub(crate) async fn node_rpc_stream_handler(
 pub(crate) async fn node_rpc_result_handler(
     State(state): State<AppState>,
     AuthenticatedNode(node): AuthenticatedNode,
-    body: Result<Json<RpcResponse>, axum::extract::rejection::JsonRejection>,
+    JsonBody(res): JsonBody<RpcResponse>,
 ) -> Response {
-    let Ok(Json(res)) = body else {
-        return json_error(StatusCode::BAD_REQUEST, "Invalid RPC result");
-    };
     let matched = state.fleet().resolve_rpc_result(&node.id, res).await;
     Json(json!({ "ok": true, "matched": matched })).into_response()
 }

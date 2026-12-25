@@ -362,12 +362,21 @@ async fn query_victoria_lines(
         cfg.victoria_logs_url,
         urlencoding::encode(query)
     );
-    let res = client.get(&url).timeout(timeout).send().await?;
+    let res = client
+        .get(&url)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(|e| anyhow!("无法连接日志库 VictoriaLogs：{e}"))?;
     let status = res.status();
     let body = res.text().await.unwrap_or_default();
     if !status.is_success() {
         let preview: String = body.chars().take(200).collect();
-        return Err(anyhow!("VictoriaLogs {}: {}", status.as_u16(), preview));
+        return Err(anyhow!(
+            "日志库 VictoriaLogs 返回错误（HTTP {}）：{}",
+            status.as_u16(),
+            preview
+        ));
     }
     Ok(body
         .lines()

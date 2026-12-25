@@ -5,13 +5,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use crate::config::{
-    detect_docker_socket, DEFAULT_BESZEL_AGENT_PORT, DEFAULT_BESZEL_HUB_PORT, DEFAULT_GATEWAY_PORT,
-    DEFAULT_PORT, DEFAULT_VICTORIA_LOGS_PORT,
-};
+use crate::config::{detect_docker_socket, AppConfig, DEFAULT_BESZEL_AGENT_PORT};
 use crate::deploy::launchd;
 use crate::deploy::paths::DeployPaths;
 use crate::docker::{list_docker_containers, DockerContainerInfo};
+use crate::services::targets::MonitoredTargets;
 use crate::util::{run_cmd_stdout, sanitize_service_id, strip_k8s_pod_suffix};
 
 static IGNORED_PROC_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -19,17 +17,12 @@ static IGNORED_PROC_RE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 
-fn is_ignored_port(port: u16) -> bool {
-    matches!(
-        port,
-        DEFAULT_BESZEL_HUB_PORT
-            | DEFAULT_PORT
-            | DEFAULT_GATEWAY_PORT
-            | DEFAULT_VICTORIA_LOGS_PORT
-            | DEFAULT_BESZEL_AGENT_PORT
-            | 5000
-            | 7000
-    )
+fn is_ignored_port(port: u16, cfg: &AppConfig) -> bool {
+    port == cfg.port
+        || port == cfg.gateway_port
+        || port == cfg.victoria_logs_port()
+        || port == cfg.beszel_port()
+        || matches!(port, DEFAULT_BESZEL_AGENT_PORT | 5000 | 7000)
 }
 
 fn well_known_port(port: u16) -> Option<(&'static str, &'static str, Option<&'static str>)> {
@@ -72,12 +65,11 @@ fn unescape_lsof_proc(raw: &str) -> String {
     out
 }
 
-pub async fn discover_local_services(existing_blob: &str) -> Value {
-    let lower_blob = existing_blob.to_lowercase();
+pub async fn discover_local_services(cfg: &AppConfig, monitored: &MonitoredTargets) -> Value {
     let (ports, containers, agents) = tokio::join!(
-        discover_listening_ports(&lower_blob),
-        discover_docker_containers(&lower_blob),
-        discover_launch_agents(&lower_blob),
+        discover_listening_ports(cfg, monitored),
+        discover_docker_containers(monitored),
+        discover_launch_agents(monitored),
     );
     let mut candidates = Vec::with_capacity(ports.len() + containers.len() + agents.len());
     candidates.extend(ports);
@@ -89,7 +81,7 @@ pub async fn discover_local_services(existing_blob: &str) -> Value {
     })
 }
 
-async fn discover_listening_ports(existing_blob: &str) -> Vec<Value> {
+async fn discover_listening_ports(cfg: &AppConfig, monitored: &MonitoredTargets) -> Vec<Value> {
     let Some(stdout) = run_cmd_stdout("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN"], 4000, &[]).await
     else {
         return Vec::new();
@@ -109,7 +101,11 @@ async fn discover_listening_ports(existing_blob: &str) -> Vec<Value> {
         let Ok(port) = port_str.parse::<u16>() else {
             continue;
         };
-        if port == 0 || port > 49000 || is_ignored_port(port) || IGNORED_PROC_RE.is_match(&proc) {
+        if port == 0
+            || port > 49000
+            || is_ignored_port(port, cfg)
+            || IGNORED_PROC_RE.is_match(&proc)
+        {
             continue;
         }
         by_port
@@ -124,9 +120,7 @@ async fn discover_listening_ports(existing_blob: &str) -> Vec<Value> {
             Some((name, _, _)) => format!("{name} (:{port})"),
             None => format!("{proc} (:{port})"),
         };
-        let already = existing_blob.contains(&format!(":{port}"))
-            || existing_blob.contains(&format!("\"port\":{port}"))
-            || existing_blob.contains(&format!("\"local_port\":{port}"));
+        let already = monitored.matches_local_port(port);
         let check = match known {
             Some((_, "http", path)) => json!({
                 "type": "http",
@@ -166,16 +160,16 @@ async fn discover_listening_ports(existing_blob: &str) -> Vec<Value> {
     out
 }
 
-async fn discover_docker_containers(existing_blob: &str) -> Vec<Value> {
+async fn discover_docker_containers(monitored: &MonitoredTargets) -> Vec<Value> {
     let Some(sock) = detect_docker_socket() else {
         return Vec::new();
     };
-    discover_docker_containers_from_socket(&sock, existing_blob).await
+    discover_docker_containers_from_socket(&sock, monitored).await
 }
 
 pub(crate) fn docker_containers_to_discovery_candidates(
     list: &[DockerContainerInfo],
-    existing_blob: &str,
+    monitored: &MonitoredTargets,
 ) -> Vec<Value> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -202,7 +196,7 @@ pub(crate) fn docker_containers_to_discovery_candidates(
             if !seen.insert(key.clone()) {
                 continue;
             }
-            let already = existing_blob.contains(&prefix.to_lowercase());
+            let already = monitored.matches_k8s_pod(ns, pod);
             out.push(json!({
                 "key": key,
                 "kind": "container",
@@ -230,7 +224,7 @@ pub(crate) fn docker_containers_to_discovery_candidates(
             if !seen.insert(key.clone()) {
                 continue;
             }
-            let already = existing_blob.contains(&raw_name.to_lowercase());
+            let already = monitored.matches_docker_in_list(c, list);
             out.push(json!({
                 "key": key,
                 "kind": "container",
@@ -259,15 +253,15 @@ pub(crate) fn docker_containers_to_discovery_candidates(
 
 pub(crate) async fn discover_docker_containers_from_socket(
     sock: &std::path::Path,
-    existing_blob: &str,
+    monitored: &MonitoredTargets,
 ) -> Vec<Value> {
     let Some(list) = list_docker_containers(sock, Duration::from_secs(3)).await else {
         return Vec::new();
     };
-    docker_containers_to_discovery_candidates(&list, existing_blob)
+    docker_containers_to_discovery_candidates(&list, monitored)
 }
 
-async fn discover_launch_agents(existing_blob: &str) -> Vec<Value> {
+async fn discover_launch_agents(monitored: &MonitoredTargets) -> Vec<Value> {
     let dir = DeployPaths::from_home().launch_agents_dir;
     let Ok(rd) = std::fs::read_dir(&dir) else {
         return Vec::new();
@@ -295,8 +289,7 @@ async fn discover_launch_agents(existing_blob: &str) -> Vec<Value> {
         } else {
             label.to_string()
         };
-        let already = existing_blob.contains(&label.to_lowercase())
-            || existing_blob.contains(&short_name.to_lowercase());
+        let already = monitored.matches_launchd(label);
         let subtitle = match pid {
             Some(p) if p != "-" => format!("LaunchAgent · 运行中 (PID {p})"),
             _ => "LaunchAgent · 已安装（当前未常驻）".to_string(),
@@ -329,7 +322,167 @@ async fn discover_launch_agents(existing_blob: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::test_config;
     use crate::docker::parse_docker_containers;
+    use crate::services::definitions::{AtomicCheckDef, ServiceDef};
+    use crate::services::targets::LocalHostIdentity;
+
+    #[test]
+    fn exact_monitored_target_matching_rejects_substrings_and_remote_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(dir.path());
+        let local = LocalHostIdentity {
+            host_name: "hub-mac".into(),
+            lan_ip: "192.168.1.10".into(),
+            tailscale_ip: "100.64.0.10".into(),
+        };
+        let defs = vec![
+            ServiceDef {
+                id: "svc-ports".into(),
+                name: "Ports".into(),
+                checks: Some(vec![
+                    // Local port 18080 and invalid port 80801 must NOT match 8080
+                    AtomicCheckDef {
+                        check_type: "tcp".into(),
+                        host: Some("127.0.0.1".into()),
+                        port: Some(18080),
+                        ..Default::default()
+                    },
+                    AtomicCheckDef {
+                        check_type: "http".into(),
+                        url: Some("http://127.0.0.1:80801/health".into()),
+                        ..Default::default()
+                    },
+                    AtomicCheckDef {
+                        check_type: "tcp".into(),
+                        host: Some("127.0.0.1".into()),
+                        port: Some(8081),
+                        ..Default::default()
+                    },
+                    // Remote NAS port 8080 must NOT match local 8080
+                    AtomicCheckDef {
+                        check_type: "tcp".into(),
+                        host: Some("192.168.1.99".into()),
+                        port: Some(8080),
+                        ..Default::default()
+                    },
+                    // Local LAN IP port 3000 DOES match local 3000
+                    AtomicCheckDef {
+                        check_type: "http".into(),
+                        url: Some("http://192.168.1.10:3000/health".into()),
+                        ..Default::default()
+                    },
+                    // Container "my-api-server" must NOT match container "api"
+                    AtomicCheckDef {
+                        check_type: "docker".into(),
+                        container: Some("my-api-server".into()),
+                        ..Default::default()
+                    },
+                    // K8s pod prefix in default namespace
+                    AtomicCheckDef {
+                        check_type: "k8s_pod".into(),
+                        namespace: Some("default".into()),
+                        prefix: Some("web-app".into()),
+                        ..Default::default()
+                    },
+                    // Launchd exact label
+                    AtomicCheckDef {
+                        check_type: "launchd".into(),
+                        launchd_label: Some("com.example.sync-worker".into()),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            },
+            // Built-in hermes_health exposes its launchd_label + local url port
+            ServiceDef {
+                id: "hermes".into(),
+                name: "Hermes".into(),
+                svc_type: Some("hermes_health".into()),
+                extra: [
+                    ("url".into(), json!("http://127.0.0.1:8642/health/detailed")),
+                    ("launchd_label".into(), json!("ai.hermes.gateway")),
+                ]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+        ];
+
+        let targets = MonitoredTargets::from_definitions(&cfg, &defs, &local);
+        // Port 18080/80801/8081 vs 8080/808 & remote port 8080
+        assert!(targets.matches_local_port(18080));
+        assert!(targets.matches_local_port(8081));
+        assert!(!targets.matches_local_port(8080));
+        assert!(!targets.matches_local_port(808));
+        assert!(targets.matches_local_port(3000));
+        assert!(targets.matches_local_port(8642));
+
+        // Docker keyword matching + exact-match precedence
+        let mk_ctr = |name: &str, short_id: &str, state: &str| DockerContainerInfo {
+            short_id: short_id.into(),
+            name: name.into(),
+            image: "img:latest".into(),
+            state: Some(state.into()),
+            status: Some(state.into()),
+            labels: Default::default(),
+        };
+        let list_basic = vec![
+            mk_ctr("my-api-server", "aaa", "running"),
+            mk_ctr("api", "bbb", "running"),
+            mk_ctr("my-api-server-2", "ccc", "running"),
+        ];
+        // Exact match "my-api-server" wins over substring "my-api-server-2", and "api" is not hit
+        assert!(targets.matches_docker_in_list(&list_basic[0], &list_basic));
+        assert!(!targets.matches_docker_in_list(&list_basic[1], &list_basic));
+        assert!(!targets.matches_docker_in_list(&list_basic[2], &list_basic));
+
+        // Keyword target "web" matches compose-generated "proj-web-1" (both probe & discovery)
+        let mut kw_targets = MonitoredTargets::default();
+        kw_targets.add_container("web");
+        let list_web = vec![mk_ctr("proj-web-1", "w111", "running")];
+        assert!(kw_targets.matches_docker_in_list(&list_web[0], &list_web));
+        let web_disc = docker_containers_to_discovery_candidates(&list_web, &kw_targets);
+        assert_eq!(web_disc[0]["alreadyMonitored"], json!(true));
+
+        // Exact match "api" takes precedence over earlier exited "api-old"
+        let mut api_targets = MonitoredTargets::default();
+        api_targets.add_container("api");
+        let list_api = vec![
+            mk_ctr("api-old", "old1", "exited"),
+            mk_ctr("api", "cur1", "running"),
+        ];
+        assert!(!api_targets.matches_docker_in_list(&list_api[0], &list_api));
+        assert!(api_targets.matches_docker_in_list(&list_api[1], &list_api));
+        let api_disc = docker_containers_to_discovery_candidates(&list_api, &api_targets);
+        let disc_by_title: std::collections::HashMap<_, _> = api_disc
+            .iter()
+            .map(|v| {
+                (
+                    v["title"].as_str().unwrap(),
+                    v["alreadyMonitored"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert!(disc_by_title["api"]);
+        assert!(!disc_by_title["api-old"]);
+
+        // K8s pod namespace + prefix match, AND empty prefix matches whole namespace only
+        assert!(targets.matches_k8s_pod("default", "web-app-6d49f-x1"));
+        assert!(!targets.matches_k8s_pod("kube-system", "web-app-6d49f-x1"));
+        assert!(!targets.matches_k8s_pod("default", "other-web-app-1"));
+
+        let mut ns_only_targets = MonitoredTargets::default();
+        ns_only_targets.add_k8s_pod("prod", "");
+        assert!(ns_only_targets.matches_k8s_pod("prod", "any-pod-123"));
+        assert!(!ns_only_targets.matches_k8s_pod("staging", "any-pod-123"));
+
+        // Launchd exact label match (short suffix or prefix does not match)
+        assert!(targets.matches_launchd("com.example.sync-worker"));
+        assert!(targets.matches_launchd("ai.hermes.gateway"));
+        assert!(!targets.matches_launchd("com.example.sync-worker.extra"));
+        assert!(!targets.matches_launchd("sync-worker"));
+    }
 
     #[test]
     fn parsed_docker_containers_preserve_all_three_consumer_semantics() {
@@ -377,7 +530,6 @@ mod tests {
         assert!(parsed[3].should_skip());
         assert!(parsed[4].should_skip());
 
-        // 1. Telemetry: skips unnamed & k8s_POD_; Status ?? State ?? "running"
         let tel_rows = crate::host::workloads::docker_containers_to_telemetry_rows(
             &parsed,
             &std::collections::HashMap::new(),
@@ -393,8 +545,7 @@ mod tests {
         assert_eq!(tel_by_name["bare-no-state-or-status"].status, "running");
         assert_eq!(tel_by_name["bare-no-state-or-status"].health, 0);
 
-        // 2. Discovery: skips unnamed & k8s_POD_; Status ?? "Running"
-        let disc = docker_containers_to_discovery_candidates(&parsed, "");
+        let disc = docker_containers_to_discovery_candidates(&parsed, &MonitoredTargets::default());
         assert_eq!(disc.len(), 3);
         let worker_disc = disc
             .iter()
@@ -410,7 +561,6 @@ mod tests {
             .unwrap();
         assert!(bare_disc["subtitle"].as_str().unwrap().ends_with("Running"));
 
-        // 3. Probes use parsed DockerContainerInfo directly: keeps ALL 5 (no skip); Option fields stay None when absent
         assert_eq!(parsed.len(), 5);
         assert_eq!(parsed[1].name, "worker-no-status");
         assert_eq!(parsed[1].state.as_deref(), Some("running"));

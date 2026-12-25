@@ -1,17 +1,21 @@
-use anyhow::{anyhow, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 
 use crate::app::context::AppContext;
-use crate::fleet::hub_ipc::query_hub_internal;
+use crate::app::error::{AppError, AppResult};
+use crate::fleet::hub_ipc::{query_hub_internal, HubIpcError};
 use crate::fleet::registry::NodeRegistry;
-use crate::fleet::NodeServicesUpdate;
+use crate::fleet::{NodeServicesUpdate, RotateTokenOutput, UnpairOutput};
 use crate::host::overview::{HostOverview, OverviewRange};
 use crate::host::workloads::{HostProcess, NativeContainerRow};
 use crate::models::{HostSummary, PairedNodeRow, ServiceStatusSnapshot};
+use crate::services::definitions::ServiceConfigIssue;
 use crate::version::get_build_meta;
+
+const HUB_IPC_UNAVAILABLE_MSG: &str =
+    "无法连接运行中的 Hub 本地接口（请确认 Hub 服务 local.monitor.web 正在运行）";
 
 /// Single source of truth for RPC methods allowed over read-only internal IPC
 /// and read-only CLI/MCP paths.
@@ -31,6 +35,10 @@ pub fn is_readonly_rpc_method(method: &str) -> bool {
     READONLY_NODE_RPC_METHODS.contains(method)
 }
 
+fn map_hub_ipc_error(err: HubIpcError) -> AppError {
+    AppError::from_http_status(err.status, err.message)
+}
+
 fn node_registry(ctx: &AppContext) -> Arc<NodeRegistry> {
     ctx.hub
         .as_ref()
@@ -39,6 +47,10 @@ fn node_registry(ctx: &AppContext) -> Arc<NodeRegistry> {
 }
 
 pub async fn list_managed_hosts(ctx: &AppContext) -> Vec<HostSummary> {
+    list_managed_hosts_with_status(ctx).await.0
+}
+
+pub async fn list_managed_hosts_with_status(ctx: &AppContext) -> (Vec<HostSummary>, bool) {
     if ctx.hub.is_none() {
         if let Ok(Some(ipc)) = query_hub_internal(
             &ctx.config,
@@ -52,7 +64,7 @@ pub async fn list_managed_hosts(ctx: &AppContext) -> Vec<HostSummary> {
         {
             if let Some(hosts_val) = ipc.get("hosts") {
                 if let Ok(hosts) = serde_json::from_value::<Vec<HostSummary>>(hosts_val.clone()) {
-                    return hosts;
+                    return (hosts, true);
                 }
             }
         }
@@ -66,19 +78,21 @@ pub async fn list_managed_hosts(ctx: &AppContext) -> Vec<HostSummary> {
         .map(|h| h.boot_meta.clone())
         .unwrap_or_else(|| get_build_meta(&ctx.config.data_dir));
     fleet
-        .list_managed_hosts(&ctx.config, &ctx.store, &col, &boot)
+        .list_managed_hosts_with_status(&ctx.config, &ctx.store, &col, &boot)
         .await
 }
 
 /// When running outside the Hub server (CLI / stdio MCP), tries fetching a host
 /// overview from the running Hub over internal loopback IPC first.
+/// Propagates Hub HTTP errors (such as 404 unknown host) verbatim instead of
+/// falling back to local sampling.
 pub(crate) async fn try_fetch_hub_overview(
     ctx: &AppContext,
     query: Option<&str>,
     range: OverviewRange,
-) -> Option<HostOverview> {
+) -> AppResult<Option<HostOverview>> {
     if ctx.hub.is_some() {
-        return None;
+        return Ok(None);
     }
     let mut api_path = format!(
         "/api/internal/nodes/overview?range={}",
@@ -88,10 +102,15 @@ pub(crate) async fn try_fetch_hub_overview(
         api_path.push_str("&host=");
         api_path.push_str(&urlencoding::encode(h));
     }
-    let val = query_hub_internal(&ctx.config, &ctx.http, &api_path, "GET", None, 4000)
+    let Some(val) = query_hub_internal(&ctx.config, &ctx.http, &api_path, "GET", None, 4000)
         .await
-        .ok()??;
-    serde_json::from_value::<HostOverview>(val).ok()
+        .map_err(map_hub_ipc_error)?
+    else {
+        return Ok(None);
+    };
+    let ov = serde_json::from_value::<HostOverview>(val)
+        .map_err(|e| AppError::upstream(format!("解析 Hub 概览响应失败：{e}")))?;
+    Ok(Some(ov))
 }
 
 pub(crate) async fn paired_node_overview(
@@ -109,7 +128,7 @@ pub(crate) async fn paired_node_workloads(
     node: &PairedNodeRow,
     include_containers: bool,
     include_processes: bool,
-) -> (Vec<NativeContainerRow>, Vec<HostProcess>) {
+) -> AppResult<(Vec<NativeContainerRow>, Vec<HostProcess>)> {
     let mut containers = Vec::new();
     let mut processes = Vec::new();
     if let Some(hub) = &ctx.hub {
@@ -119,44 +138,53 @@ pub(crate) async fn paired_node_workloads(
         if include_processes {
             processes = hub.fleet.get_node_processes(&node.id).await;
         }
-        return (containers, processes);
+        return Ok((containers, processes));
     }
 
     let api_path = format!(
         "/api/internal/nodes/workloads?host={}",
         urlencoding::encode(&node.name)
     );
-    if let Ok(Some(ipc)) =
-        query_hub_internal(&ctx.config, &ctx.http, &api_path, "GET", None, 4000).await
-    {
-        if include_containers {
-            if let Some(arr) = ipc.get("containers") {
-                containers = serde_json::from_value(arr.clone()).unwrap_or_default();
-            }
-        }
-        if include_processes {
-            if let Some(arr) = ipc.get("processes") {
-                processes = serde_json::from_value(arr.clone()).unwrap_or_default();
-            }
+    let ipc = query_hub_internal(&ctx.config, &ctx.http, &api_path, "GET", None, 4000)
+        .await
+        .map_err(map_hub_ipc_error)?
+        .ok_or_else(|| AppError::upstream(HUB_IPC_UNAVAILABLE_MSG))?;
+    if include_containers {
+        if let Some(arr) = ipc.get("containers") {
+            containers = serde_json::from_value(arr.clone()).unwrap_or_default();
         }
     }
-    (containers, processes)
+    if include_processes {
+        if let Some(arr) = ipc.get("processes") {
+            processes = serde_json::from_value(arr.clone()).unwrap_or_default();
+        }
+    }
+    Ok((containers, processes))
 }
 
-pub async fn paired_node_services(
+pub struct PairedNodeServicesData {
+    pub checked_at: i64,
+    pub interval_seconds: Option<u64>,
+    pub config_issues: Vec<ServiceConfigIssue>,
+    pub services: Vec<ServiceStatusSnapshot>,
+}
+
+pub async fn paired_node_services_full(
     ctx: &AppContext,
     node: &PairedNodeRow,
     range: &str,
-) -> (i64, Vec<ServiceStatusSnapshot>) {
+    require_live_ipc: bool,
+) -> AppResult<PairedNodeServicesData> {
     if ctx.hub.is_none() {
         let api_path = format!(
             "/api/internal/nodes/services?host={}&range={}",
             urlencoding::encode(&node.name),
             urlencoding::encode(range)
         );
-        if let Ok(Some(ipc)) =
-            query_hub_internal(&ctx.config, &ctx.http, &api_path, "GET", None, 4000).await
-        {
+        let ipc_opt = query_hub_internal(&ctx.config, &ctx.http, &api_path, "GET", None, 4000)
+            .await
+            .map_err(map_hub_ipc_error)?;
+        if let Some(ipc) = ipc_opt {
             if let Some(arr) = ipc.get("services") {
                 if let Ok(list) = serde_json::from_value::<Vec<ServiceStatusSnapshot>>(arr.clone())
                 {
@@ -171,37 +199,46 @@ pub async fn paired_node_services(
                                 Utc::now().timestamp_millis()
                             }
                         });
-                    return (checked_at, list);
+                    let interval_seconds = ipc.get("intervalSeconds").and_then(|v| v.as_u64());
+                    let config_issues = ipc
+                        .get("configIssues")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    return Ok(PairedNodeServicesData {
+                        checked_at,
+                        interval_seconds,
+                        config_issues,
+                        services: list,
+                    });
                 }
             }
+        } else if require_live_ipc {
+            return Err(AppError::upstream(HUB_IPC_UNAVAILABLE_MSG));
         }
     }
 
     let fleet = node_registry(ctx);
     let checked_at = fleet.get_node_live_checked_at(node).await;
-    let items = fleet
+    let (interval_seconds, config_issues) = fleet.get_node_service_meta(&node.id).await;
+    let services = fleet
         .get_node_services_for_range(&ctx.store, node, range)
         .await;
-    (checked_at, items)
+    Ok(PairedNodeServicesData {
+        checked_at,
+        interval_seconds,
+        config_issues,
+        services,
+    })
 }
 
 pub(crate) async fn update_paired_node_services(
     ctx: &AppContext,
     node: &PairedNodeRow,
-    services: Vec<ServiceStatusSnapshot>,
-    checked_at: Option<i64>,
+    update: NodeServicesUpdate,
 ) {
     if let Some(hub) = &ctx.hub {
         hub.fleet
-            .update_node_services(
-                &ctx.store,
-                &hub.alerts,
-                node,
-                NodeServicesUpdate {
-                    services,
-                    checked_at,
-                },
-            )
+            .update_node_services(&ctx.store, &hub.alerts, node, update)
             .await;
     }
 }
@@ -211,49 +248,85 @@ pub(crate) async fn call_readonly_node_rpc(
     node_id: &str,
     method: &str,
     params: Value,
-) -> Result<Value> {
+) -> AppResult<Value> {
     if !is_readonly_rpc_method(method) {
-        return Err(anyhow!(
-            "Forbidden: RPC method \"{method}\" is not allowed on read-only IPC"
-        ));
+        return Err(AppError::invalid_input(format!(
+            "只读内部接口不允许调用 RPC 方法 \"{method}\""
+        )));
     }
     call_node_rpc(ctx, node_id, method, params, 15_000).await
 }
 
-pub(crate) async fn call_node_rpc(
+pub async fn call_node_rpc(
     ctx: &AppContext,
     node_id: &str,
     method: &str,
     params: Value,
     timeout_ms: u64,
-) -> Result<Value> {
+) -> AppResult<Value> {
     if let Some(hub) = &ctx.hub {
         return hub
             .fleet
             .call_node_rpc(&ctx.store, node_id, method, params, timeout_ms)
-            .await;
+            .await
+            .map_err(AppError::from);
     }
     if !is_readonly_rpc_method(method) {
-        return Err(anyhow!(
-            "Node RPC method \"{method}\" requires running Hub server"
-        ));
+        return Err(AppError::unsupported(format!(
+            "子节点 RPC 方法 \"{method}\" 需要通过运行中的 Hub 服务端执行"
+        )));
     }
     let path = format!("/api/internal/nodes/{}/rpc", urlencoding::encode(node_id));
     let body = json!({ "method": method, "params": params });
     let resp = query_hub_internal(&ctx.config, &ctx.http, &path, "POST", Some(&body), 18_000)
-        .await?
-        .ok_or_else(|| {
-            anyhow!("Hub internal IPC unavailable (ensure local.monitor.web is running on Hub)")
-        })?;
+        .await
+        .map_err(map_hub_ipc_error)?
+        .ok_or_else(|| AppError::upstream(HUB_IPC_UNAVAILABLE_MSG))?;
     if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        return Err(anyhow!(
-            "{}",
+        return Err(AppError::upstream(
             resp.get("error")
                 .and_then(|v| v.as_str())
-                .unwrap_or("Remote RPC failed")
+                .unwrap_or("子节点 RPC 调用失败"),
         ));
     }
     Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+}
+
+pub async fn rotate_paired_node_token(
+    ctx: &AppContext,
+    node_id: &str,
+) -> AppResult<RotateTokenOutput> {
+    let hub = ctx
+        .hub
+        .as_ref()
+        .ok_or_else(|| AppError::unsupported("轮换子节点令牌需要通过 Hub 服务端执行"))?;
+    hub.fleet
+        .rotate_node_token(&ctx.store, node_id)
+        .await
+        .map_err(AppError::from)
+}
+
+pub async fn unpair_paired_node(ctx: &AppContext, node_id: &str) -> AppResult<UnpairOutput> {
+    let hub = ctx
+        .hub
+        .as_ref()
+        .ok_or_else(|| AppError::unsupported("解绑子节点需要通过 Hub 服务端执行"))?;
+    hub.fleet
+        .unpair_node(&ctx.store, &hub.alerts, node_id)
+        .await
+        .map_err(AppError::from)
+}
+
+pub async fn trigger_paired_node_update(
+    ctx: &AppContext,
+    node_id: &str,
+    version: Option<&str>,
+) -> AppResult<Value> {
+    let params = match version {
+        Some(v) => json!({ "version": v }),
+        None => json!({}),
+    };
+    call_node_rpc(ctx, node_id, "trigger_update", params, 15_000).await
 }
 
 #[cfg(test)]

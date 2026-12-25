@@ -152,8 +152,8 @@ pub(super) async fn read_mcp_resource(
 ) -> std::result::Result<Value, McpRpcError> {
     let payload = match uri {
         "monitor://nodes/list" => build_nodes_list_payload(ctx).await,
-        "monitor://host/overview" => get_host_metrics(ctx, None, "1h", false).await,
-        "monitor://services/status" => get_services_overview(ctx, None, "24h", false).await,
+        "monitor://host/overview" => get_host_metrics(ctx, None, "1h", false).await?,
+        "monitor://services/status" => get_services_overview(ctx, None, "24h", false).await?,
         "monitor://alerts/recent" => json!(get_alerts_overview(ctx, 20).await?),
         other => {
             return Err(McpRpcError::new(

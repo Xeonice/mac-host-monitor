@@ -158,10 +158,27 @@
   grid-template-columns: 78px minmax(170px, 230px) 84px 142px minmax(180px, 1fr);
 }
 .tbl-grid-rules {
-  grid-template-columns: minmax(120px, 1fr) 104px 112px 54px;
+  grid-template-columns: minmax(0, 1fr) 132px 112px 54px;
 }
 .tbl-grid-events {
-  grid-template-columns: 74px minmax(120px, 1fr) 128px;
+  grid-template-columns: 72px minmax(0, 1fr) 160px;
+}
+.tbl-grid-rules .tbl-hcell,
+.tbl-grid-rules .tbl-cell,
+.tbl-grid-events .tbl-hcell,
+.tbl-grid-events .tbl-cell {
+  padding: 8px 6px;
+}
+.tbl-cell-wrap {
+  white-space: normal;
+  overflow-wrap: break-word;
+  line-height: 1.35;
+}
+.tbl-grid-events .pill-tag {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tbl-hcell {
@@ -235,6 +252,7 @@
   background: var(--w-card-sub);
   color: var(--w-text-2);
   font-weight: 500;
+  white-space: nowrap;
 }
 .pill-tag.warn { background: var(--w-orange-soft); color: var(--w-orange); }
 .pill-tag.down { background: var(--w-red-soft); color: var(--w-red); }

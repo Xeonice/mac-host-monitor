@@ -5,6 +5,7 @@ use mhm_core::app::nodes::list_managed_hosts;
 use mhm_core::app::onboarding::get_node_onboarding_info;
 use mhm_core::config::AppConfig;
 use mhm_core::deploy::plist::LABEL_NODE;
+use mhm_core::deploy::vector::{user_managed_hub_warning, VectorSetupStatus};
 use mhm_core::host::system::collect_local_machine_meta;
 use mhm_core::node::agent::run_node_agent;
 use mhm_core::node::membership::{join_hub, leave_hub, JoinHubOpts};
@@ -12,7 +13,7 @@ use mhm_core::store::MonitorStore;
 
 use super::open_standalone_ctx;
 use crate::args::JoinArgs;
-use crate::output::print_json;
+use crate::output::{fmt_opt_f64, print_json};
 
 pub(crate) async fn run_join(cfg: &AppConfig, args: JoinArgs) -> Result<()> {
     let http = reqwest::Client::new();
@@ -41,15 +42,45 @@ pub(crate) async fn run_join(cfg: &AppConfig, args: JoinArgs) -> Result<()> {
         if !res.node_plist.is_empty() {
             println!("  Agent:  {} ({})", LABEL_NODE, res.node_plist);
         }
-        if res.vector_configured {
-            println!("  Vector: 已配置转发日志至 Hub (/api/node/logs/ingest)");
+        match &res.vector_status {
+            VectorSetupStatus::Configured => {
+                println!("  Vector: 已配置转发日志至 Hub (/api/node/logs/ingest)");
+            }
+            VectorSetupStatus::VectorMissing => {
+                eprintln!(
+                    "[WARN] 未检测到 vector，当前不会向 Hub 转发日志。安装后可执行：\n  brew install vectordotdev/brew/vector && mhm deploy sync-vector-sinks"
+                );
+            }
+            VectorSetupStatus::LaunchdFailed { reason } => {
+                eprintln!(
+                    "[WARN] 加载 local.monitor.vector 失败（{reason}），当前不会向 Hub 转发日志。处理后可执行：\n  mhm deploy sync-vector-sinks"
+                );
+            }
+            VectorSetupStatus::UserManaged { .. } => {
+                eprintln!("[WARN] {}", user_managed_hub_warning(&res.hub_url));
+            }
+            VectorSetupStatus::Error { file, reason } => {
+                eprintln!(
+                    "[WARN] 处理 Vector 配置 {file} 失败（{reason}），当前不会向 Hub 转发日志。处理后可执行：\n  mhm deploy sync-vector-sinks"
+                );
+            }
+        }
+        for err in &res.vector_errors {
+            let already_reported = match &res.vector_status {
+                VectorSetupStatus::Error { file, .. } => file == &err.file,
+                VectorSetupStatus::LaunchdFailed { .. } => err.file == "local.monitor.vector.plist",
+                _ => false,
+            };
+            if !already_reported {
+                eprintln!("[WARN] 更新 Vector 配置 {} 失败：{}", err.file, err.error);
+            }
         }
     }
     Ok(())
 }
 
 pub(crate) async fn run_leave(cfg: &AppConfig, skip_launchd: bool, as_json: bool) -> Result<()> {
-    let res = leave_hub(cfg, skip_launchd).await;
+    let res = leave_hub(cfg, skip_launchd).await?;
     if as_json {
         print_json(&res)?;
     } else {
@@ -57,6 +88,21 @@ pub(crate) async fn run_leave(cfg: &AppConfig, skip_launchd: bool, as_json: bool
             "[OK] 已退出配对（原节点：{}）",
             res.previous_node.as_deref().unwrap_or("none")
         );
+        if res.local_hub_services_stopped {
+            let cmd = res
+                .restart_hint
+                .as_deref()
+                .unwrap_or("./scripts/manage.sh start");
+            eprintln!(
+                "提示：本机原有 Hub / VictoriaLogs 服务当前处于停止状态，日志已切回本机但尚未入库；请执行 {cmd} 恢复本机服务。"
+            );
+        }
+        for file in &res.unmanaged_warnings {
+            eprintln!("提示：用户自定义配置文件 {file} 中仍包含旧 Hub 地址，请手动检查更新。");
+        }
+        for err in &res.vector_errors {
+            eprintln!("[WARN] 清理 Vector 配置 {} 失败：{}", err.file, err.error);
+        }
     }
     Ok(())
 }
@@ -102,10 +148,7 @@ pub(crate) async fn run_nodes(cfg: AppConfig, as_json: bool) -> Result<()> {
                 let status = h.status.to_uppercase();
                 let role = h.role.as_deref().unwrap_or("host");
                 let ver = h.agent_version.as_deref().unwrap_or("");
-                let cpu = h
-                    .cpu_pct
-                    .map(|c| format!("{c:.1}%"))
-                    .unwrap_or_else(|| "-".to_string());
+                let cpu = fmt_opt_f64(h.cpu_pct, 1, "%");
                 println!(
                     "  [{status:<3}] {:<24} ({role:<6})  CPU={cpu:<6}  {ver}",
                     h.name

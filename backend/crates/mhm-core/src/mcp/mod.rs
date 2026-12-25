@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::app::context::AppContext;
+use crate::app::error::AppError;
 use crate::mcp::calls::handle_mcp_tool_call;
 use crate::mcp::resources::{build_prompt_messages, mcp_prompts, mcp_resources, read_mcp_resource};
 use crate::mcp::tools::mcp_tools;
@@ -35,6 +36,12 @@ impl McpRpcError {
 
 impl From<anyhow::Error> for McpRpcError {
     fn from(err: anyhow::Error) -> Self {
+        Self::new(-32603, err.to_string())
+    }
+}
+
+impl From<AppError> for McpRpcError {
+    fn from(err: AppError) -> Self {
         Self::new(-32603, err.to_string())
     }
 }

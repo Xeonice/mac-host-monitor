@@ -1,6 +1,7 @@
 pub mod alerts;
 pub mod context;
 pub mod doctor;
+pub mod error;
 pub mod hosts;
 pub mod log_sources;
 pub mod nodes;

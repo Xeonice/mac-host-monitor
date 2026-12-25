@@ -1,7 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../../shared/api';
+import { useAsyncResource } from '../../shared/hooks/useAsyncResource';
 import type { HostSummary, NodesStreamPayload } from '../../shared/types';
 import { pickSelectedHost } from '../hostDisplay';
+import type { HostListViewState } from '../HostListState';
 
 export interface PairedNotice {
   nodeId?: string;
@@ -9,41 +11,58 @@ export interface PairedNotice {
   ts: number;
 }
 
+const EMPTY_HOSTS: HostSummary[] = [];
+
 export function useHosts() {
-  const [hosts, setHosts] = useState<HostSummary[]>([]);
+  const { data, loading, error, lastLoadedAt, reload, setData } = useAsyncResource<HostSummary[]>(
+    () => api.getHosts().then((r) => r.hosts),
+    [],
+  );
+
+  const hosts = data ?? EMPTY_HOSTS;
   const [selectedHost, setSelectedHost] = useState('');
   const [latestPairedNotice, setLatestPairedNotice] = useState<PairedNotice | null>(null);
 
-  const refreshHosts = () => {
-    void api.getHosts().then((r) => {
-      setHosts(r.hosts);
-      if (r.hosts.length > 0) {
-        setSelectedHost((cur) => pickSelectedHost(r.hosts, cur));
-      }
-    });
-  };
-
   useEffect(() => {
-    refreshHosts();
-  }, []);
+    if (data && data.length > 0) {
+      setSelectedHost((cur) => pickSelectedHost(data, cur));
+    }
+  }, [data]);
 
-  const handleNodesEvent = (parsed: NodesStreamPayload) => {
-    if (Array.isArray(parsed.hosts) && parsed.hosts.length > 0) {
-      const nextHosts = parsed.hosts;
-      setHosts(nextHosts);
-      setSelectedHost((cur) => pickSelectedHost(nextHosts, cur));
-    }
-    if (parsed.event === 'paired') {
-      setLatestPairedNotice({
-        nodeId: parsed.nodeId,
-        nodeName: parsed.nodeName,
-        ts: Date.now(),
-      });
-    }
-  };
+  const refreshHosts = useCallback(() => {
+    void reload();
+  }, [reload]);
+
+  const handleNodesEvent = useCallback(
+    (parsed: NodesStreamPayload) => {
+      if (Array.isArray(parsed.hosts) && parsed.hosts.length > 0) {
+        setData(parsed.hosts, { clearError: true });
+      }
+      if (parsed.event === 'paired') {
+        setLatestPairedNotice({
+          nodeId: parsed.nodeId,
+          nodeName: parsed.nodeName,
+          ts: Date.now(),
+        });
+      }
+    },
+    [setData],
+  );
+
+  const hostList = useMemo<HostListViewState>(
+    () => ({
+      hosts,
+      loading,
+      error,
+      lastLoadedAt,
+      retry: refreshHosts,
+    }),
+    [hosts, loading, error, lastLoadedAt, refreshHosts],
+  );
 
   return {
     hosts,
+    hostList,
     selectedHost,
     setSelectedHost,
     latestPairedNotice,

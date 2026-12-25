@@ -4,30 +4,26 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::Utc;
-use serde_json::{json, Value};
+use serde_json::json;
 
-use mhm_core::app::hosts::{try_resolve_host, HostTarget};
 use mhm_core::app::services::{
-    discover_services, refresh_services, remove_service, save_service, service_definitions,
-    service_snapshots, test_service, DiscoverFilter, SaveVerifyMode,
+    discover_services, refresh_services, remove_service, save_service_with_snapshot_host,
+    service_definitions, service_snapshots, test_service, DiscoverFilter, SaveVerifyMode,
 };
 use mhm_core::services::definitions::ServiceDef;
 
-use crate::response::json_error;
-use crate::routes::{HostOnlyQuery, ServicesQuery};
+use crate::response::{app_error_response, json_error};
+use crate::routes::{HostOnlyQuery, JsonBody, ServicesQuery};
 use crate::state::AppState;
 
 pub(crate) async fn services_get_handler(
     State(state): State<AppState>,
     Query(q): Query<ServicesQuery>,
-) -> Json<Value> {
-    let res = service_snapshots(&state.app, q.host.as_deref(), q.range.as_deref()).await;
-    Json(json!({
-        "checkedAt": res.checked_at,
-        "range": res.range,
-        "services": res.services,
-    }))
+) -> Response {
+    match service_snapshots(&state.app, q.host.as_deref(), q.range.as_deref()).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => app_error_response(err),
+    }
 }
 
 pub(crate) async fn services_refresh_handler(
@@ -35,13 +31,8 @@ pub(crate) async fn services_refresh_handler(
     Query(q): Query<ServicesQuery>,
 ) -> Response {
     match refresh_services(&state.app, q.host.as_deref(), q.range.as_deref()).await {
-        Ok(res) => Json(json!({
-            "checkedAt": res.checked_at,
-            "range": res.range,
-            "services": res.services,
-        }))
-        .into_response(),
-        Err(err) => json_error(StatusCode::BAD_GATEWAY, err.to_string()),
+        Ok(res) => Json(res).into_response(),
+        Err(err) => app_error_response(err),
     }
 }
 
@@ -50,21 +41,13 @@ pub(crate) async fn services_definitions_handler(
     Query(q): Query<HostOnlyQuery>,
 ) -> Response {
     match service_definitions(&state.app, q.host.as_deref()).await {
-        Ok(res) if res.is_paired => Json(json!({
+        Ok(res) => Json(json!({
             "definitions": res.definitions,
             "interval_seconds": res.interval_seconds,
+            "configIssues": res.config_issues,
         }))
         .into_response(),
-        Ok(res) => Json(json!({ "definitions": res.definitions })).into_response(),
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({
-                "error": err.to_string(),
-                "definitions": [],
-                "services": [],
-            })),
-        )
-            .into_response(),
+        Err(err) => app_error_response(err),
     }
 }
 
@@ -78,69 +61,42 @@ pub(crate) async fn services_discover_handler(
             "candidates": res.candidates,
         }))
         .into_response(),
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({
-                "error": err.to_string(),
-                "scannedAt": Utc::now().timestamp_millis(),
-                "candidates": [],
-            })),
-        )
-            .into_response(),
+        Err(err) => app_error_response(err),
     }
 }
 
-/// Resolves the target host for web service test/upsert requests:
-/// uses `?host=` when non-empty; otherwise only routes to `def.host` if it
-/// matches a paired sub-node; otherwise targets local Hub (`None`).
-fn resolve_web_service_target(
-    state: &AppState,
-    query_host: Option<&str>,
-    def_host: Option<&str>,
-) -> Option<String> {
-    if let Some(h) = query_host.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(h.to_string());
-    }
-    let body_host = def_host.map(str::trim).filter(|s| !s.is_empty())?;
-    matches!(
-        try_resolve_host(&state.app, Some(body_host)),
-        Some(HostTarget::Paired(_))
-    )
-    .then(|| body_host.to_string())
+/// Picks the target host name for web service test/upsert requests (`?host=` takes precedence
+/// over `def.host`) without performing host resolution itself.
+fn resolve_web_service_target(query_host: Option<&str>, def_host: Option<&str>) -> Option<String> {
+    query_host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| def_host.map(str::trim).filter(|s| !s.is_empty()))
+        .map(String::from)
 }
 
 pub(crate) async fn services_test_handler(
     State(state): State<AppState>,
     Query(q): Query<HostOnlyQuery>,
-    body: Result<Json<ServiceDef>, axum::extract::rejection::JsonRejection>,
+    JsonBody(def): JsonBody<ServiceDef>,
 ) -> Response {
-    let Ok(Json(def)) = body else {
-        return json_error(StatusCode::BAD_REQUEST, "请提供有效的探测配置");
-    };
-    let has_checks = def.checks.as_ref().map(|c| !c.is_empty()).unwrap_or(false);
-    let has_type = !def.svc_type.as_deref().unwrap_or("").trim().is_empty();
-    if !has_checks && !has_type {
-        return json_error(StatusCode::BAD_REQUEST, "请提供有效的探测配置");
-    }
-    let target_host = resolve_web_service_target(&state, q.host.as_deref(), def.host.as_deref());
+    let target_host = resolve_web_service_target(q.host.as_deref(), def.host.as_deref());
     match test_service(&state.app, target_host.as_deref(), def).await {
         Ok(result) => Json(result).into_response(),
-        Err(err) => json_error(StatusCode::BAD_GATEWAY, err.to_string()),
+        Err(err) => app_error_response(err),
     }
 }
 
 pub(crate) async fn services_upsert_handler(
     State(state): State<AppState>,
     Query(q): Query<ServicesQuery>,
-    body: Result<Json<ServiceDef>, axum::extract::rejection::JsonRejection>,
+    JsonBody(def): JsonBody<ServiceDef>,
 ) -> Response {
-    let Ok(Json(def)) = body else {
-        return json_error(StatusCode::BAD_REQUEST, "无效请求体");
-    };
-    let target_host = resolve_web_service_target(&state, q.host.as_deref(), def.host.as_deref());
-    match save_service(
+    let target_host = resolve_web_service_target(q.host.as_deref(), def.host.as_deref());
+    match save_service_with_snapshot_host(
         &state.app,
         target_host.as_deref(),
+        q.host.as_deref(),
         def,
         SaveVerifyMode::Skip,
         q.range.as_deref(),
@@ -153,7 +109,7 @@ pub(crate) async fn services_upsert_handler(
             "services": res.services,
         }))
         .into_response(),
-        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(err) => app_error_response(err),
     }
 }
 
@@ -177,6 +133,6 @@ pub(crate) async fn services_delete_handler(
             "services": res.services,
         }))
         .into_response(),
-        Err(err) => json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        Err(err) => app_error_response(err),
     }
 }

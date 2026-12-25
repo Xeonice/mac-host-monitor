@@ -2,20 +2,22 @@ use anyhow::{anyhow, Result};
 use chrono::Utc;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 use crate::config::{should_skip_launchd, AppConfig};
 use crate::deploy::bundle::{
     install_bundle_atomic, refresh_mhm_wrapper, BundleSource, InstallBundleOptions, InstallStage,
 };
+use crate::deploy::health::{
+    kickstart_runtime_service, wait_for_health, wait_for_node_agent_healthy,
+};
 use crate::deploy::job::{
-    acquire_update_lock, is_pid_alive, is_update_active_phase, read_update_job_state,
-    release_update_lock, state_file_path, updater_plist_path, write_json_atomic, UpdateJobState,
+    acquire_update_lock, is_update_active_phase, read_update_job_state, release_update_lock,
+    state_file_path, updater_plist_path, write_json_atomic, UpdateJobState,
 };
 use crate::deploy::launchd;
 use crate::deploy::paths::DeployPaths;
@@ -93,79 +95,6 @@ async fn download_file(http: &reqwest::Client, url: &str, dest: &Path) -> Result
     }
     std::fs::write(dest, &bytes)?;
     Ok(bytes.len())
-}
-
-async fn kickstart_runtime_service(node_mode: bool) -> Result<()> {
-    let label = if node_mode { LABEL_NODE } else { LABEL_WEB };
-    launchd::kickstart(label, Some(Duration::from_secs(15))).await
-}
-
-async fn wait_for_node_agent_healthy(timeout_ms: u64) -> (bool, Option<u32>, Option<String>) {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let mut last_err = "Node agent PID not ready".to_string();
-    while Instant::now() < deadline {
-        let status = launchd::print_status(LABEL_NODE, Duration::from_secs(3)).await;
-        if let Some(pid) = status.pid {
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            if is_pid_alive(pid) {
-                return (true, Some(pid), None);
-            }
-            last_err = format!("Process {pid} exited immediately");
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    (false, None, Some(last_err))
-}
-
-async fn wait_for_health(
-    http: &reqwest::Client,
-    port: u16,
-    expected_version: Option<&str>,
-    expected_built_at: Option<&str>,
-    timeout_ms: u64,
-) -> (bool, Option<Value>, Option<String>) {
-    let url = format!("http://127.0.0.1:{port}/api/health");
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let mut last_err = "No response".to_string();
-    while Instant::now() < deadline {
-        match http
-            .get(&url)
-            .timeout(Duration::from_millis(2500))
-            .send()
-            .await
-        {
-            Ok(res) if res.status().is_success() => {
-                if let Ok(body) = res.json::<Value>().await {
-                    if body.get("status").and_then(|v| v.as_str()) == Some("ok") {
-                        let built_ok = match expected_built_at.filter(|s| !s.is_empty()) {
-                            Some(eb) => body.get("builtAt").and_then(|v| v.as_str()) == Some(eb),
-                            None => true,
-                        };
-                        let ver_ok = match expected_version.filter(|s| !s.is_empty()) {
-                            Some(ev) => {
-                                let got =
-                                    body.get("version").and_then(|v| v.as_str()).unwrap_or("");
-                                normalize_version(got) == normalize_version(ev)
-                            }
-                            None => true,
-                        };
-                        if built_ok && ver_ok {
-                            return (true, Some(body), None);
-                        }
-                        last_err = format!(
-                            "Waiting for new build (got version={}, builtAt={})",
-                            body.get("version").and_then(|v| v.as_str()).unwrap_or("?"),
-                            body.get("builtAt").and_then(|v| v.as_str()).unwrap_or("?"),
-                        );
-                    }
-                }
-            }
-            Ok(res) => last_err = format!("HTTP {}", res.status().as_u16()),
-            Err(err) => last_err = err.to_string(),
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    (false, None, Some(last_err))
 }
 
 pub async fn run_atomic_update(
@@ -319,8 +248,8 @@ where
             })?
         };
 
-        let target_version = release.version.clone();
-        let target_tag = release.tag.clone();
+        let mut target_version = release.version.clone();
+        let mut target_tag = release.tag.clone();
         state.target_version = target_version.clone();
         state.target_tag = target_tag.clone();
         state.release_url = release.html_url.clone();
@@ -388,25 +317,31 @@ where
             );
         }
 
-        if let Some(sum_url) = release.checksum_asset_url.as_deref() {
+        if opts.local_dist_tarball.is_none() {
+            let sum_url = release.checksum_asset_url.as_deref().ok_or_else(|| {
+                anyhow!("Release {target_tag} 缺少 SHA256SUMS.txt 校验文件，已中止更新")
+            })?;
             let sum_path = stage_root.join("SHA256SUMS.txt");
-            download_file(http, sum_url, &sum_path).await?;
+            download_file(http, sum_url, &sum_path)
+                .await
+                .map_err(|e| anyhow!("下载 SHA256SUMS.txt 失败（{e}），已中止更新"))?;
             let sum_text = std::fs::read_to_string(&sum_path)?;
-            if let Some(expected) = parse_checksum_for_file(&sum_text, &dist_name) {
-                let actual = sha256_file(&archive_path)?;
-                if actual != expected {
-                    return Err(anyhow!(
-                        "SHA256 checksum mismatch for {dist_name} (expected {}, got {})",
-                        &expected[..12],
-                        &actual[..12]
-                    ));
-                }
-                state.progress = 36;
-                push(
-                    &mut state,
-                    Some(format!("SHA256 verified ({}…)", &actual[..12])),
-                );
+            let expected = parse_checksum_for_file(&sum_text, &dist_name).ok_or_else(|| {
+                anyhow!("SHA256SUMS.txt 中未找到 {dist_name} 的校验值，已中止更新")
+            })?;
+            let actual = sha256_file(&archive_path)?;
+            if actual != expected {
+                return Err(anyhow!(
+                    "SHA256 checksum mismatch for {dist_name} (expected {}, got {})",
+                    &expected[..12],
+                    &actual[..12]
+                ));
             }
+            state.progress = 36;
+            push(
+                &mut state,
+                Some(format!("SHA256 verified ({}…)", &actual[..12])),
+            );
         }
 
         let install_res = install_bundle_atomic(
@@ -414,7 +349,16 @@ where
             paths,
             BundleSource::Tarball(archive_path),
             &InstallBundleOptions {
-                fallback_version: Some(target_version.clone()),
+                fallback_version: if opts.local_dist_tarball.is_some() {
+                    opts.target_version.as_deref().map(normalize_version)
+                } else {
+                    Some(target_version.clone())
+                },
+                expected_version: if opts.local_dist_tarball.is_some() {
+                    opts.target_version.clone()
+                } else {
+                    None
+                },
                 skip_side_effects,
             },
             |stage| match stage {
@@ -446,6 +390,12 @@ where
         )
         .await?;
         swapped = true;
+        if opts.local_dist_tarball.is_some() {
+            target_version = install_res.meta.version.clone();
+            target_tag = install_res.meta.tag.clone();
+            state.target_version = target_version.clone();
+            state.target_tag = target_tag.clone();
+        }
         let staged_built_at = install_res.meta.built_at.clone();
 
         if !skip_side_effects {
@@ -481,6 +431,9 @@ where
                 Some(format!("launchctl kickstart -k {target_label}")),
             );
 
+            if !node_mode {
+                cfg.clear_runtime_web_endpoint();
+            }
             kickstart_runtime_service(node_mode).await?;
 
             if node_mode {
@@ -502,7 +455,7 @@ where
             } else {
                 let (ok, body, err) = wait_for_health(
                     http,
-                    cfg.port,
+                    cfg,
                     Some(&target_version),
                     Some(&staged_built_at),
                     15_000,
@@ -573,11 +526,14 @@ where
                 if !skip_side_effects {
                     refresh_mhm_wrapper(&runtime_app_dir, paths);
                     let node_mode = cfg.is_node_mode();
+                    if !node_mode {
+                        cfg.clear_runtime_web_endpoint();
+                    }
                     let _ = kickstart_runtime_service(node_mode).await;
                     if node_mode {
                         let _ = wait_for_node_agent_healthy(10_000).await;
                     } else {
-                        let _ = wait_for_health(http, cfg.port, None, None, 12_000).await;
+                        let _ = wait_for_health(http, cfg, None, None, 12_000).await;
                     }
                 }
                 recovered = true;
@@ -940,5 +896,126 @@ mod tests {
             .unwrap()
             .contains("2.9.0"));
         srv.abort();
+
+        // 4. Missing SHA256SUMS.txt asset AND missing entry in SHA256SUMS.txt both abort without swapping
+        for (mode, expected_substr) in [
+            ("missing-sums-asset", "缺少 SHA256SUMS.txt"),
+            ("missing-sums-entry", "未找到"),
+        ] {
+            let tar_bytes_c = std::fs::read(&mismatch_tar).unwrap();
+            let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a2 = l2.local_addr().unwrap();
+            let mode_s = mode.to_string();
+            let srv2 = tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = l2.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first = req.lines().next().unwrap_or("");
+                    if first.contains("/releases/tags/") {
+                        let assets = if mode_s == "missing-sums-asset" {
+                            json!([{ "name": "mac-host-monitor-v3.1.0-dist.tar.gz", "browser_download_url": format!("http://{a2}/pkg.tar.gz") }])
+                        } else {
+                            json!([
+                                { "name": "mac-host-monitor-v3.1.0-dist.tar.gz", "browser_download_url": format!("http://{a2}/pkg.tar.gz") },
+                                { "name": "SHA256SUMS.txt", "browser_download_url": format!("http://{a2}/sums.txt") }
+                            ])
+                        };
+                        let body = json!({ "tag_name": "v3.1.0", "assets": assets }).to_string();
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else if first.contains("/pkg.tar.gz") {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            tar_bytes_c.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                        let _ = s.write_all(&tar_bytes_c).await;
+                    } else if first.contains("/sums.txt") {
+                        let body = "0000000000000000000000000000000000000000000000000000000000000000  unrelated-file.tar.gz\n";
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                }
+            });
+            let st = run_atomic_update_with_observer(
+                &http,
+                &cfg,
+                &paths,
+                &format!("http://{a2}"),
+                RunAtomicUpdateOptions {
+                    target_version: Some("v3.1.0".to_string()),
+                    skip_restart: true,
+                    ..Default::default()
+                },
+                |_| {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(st.phase, "failed", "mode={mode}");
+            assert!(
+                st.error.unwrap_or_default().contains(expected_substr),
+                "mode={mode}"
+            );
+            assert!(std::fs::read_to_string(cfg.data_dir.join("app/bin/mhm"))
+                .unwrap()
+                .contains("2.9.0"));
+            srv2.abort();
+        }
+
+        // 5. Local tarball without --version adopts build-meta.json version (9.8.60);
+        //    local tarball with mismatched --version aborts before swap.
+        let local_tar = create_release_tarball(
+            dir.path(),
+            "local-9860.tar.gz",
+            "#!/bin/sh\necho '{\"version\":\"9.8.60\"}'\n",
+            "v9.8.60",
+        )
+        .await;
+        let mismatch_ver = run_atomic_update_with_observer(
+            &http,
+            &cfg,
+            &paths,
+            &github_api_base(),
+            RunAtomicUpdateOptions {
+                target_version: Some("v9.9.9".to_string()),
+                local_dist_tarball: Some(local_tar.clone()),
+                skip_restart: true,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(mismatch_ver.phase, "failed");
+        assert!(mismatch_ver.error.unwrap_or_default().contains("不一致"));
+        assert!(std::fs::read_to_string(cfg.data_dir.join("app/bin/mhm"))
+            .unwrap()
+            .contains("2.9.0"));
+
+        let auto_ver = run_atomic_update_with_observer(
+            &http,
+            &cfg,
+            &paths,
+            &github_api_base(),
+            RunAtomicUpdateOptions {
+                target_version: None,
+                local_dist_tarball: Some(local_tar),
+                skip_restart: true,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(auto_ver.phase, "completed");
+        assert_eq!(auto_ver.target_version, "9.8.60");
+        assert_eq!(auto_ver.target_tag, "v9.8.60");
+        assert!(std::fs::read_to_string(cfg.data_dir.join("app/bin/mhm"))
+            .unwrap()
+            .contains("9.8.60"));
     }
 }

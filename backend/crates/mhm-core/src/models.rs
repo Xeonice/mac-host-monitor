@@ -130,6 +130,24 @@ pub struct NewAlertEvent {
     pub delivered: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlertStateRow {
+    pub rule_id: String,
+    pub host_id: String,
+    pub target: String,
+    pub source: String,
+    pub phase: String,
+    pub level: String,
+    pub since_ms: i64,
+    pub event_id: i64,
+    pub delivered: bool,
+    pub ever_delivered: bool,
+    pub attempts: u32,
+    pub next_retry_at: Option<i64>,
+    pub force_direct: bool,
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MachineMeta {
@@ -436,11 +454,11 @@ pub struct ServiceStatusSnapshot {
     pub source: String,
     pub editable: bool,
     pub checked_at: i64,
-    #[serde(rename = "uptime24h")]
-    pub uptime_24h: f64,
+    #[serde(rename = "uptime24h", default)]
+    pub uptime_24h: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub uptime_pct: Option<f64>,
     pub strip: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

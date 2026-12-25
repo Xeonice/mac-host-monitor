@@ -31,6 +31,7 @@ pub enum InstallStage {
 #[derive(Debug, Clone, Default)]
 pub struct InstallBundleOptions {
     pub fallback_version: Option<String>,
+    pub expected_version: Option<String>,
     pub skip_side_effects: bool,
 }
 
@@ -252,6 +253,20 @@ where
         }
 
         let meta = build_staged_meta(&pkg_root, opts.fallback_version.as_deref());
+        if let Some(expected) = opts
+            .expected_version
+            .as_deref()
+            .map(normalize_version)
+            .filter(|s| !s.is_empty())
+        {
+            if normalize_version(&meta.version) != expected {
+                return Err(anyhow!(
+                    "离线包内 build-meta.json 版本（v{}）与指定的 --version（v{}）不一致，已中止切换",
+                    meta.version,
+                    expected
+                ));
+            }
+        }
         let meta_bytes = serde_json::to_vec_pretty(&meta)?;
         write_file_atomic(&app_next_dir.join("build-meta.json"), &meta_bytes, None)?;
 

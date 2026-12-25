@@ -9,8 +9,9 @@ use crate::alerts::engine::{
     AlertEngine, DispatchNotificationOpts, DispatchResult, HardwareAlertMetrics,
 };
 use crate::app::context::AppContext;
+use crate::app::error::{AppError, AppResult};
 use crate::app::hosts::host_overview;
-use crate::app::nodes::list_managed_hosts;
+use crate::app::nodes::list_managed_hosts_with_status;
 use crate::host::overview::{HostOverview, OverviewRange};
 use crate::models::{AlertEventRow, AlertRulePatch, AlertRuleRow, HostSummary};
 use crate::store::MonitorStore;
@@ -132,12 +133,93 @@ pub async fn get_alerts_overview(ctx: &AppContext, limit: i64) -> Result<AlertsO
     })
 }
 
-pub fn set_alert_rule(
+fn validate_alert_rule_patch(
+    kind: &str,
+    patch: &AlertRulePatch,
+) -> std::result::Result<(), String> {
+    if let Some(threshold) = patch.threshold {
+        if !threshold.is_finite() {
+            return Err("阈值必须是有限数值".to_string());
+        }
+        match kind {
+            "cpu" | "memory" | "disk" => {
+                if !(1.0..=100.0).contains(&threshold) {
+                    return Err("阈值必须在 1 到 100 之间".to_string());
+                }
+            }
+            "temperature" => {
+                if !(30.0..=120.0).contains(&threshold) {
+                    return Err("温度阈值必须在 30 到 120 之间".to_string());
+                }
+            }
+            "service" | "hermes" => {
+                if threshold.fract() != 0.0 || !(1.0..=60.0).contains(&threshold) {
+                    return Err("连续失败次数阈值必须是 1 到 60 之间的整数".to_string());
+                }
+            }
+            "node" => {
+                return Err("节点离线规则不支持修改阈值，只能修改持续时长".to_string());
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(duration) = patch.duration_mins {
+        match kind {
+            "service" | "hermes" => {
+                return Err("服务存活类规则按连续失败次数触发，不支持修改持续时长".to_string());
+            }
+            _ => {
+                if !(1..=1440).contains(&duration) {
+                    return Err("持续时长必须是 1 到 1440 之间的整数分钟".to_string());
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates and updates an alert rule, clearing active alert state when disabled.
+/// Shared single entry point for Web, CLI, and MCP.
+pub async fn update_alert_rule(
+    ctx: &AppContext,
+    id: &str,
+    patch: &AlertRulePatch,
+) -> AppResult<AlertRuleRow> {
+    let updated = update_alert_rule_in_store(&ctx.store, id, patch)?;
+    if updated.enabled == 0 {
+        if let Some(hub) = &ctx.hub {
+            hub.alerts.clear_rule(id).await;
+        }
+    }
+    Ok(updated)
+}
+
+pub fn update_alert_rule_in_store(
     store: &MonitorStore,
     id: &str,
     patch: &AlertRulePatch,
-) -> Result<Option<AlertRuleView>> {
-    Ok(store.update_alert_rule(id, patch)?.map(AlertRuleView::from))
+) -> AppResult<AlertRuleRow> {
+    let existing = store
+        .get_alert_rule(id)
+        .map_err(AppError::Internal)?
+        .ok_or_else(|| AppError::not_found(format!("未找到告警规则：{id}")))?;
+    validate_alert_rule_patch(&existing.kind, patch).map_err(AppError::InvalidInput)?;
+    store
+        .update_alert_rule(id, patch)
+        .map_err(AppError::Internal)?
+        .ok_or_else(|| AppError::not_found(format!("未找到告警规则：{id}")))
+}
+
+pub async fn set_alert_rule(
+    ctx: &AppContext,
+    id: &str,
+    patch: &AlertRulePatch,
+) -> AppResult<AlertRuleView> {
+    update_alert_rule(ctx, id, patch)
+        .await
+        .map(AlertRuleView::from)
 }
 
 pub async fn send_test_alert(
@@ -150,7 +232,7 @@ pub async fn send_test_alert(
         .as_ref()
         .map(|h| Arc::clone(&h.alerts))
         .unwrap_or_else(|| {
-            AlertEngine::new(ctx.http.clone(), ctx.config.clone(), ctx.store.clone())
+            AlertEngine::ephemeral(ctx.http.clone(), ctx.config.clone(), ctx.store.clone())
         });
     let force_direct = mode == "direct";
     let host_id = ctx.config.local_host_name();
@@ -204,11 +286,19 @@ fn overview_to_hardware_alert_metrics(ov: &HostOverview) -> HardwareAlertMetrics
 pub async fn evaluate_hardware_alerts_for_hosts_at(
     ctx: &AppContext,
     hosts: &[HostSummary],
+    hosts_complete: bool,
     now_ms: i64,
 ) {
     let Some(hub) = &ctx.hub else {
         return;
     };
+    // Only clean up removed hosts when both SQLite paired nodes and Beszel DB reads succeeded.
+    if hosts_complete {
+        let mut known_hosts: std::collections::HashSet<String> =
+            hosts.iter().map(|h| h.name.clone()).collect();
+        known_hosts.insert(ctx.config.local_host_name());
+        hub.alerts.cleanup_removed_hosts(&known_hosts).await;
+    }
     let online_names: Vec<String> = hosts
         .iter()
         .filter(|h| h.status == "up")
@@ -220,7 +310,9 @@ pub async fn evaluate_hardware_alerts_for_hosts_at(
         online_names
     };
     for name in names {
-        let ov = host_overview(ctx, Some(&name), OverviewRange::OneHour).await;
+        let Ok(ov) = host_overview(ctx, Some(&name), OverviewRange::OneHour).await else {
+            continue;
+        };
         let metrics = overview_to_hardware_alert_metrics(&ov);
         hub.alerts
             .evaluate_hardware_alerts_at(&metrics, now_ms)
@@ -229,8 +321,9 @@ pub async fn evaluate_hardware_alerts_for_hosts_at(
 }
 
 pub async fn evaluate_hardware_alerts_once(ctx: &AppContext) {
-    let hosts = list_managed_hosts(ctx).await;
-    evaluate_hardware_alerts_for_hosts_at(ctx, &hosts, Utc::now().timestamp_millis()).await;
+    let (hosts, complete) = list_managed_hosts_with_status(ctx).await;
+    evaluate_hardware_alerts_for_hosts_at(ctx, &hosts, complete, Utc::now().timestamp_millis())
+        .await;
 }
 
 pub fn start_hardware_alert_loop(ctx: Arc<AppContext>) -> tokio::task::JoinHandle<()> {
@@ -414,7 +507,7 @@ mod tests {
 
         // Verify AlertRuleView serialized JSON contract via set_alert_rule
         let updated = set_alert_rule(
-            &store,
+            &ctx,
             "cpu_high",
             &AlertRulePatch {
                 enabled: Some(false),
@@ -422,7 +515,7 @@ mod tests {
                 duration_mins: Some(4),
             },
         )
-        .unwrap()
+        .await
         .unwrap();
         let rule_json = serde_json::to_value(&updated).unwrap();
         assert_eq!(rule_json["id"], "cpu_high");
@@ -458,12 +551,32 @@ mod tests {
         .unwrap();
 
         let store = MonitorStore::open(&cfg.data_dir).unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+        store
+            .record_macmon_sample(&crate::models::MacmonSampleRecord {
+                ts: now_ms - 5_000,
+                host_id: "fallback-mac".into(),
+                cpu_pct: 95.0,
+                mem_pct: 40.0,
+                mem_pressure: 20.0,
+                gpu_pct: 5.0,
+                cpu_temp: 50.0,
+                gpu_temp: 45.0,
+                fan_rpm: 1200,
+                sys_power: 10.0,
+                chip_power: 5.0,
+                disk_read_mb: 0.0,
+                disk_write_mb: 0.0,
+                net_in_mb: 0.0,
+                net_out_mb: 0.0,
+            })
+            .unwrap();
         store
             .update_alert_rule(
                 "cpu_high",
                 &AlertRulePatch {
                     enabled: Some(true),
-                    threshold: Some(0.0),
+                    threshold: Some(90.0),
                     duration_mins: Some(1),
                 },
             )
@@ -511,8 +624,8 @@ mod tests {
             cpu_pct: None,
         }];
 
-        evaluate_hardware_alerts_for_hosts_at(&ctx, &offline_only, 1_000_000).await;
-        evaluate_hardware_alerts_for_hosts_at(&ctx, &offline_only, 1_000_000 + 60_000).await;
+        evaluate_hardware_alerts_for_hosts_at(&ctx, &offline_only, true, 1_000_000).await;
+        evaluate_hardware_alerts_for_hosts_at(&ctx, &offline_only, true, 1_000_000 + 60_000).await;
 
         srv.abort();
 
@@ -543,7 +656,9 @@ mod tests {
             "get_alerts_overview must propagate DB read errors"
         );
 
-        let triage = crate::app::triage::triage_incident(&ctx, None, None, "1h").await;
+        let triage = crate::app::triage::triage_incident(&ctx, None, None, "1h")
+            .await
+            .unwrap();
         assert_eq!(triage["recentAlerts"], json!([]));
         let findings: Vec<&str> = triage["findings"]
             .as_array()

@@ -2,8 +2,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    AppConfig, DEFAULT_BESZEL_AGENT_PORT, DEFAULT_BESZEL_HUB_PORT, DEFAULT_VICTORIA_LOGS_PORT,
-    DEFAULT_VICTORIA_LOGS_URL,
+    AppConfig, DEFAULT_BESZEL_AGENT_PORT, DEFAULT_BESZEL_HUB_PORT, DEFAULT_VICTORIA_LOGS_URL,
 };
 use crate::deploy::paths::DeployPaths;
 use crate::deploy::plist::LABEL_BESZEL_HUB;
@@ -12,7 +11,92 @@ use crate::models::ProbeLayer;
 use crate::services::checks::{check_http, check_tcp};
 use crate::services::definitions::ServiceDef;
 use crate::services::probe::ProbeOutcome;
+use crate::services::targets::{LocalHostIdentity, MonitoredTargets};
 use crate::util::{find_binary, run_cmd_stdout};
+
+struct MonitorStackEndpoints {
+    vl_url: String,
+    vl_port: u16,
+    beszel_url: String,
+    beszel_port: u16,
+    beszel_agent_port: u16,
+    beszel_enabled: bool,
+    gw_enabled: bool,
+    gw_port: u16,
+}
+
+fn resolve_endpoints(cfg: &AppConfig, def: &ServiceDef) -> MonitorStackEndpoints {
+    let gw_enabled = cfg.gateway_enabled;
+    let gw_port = cfg.gateway_port;
+    let beszel_enabled = find_binary("beszel").is_some()
+        || DeployPaths::from_home()
+            .plist_path(LABEL_BESZEL_HUB)
+            .exists();
+
+    // Legacy services.yaml templates embedded hardcoded default URLs/ports.
+    // Treat those exact template defaults as "not overridden" so they follow `monitor.env`,
+    // while still honoring any genuinely custom values edited by the user.
+    let template_vl_url = format!("{DEFAULT_VICTORIA_LOGS_URL}/health");
+    let vl_url = def
+        .extra_str("victorialogs_url")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&template_vl_url))
+        .map(String::from)
+        .unwrap_or_else(|| format!("{}/health", cfg.victoria_logs_url));
+
+    let template_beszel_url = format!("http://127.0.0.1:{DEFAULT_BESZEL_HUB_PORT}/api/health");
+    let beszel_url = def
+        .extra_str("beszel_url")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&template_beszel_url))
+        .map(String::from)
+        .unwrap_or_else(|| format!("{}/api/health", cfg.beszel_url()));
+
+    let beszel_agent_port = def
+        .extra_u64("beszel_agent_port")
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_BESZEL_AGENT_PORT);
+
+    let url_port = |raw: &str, fallback: u16| -> u16 {
+        reqwest::Url::parse(raw)
+            .ok()
+            .and_then(|u| u.port_or_known_default())
+            .unwrap_or(fallback)
+    };
+    let beszel_port = url_port(&beszel_url, cfg.beszel_port());
+    let vl_port = url_port(&vl_url, cfg.victoria_logs_port());
+    MonitorStackEndpoints {
+        vl_url,
+        vl_port,
+        beszel_url,
+        beszel_port,
+        beszel_agent_port,
+        beszel_enabled,
+        gw_enabled,
+        gw_port,
+    }
+}
+
+pub(in crate::services) fn collect_monitored_targets(
+    cfg: &AppConfig,
+    def: &ServiceDef,
+    local: &LocalHostIdentity,
+    out: &mut MonitoredTargets,
+) {
+    if cfg.is_node_mode() {
+        return;
+    }
+    let ep = resolve_endpoints(cfg, def);
+    out.add_url(&ep.vl_url, local);
+    if ep.gw_enabled {
+        out.add_local_port("127.0.0.1", ep.gw_port, local);
+    }
+    if ep.beszel_enabled {
+        out.add_url(&ep.beszel_url, local);
+        out.add_local_port("127.0.0.1", ep.beszel_agent_port, local);
+    }
+}
 
 pub(in crate::services) async fn run_monitor_stack_probe(
     http: &reqwest::Client,
@@ -115,33 +199,15 @@ pub(in crate::services) async fn run_monitor_stack_probe(
         };
     }
 
-    let gw_enabled = cfg.gateway_enabled;
-    let gw_port = cfg.gateway_port;
-    let beszel_enabled = find_binary("beszel").is_some()
-        || DeployPaths::from_home()
-            .plist_path(LABEL_BESZEL_HUB)
-            .exists();
-
-    let vl_url = if cfg.victoria_logs_url != DEFAULT_VICTORIA_LOGS_URL {
-        format!("{}/health", cfg.victoria_logs_url)
-    } else {
-        def.extra_str("victorialogs_url")
-            .map(String::from)
-            .unwrap_or_else(|| format!("{DEFAULT_VICTORIA_LOGS_URL}/health"))
-    };
-    let default_beszel_url = format!("http://127.0.0.1:{DEFAULT_BESZEL_HUB_PORT}/api/health");
-    let beszel_url = def.extra_str("beszel_url").unwrap_or(&default_beszel_url);
-    let beszel_agent_port = def
-        .extra_u64("beszel_agent_port")
-        .unwrap_or(u64::from(DEFAULT_BESZEL_AGENT_PORT)) as u16;
-    let url_port = |raw: &str, fallback: u16| -> u16 {
-        reqwest::Url::parse(raw)
-            .ok()
-            .and_then(|u| u.port_or_known_default())
-            .unwrap_or(fallback)
-    };
-    let beszel_port = url_port(beszel_url, DEFAULT_BESZEL_HUB_PORT);
-    let vl_port = url_port(&vl_url, DEFAULT_VICTORIA_LOGS_PORT);
+    let ep = resolve_endpoints(cfg, def);
+    let gw_enabled = ep.gw_enabled;
+    let gw_port = ep.gw_port;
+    let beszel_enabled = ep.beszel_enabled;
+    let vl_url = ep.vl_url;
+    let beszel_url = ep.beszel_url;
+    let beszel_agent_port = ep.beszel_agent_port;
+    let beszel_port = ep.beszel_port;
+    let vl_port = ep.vl_port;
 
     let (vl_res, gw_res, bz_res, ag_res) = tokio::join!(
         check_http(http, &vl_url, 3500, "GET", None),
@@ -149,7 +215,7 @@ pub(in crate::services) async fn run_monitor_stack_probe(
             if gw_enabled {
                 check_http(
                     http,
-                    &format!("http://127.0.0.1:{gw_port}/api/node/ping"),
+                    &format!("{}/api/node/ping", cfg.local_gateway_base_url()),
                     3500,
                     "GET",
                     None,
@@ -161,7 +227,7 @@ pub(in crate::services) async fn run_monitor_stack_probe(
         },
         async {
             if beszel_enabled {
-                check_http(http, beszel_url, 3500, "GET", None).await
+                check_http(http, &beszel_url, 3500, "GET", None).await
             } else {
                 (true, 200u16, 0i64, String::new())
             }
@@ -262,5 +328,54 @@ pub(in crate::services) async fn run_monitor_stack_probe(
         }
         .to_string(),
         layers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::test_config;
+    use serde_json::json;
+
+    #[test]
+    fn resolve_endpoints_treats_legacy_template_defaults_as_unset_and_honors_custom_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.victoria_logs_http = "127.0.0.1:19428".into();
+        cfg.victoria_logs_url = "http://127.0.0.1:19428".into();
+        cfg.beszel_http = "127.0.0.1:18090".into();
+
+        // 1. Legacy template defaults in services.yaml -> ignored, follow monitor.env cfg
+        let legacy_def: ServiceDef = serde_json::from_value(json!({
+            "id": "monitor-stack",
+            "name": "监控与日志底座",
+            "type": "monitor_stack",
+            "beszel_url": "http://127.0.0.1:8090/api/health",
+            "victorialogs_url": "http://127.0.0.1:9428/health",
+            "beszel_agent_port": 45876
+        }))
+        .unwrap();
+        let ep_legacy = resolve_endpoints(&cfg, &legacy_def);
+        assert_eq!(ep_legacy.vl_url, "http://127.0.0.1:19428/health");
+        assert_eq!(ep_legacy.vl_port, 19428);
+        assert_eq!(ep_legacy.beszel_url, "http://127.0.0.1:18090/api/health");
+        assert_eq!(ep_legacy.beszel_port, 18090);
+
+        // 2. Custom non-default values in services.yaml -> honored over cfg
+        let custom_def: ServiceDef = serde_json::from_value(json!({
+            "id": "monitor-stack",
+            "name": "监控与日志底座",
+            "type": "monitor_stack",
+            "beszel_url": "http://10.0.0.2:28090/api/health",
+            "victorialogs_url": "http://10.0.0.2:29428/health",
+            "beszel_agent_port": 46000
+        }))
+        .unwrap();
+        let ep_custom = resolve_endpoints(&cfg, &custom_def);
+        assert_eq!(ep_custom.vl_url, "http://10.0.0.2:29428/health");
+        assert_eq!(ep_custom.vl_port, 29428);
+        assert_eq!(ep_custom.beszel_url, "http://10.0.0.2:28090/api/health");
+        assert_eq!(ep_custom.beszel_port, 28090);
+        assert_eq!(ep_custom.beszel_agent_port, 46000);
     }
 }

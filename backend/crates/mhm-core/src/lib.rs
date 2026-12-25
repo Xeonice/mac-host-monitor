@@ -27,5 +27,7 @@ pub mod models;
 pub mod node;
 pub mod services;
 pub mod store;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub(crate) mod util;
 pub mod version;

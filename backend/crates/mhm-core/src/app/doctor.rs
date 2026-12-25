@@ -1,11 +1,11 @@
-use anyhow::Result;
 use serde_json::{json, Value};
 use std::time::Duration;
 
 use crate::app::context::AppContext;
-use crate::app::hosts::{try_resolve_host, HostTarget};
+use crate::app::error::{AppError, AppResult};
+use crate::app::hosts::{resolve_host, HostTarget};
 use crate::app::nodes::{call_readonly_node_rpc, list_managed_hosts};
-use crate::config::{detect_docker_socket, DEFAULT_BESZEL_HUB_PORT};
+use crate::config::detect_docker_socket;
 use crate::deploy::launchd;
 use crate::deploy::plist::{
     LABEL_BESZEL_AGENT, LABEL_BESZEL_HUB, LABEL_CLOUDFLARED, LABEL_NODE, LABEL_VECTOR,
@@ -14,6 +14,7 @@ use crate::deploy::plist::{
 use crate::host::beszel::list_beszel_hosts;
 use crate::hub_client::build_hub_ping_request;
 use crate::models::HostSummary;
+use crate::services::definitions::load_services_config;
 use crate::util::find_binary;
 use crate::version::get_build_meta;
 
@@ -53,14 +54,25 @@ async fn check_launch_agent(label: &str) -> Value {
     json!({ "label": label, "loaded": st.loaded, "pid": st.pid })
 }
 
-pub async fn run_doctor_for_host(ctx: &AppContext, host: Option<&str>) -> Result<Value> {
-    if let Some(HostTarget::Paired(paired)) = try_resolve_host(ctx, host) {
-        return call_readonly_node_rpc(ctx, &paired.id, "get_doctor", json!({})).await;
+pub async fn run_doctor_for_host(ctx: &AppContext, host: Option<&str>) -> AppResult<Value> {
+    match resolve_host(ctx, host)? {
+        HostTarget::Local => Ok(run_doctor(ctx).await),
+        HostTarget::Paired(paired) => {
+            call_readonly_node_rpc(ctx, &paired.id, "get_doctor", json!({})).await
+        }
+        HostTarget::Beszel(b) => Err(AppError::beszel_unsupported(&b.name, "诊断")),
     }
-    Ok(run_doctor(ctx).await)
 }
 
 pub async fn run_doctor(ctx: &AppContext) -> Value {
+    let service_config_issues = match &ctx.local {
+        Some(local) => local
+            .probes
+            .config_issues()
+            .await
+            .unwrap_or_else(|| load_services_config(&ctx.config).config_issues),
+        None => load_services_config(&ctx.config).config_issues,
+    };
     let search_bin = |name: &str| find_binary(name).map(|p| p.to_string_lossy().into_owned());
     let bins = json!({
         "beszel": search_bin("beszel"),
@@ -124,6 +136,9 @@ pub async fn run_doctor(ctx: &AppContext) -> Value {
                 ));
             }
         }
+        for cfg_issue in &service_config_issues {
+            issues.push(cfg_issue.format_line());
+        }
         let ok = !issues.iter().any(|x| !x.starts_with("Recommended"));
         return json!({
             "ok": ok,
@@ -141,6 +156,7 @@ pub async fn run_doctor(ctx: &AppContext) -> Value {
             "dockerSocket": docker_socket,
             "binaries": bins,
             "launchAgents": agents,
+            "serviceConfigIssues": service_config_issues,
             "issues": issues,
         });
     }
@@ -157,9 +173,11 @@ pub async fn run_doctor(ctx: &AppContext) -> Value {
         labels.push(LABEL_BESZEL_AGENT);
     }
 
-    let web_port = ctx.config.port;
     let gw_enabled = ctx.config.gateway_enabled;
     let gw_port = ctx.config.gateway_port;
+    let web_base = ctx.config.effective_web_base_url();
+    let gw_base = ctx.config.local_gateway_base_url();
+    let beszel_base = ctx.config.beszel_url();
 
     let agent_fut = async {
         let mut out = Vec::with_capacity(labels.len());
@@ -168,9 +186,10 @@ pub async fn run_doctor(ctx: &AppContext) -> Value {
         }
         out
     };
-    let web_url = format!("http://127.0.0.1:{web_port}/api/health");
+    let web_url = format!("{web_base}/api/health");
     let vl_url = format!("{}/health", ctx.config.victoria_logs_url);
-    let gw_url = format!("http://127.0.0.1:{gw_port}/api/node/ping");
+    let gw_url = format!("{gw_base}/api/node/ping");
+    let beszel_health_url = format!("{beszel_base}/api/health");
 
     let (agents, web_health, vl_health, beszel_health, gw_health, managed_hosts) = tokio::join!(
         agent_fut,
@@ -178,12 +197,7 @@ pub async fn run_doctor(ctx: &AppContext) -> Value {
         check_http_ok(&ctx.http, &vl_url, 2000),
         async {
             if has_beszel {
-                check_http_ok(
-                    &ctx.http,
-                    &format!("http://127.0.0.1:{DEFAULT_BESZEL_HUB_PORT}/api/health"),
-                    2000,
-                )
-                .await
+                check_http_ok(&ctx.http, &beszel_health_url, 2000).await
             } else {
                 json!({ "ok": false, "status": 0 })
             }
@@ -236,7 +250,7 @@ pub async fn run_doctor(ctx: &AppContext) -> Value {
         );
     }
     if !web_ok {
-        issues.push(format!("Web UI (127.0.0.1:{web_port}) is not reachable"));
+        issues.push(format!("Web UI ({web_base}) is not reachable"));
     }
     if !vl_ok {
         issues.push(format!(
@@ -245,9 +259,11 @@ pub async fn run_doctor(ctx: &AppContext) -> Value {
         ));
     }
     if gw_enabled && !gw_ok {
-        issues.push(format!(
-            "Hub Node Gateway (127.0.0.1:{gw_port}) is not reachable"
-        ));
+        issues.push(format!("Hub Node Gateway ({gw_base}) is not reachable"));
+    }
+
+    for cfg_issue in &service_config_issues {
+        issues.push(cfg_issue.format_line());
     }
 
     let ok = web_ok && vl_ok && !issues.iter().any(|x| !x.starts_with("Recommended"));
@@ -291,6 +307,7 @@ pub async fn run_doctor(ctx: &AppContext) -> Value {
             "beszel": { "optional": true, "ok": beszel_ok, "status": beszel_health["status"] },
             "victorialogs": { "ok": vl_ok, "status": vl_health["status"] },
         },
+        "serviceConfigIssues": service_config_issues,
         "issues": issues,
     })
 }

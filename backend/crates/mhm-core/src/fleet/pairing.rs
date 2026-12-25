@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use chrono::Utc;
 use regex::Regex;
 use serde_json::json;
@@ -6,10 +6,12 @@ use std::sync::LazyLock;
 
 use crate::alerts::engine::AlertEngine;
 use crate::config::AppConfig;
+use crate::deploy::vector::VectorFileError;
 use crate::fleet::registry::NodeRegistry;
 use crate::fleet::{
     random_bytes, sha256_hex, timing_safe_hex_equal, CompletePairingInput, CompletePairingOutput,
-    PairingError, PairingTokenIssued, RotateTokenOutput, RpcStreamMsg, UnpairOutput,
+    FleetRpcError, PairingError, PairingTokenIssued, RotateTokenOutput, RpcErrorKind, RpcStreamMsg,
+    UnpairOutput,
 };
 use crate::models::{AgentBuildInfo, CompletePairingDbInput, MachineMeta, PairedNodeRow};
 use crate::store::MonitorStore;
@@ -204,16 +206,20 @@ impl NodeRegistry {
         &self,
         store: &MonitorStore,
         node_id: &str,
-    ) -> Result<RotateTokenOutput> {
-        let Some(node) = store.find_paired_node(node_id).ok().flatten() else {
-            return Err(anyhow!("Paired node \"{node_id}\" not found"));
+    ) -> std::result::Result<RotateTokenOutput, FleetRpcError> {
+        let Some(node) = store
+            .find_paired_node(node_id)
+            .map_err(FleetRpcError::Store)?
+        else {
+            return Err(FleetRpcError::NotFound(node_id.to_string()));
         };
         let next_token = generate_node_token();
         let next_hash = sha256_hex(&next_token);
         let mut pushed_live = false;
+        let mut vector_errors = Vec::new();
 
         if self.has_rpc_stream(&node.id).await {
-            if self
+            let rpc_res = self
                 .call_node_rpc(
                     store,
                     &node.id,
@@ -222,16 +228,20 @@ impl NodeRegistry {
                     8_000,
                 )
                 .await
-                .is_err()
-            {
-                return Err(anyhow!(
-                    "Failed to deliver new credential to online node \"{}\"",
-                    node.name
-                ));
+                .map_err(|err| FleetRpcError::Remote {
+                    kind: Some(RpcErrorKind::Upstream),
+                    message: format!("向在线子节点「{}」下发新令牌失败：{}", node.name, err),
+                })?;
+            if let Some(errs_val) = rpc_res.get("vectorErrors") {
+                if let Ok(errs) = serde_json::from_value::<Vec<VectorFileError>>(errs_val.clone()) {
+                    vector_errors = errs;
+                }
             }
             pushed_live = true;
         }
-        store.update_paired_node_token_hash(&node.id, &next_hash)?;
+        store
+            .update_paired_node_token_hash(&node.id, &next_hash)
+            .map_err(FleetRpcError::Store)?;
         self.notify_change(json!({
             "event": "token_rotated",
             "nodeId": node.id,
@@ -241,6 +251,7 @@ impl NodeRegistry {
             node_name: node.name,
             rotated: true,
             pushed_live,
+            vector_errors,
         })
     }
 
@@ -249,12 +260,12 @@ impl NodeRegistry {
         store: &MonitorStore,
         alerts: &AlertEngine,
         node_id: &str,
-    ) -> UnpairOutput {
-        let Some(node) = store.find_paired_node(node_id).ok().flatten() else {
-            return UnpairOutput {
-                deleted: false,
-                node_name: None,
-            };
+    ) -> std::result::Result<UnpairOutput, FleetRpcError> {
+        let Some(node) = store
+            .find_paired_node(node_id)
+            .map_err(FleetRpcError::Store)?
+        else {
+            return Err(FleetRpcError::NotFound(node_id.to_string()));
         };
         if self.has_rpc_stream(&node.id).await {
             let _ = self
@@ -265,19 +276,19 @@ impl NodeRegistry {
             let _ = stream.tx.send(RpcStreamMsg::Close);
         }
         self.live_map.write().await.remove(&node.id);
-        let _ = store.delete_paired_node(&node.id);
-        alerts
-            .evaluate_node_offline_alerts(&node.name, true, Utc::now().timestamp_millis())
-            .await;
+        store
+            .delete_paired_node(&node.id)
+            .map_err(FleetRpcError::Store)?;
+        alerts.clear_host_and_source(&node.name, &node.id).await;
         self.notify_change(json!({
             "event": "unpaired",
             "nodeId": node.id,
             "nodeName": node.name,
         }));
-        UnpairOutput {
+        Ok(UnpairOutput {
             deleted: true,
             node_name: Some(node.name),
-        }
+        })
     }
 }
 

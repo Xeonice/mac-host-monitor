@@ -18,7 +18,11 @@ async fn push_sse_overview(
     host: Option<&str>,
     range: Option<&str>,
 ) -> bool {
-    let ov = state.build_overview(host, range).await;
+    // On unknown host (or error), skip overview events while keeping the SSE stream open
+    // for version and nodes events.
+    let Ok(ov) = state.build_overview(host, range).await else {
+        return !tx.is_closed();
+    };
     let data = serde_json::to_string(&ov).unwrap_or_else(|_| "{}".into());
     tx.send(Ok(Event::default().event("overview").data(data)))
         .is_ok()

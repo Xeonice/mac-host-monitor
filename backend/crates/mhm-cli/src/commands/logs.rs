@@ -2,7 +2,8 @@ use anyhow::Result;
 use serde_json::json;
 
 use mhm_core::app::log_sources::{
-    add_log_source, list_log_hosts_and_services, list_log_sources, remove_log_source,
+    add_log_source, list_log_hosts_and_services, list_log_sources_for_host, remove_log_source,
+    LogSourceDropin,
 };
 use mhm_core::config::AppConfig;
 use mhm_core::logs::{query_logs, LogQueryParams};
@@ -79,18 +80,46 @@ pub(crate) async fn run_log_services(cfg: AppConfig, args: LogServicesArgs) -> R
 }
 
 pub(crate) async fn run_log_source(cfg: AppConfig, action: Option<LogSourceAction>) -> Result<()> {
-    match action.unwrap_or(LogSourceAction::List { json: false }) {
-        LogSourceAction::List { json: as_json } => {
-            let dropins = list_log_sources(&cfg);
+    match action.unwrap_or(LogSourceAction::List {
+        host: None,
+        json: false,
+    }) {
+        LogSourceAction::List {
+            host,
+            json: as_json,
+        } => {
             let ctx = open_standalone_ctx(cfg)?;
-            let indexed = list_log_hosts_and_services(&ctx, "24h", None).await;
+            let src_payload = list_log_sources_for_host(&ctx, host.as_deref()).await?;
+            let dropins: Vec<LogSourceDropin> = src_payload
+                .get("sources")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let resolved_host = src_payload
+                .get("host")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let indexed_host = host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and(resolved_host.as_deref());
+            let indexed = list_log_hosts_and_services(&ctx, "24h", indexed_host).await;
             if as_json {
-                print_json(&json!({
+                let mut payload = json!({
                     "dropins": dropins,
                     "activeServices": indexed.services,
                     "hosts": indexed.hosts,
-                }))?;
+                });
+                if host.is_some() {
+                    if let Some(h) = resolved_host {
+                        payload["host"] = json!(h);
+                    }
+                }
+                print_json(&payload)?;
             } else {
+                if let Some(h) = resolved_host.filter(|_| host.is_some()) {
+                    println!("Host: {h}");
+                }
                 println!("Vector drop-ins ({}):", dropins.len());
                 for d in &dropins {
                     println!("  - {}: {}", d.file, d.paths.join(", "));

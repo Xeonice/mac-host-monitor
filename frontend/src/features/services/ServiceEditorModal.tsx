@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { api, errorText } from '../../shared/api';
 import { useI18n } from '../../shared/i18n';
+import { isMacHost } from '../../shared/lib/host';
 import { buildLogServiceOptions, getServiceStatusLabel } from '../../shared/lib/services';
 import type {
   AtomicCheckDef,
@@ -16,12 +17,15 @@ import { MacSelect, type MacSelectOption } from '../../shared/ui/MacSelect';
 import { Modal } from '../../shared/ui/Modal';
 import { useCopyFeedback } from '../../shared/ui/useCopyFeedback';
 
-function createEmptyCheck(type: AtomicCheckDef['type'] = 'http'): AtomicCheckDef {
+function createEmptyCheck(
+  type: AtomicCheckDef['type'] = 'http',
+  defaultAddr = '127.0.0.1',
+): AtomicCheckDef {
   switch (type) {
     case 'http':
-      return { type: 'http', url: 'http://127.0.0.1:8080/health', label: 'HTTP Health', severity: 'critical' };
+      return { type: 'http', url: `http://${defaultAddr}:8080/health`, label: 'HTTP Health', severity: 'critical' };
     case 'tcp':
-      return { type: 'tcp', host: '127.0.0.1', port: 5432, label: 'TCP :5432', severity: 'critical' };
+      return { type: 'tcp', host: defaultAddr, port: 5432, label: 'TCP :5432', severity: 'critical' };
     case 'process':
       return { type: 'process', match: '', exact: false, label: 'Process', severity: 'critical' };
     case 'launchd':
@@ -40,11 +44,12 @@ interface ServiceEditorModalProps {
   hosts: HostSummary[];
   defaultHost?: string;
   range?: TimeRange;
+  intervalSeconds?: number | null;
   onClose: () => void;
   onSaved: (services: ServiceStatus[], msg: string, savedHost?: string) => void;
 }
 
-const DOCKER_ZEROCFG_SNIPPET = `# Docker Compose labels (scanned every 30s on Hub & Sub-Nodes)
+const DOCKER_ZEROCFG_SNIPPET = `# Docker Compose labels (auto-scanned on Hub & Sub-Nodes)
 labels:
   monitor.enable: "true"
   monitor.name: "My App"
@@ -68,6 +73,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   hosts,
   defaultHost,
   range = '24h',
+  intervalSeconds,
   onClose,
   onSaved,
 }) => {
@@ -85,6 +91,14 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
         ? defaultHost
         : 'local';
 
+  const getDefaultAddrForHost = (hostKey: string): string => {
+    const obj = hosts.find((h) => h.name === hostKey);
+    if (!isMacHost(obj) && obj) {
+      return obj.tailscaleIp || obj.lanIp || obj.host || '127.0.0.1';
+    }
+    return '127.0.0.1';
+  };
+
   const isEdit = Boolean(initial && initial._source === 'dropin');
   const [name, setName] = useState(initial?.name || '');
   const [id, setId] = useState(initial?.id || '');
@@ -93,8 +107,33 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const [logService, setLogService] = useState(initial?.log_service || 'all');
   const [forceDirect, setForceDirect] = useState(Boolean(initial?.force_direct_telegram));
   const [checks, setChecks] = useState<AtomicCheckDef[]>(
-    initial?.checks?.length ? initial.checks : [createEmptyCheck('http')],
+    initial?.checks?.length
+      ? initial.checks
+      : [createEmptyCheck('http', getDefaultAddrForHost(resolvedDefaultHost))],
   );
+
+  const selectedHostObj = hosts.find((h) => h.name === host);
+  const isTargetBeszel = !isMacHost(selectedHostObj);
+  const defaultCheckAddr = getDefaultAddrForHost(host);
+
+  const handleHostChange = (nextHost: string) => {
+    const prevAddr = getDefaultAddrForHost(host);
+    const nextAddr = getDefaultAddrForHost(nextHost);
+    setHost(nextHost);
+    if (!isEdit && prevAddr !== nextAddr) {
+      setChecks((prev) =>
+        prev.map((c) => {
+          if (c.type === 'http' && c.url === `http://${prevAddr}:8080/health`) {
+            return { ...c, url: `http://${nextAddr}:8080/health` };
+          }
+          if (c.type === 'tcp' && (!c.host || c.host === prevAddr)) {
+            return { ...c, host: nextAddr };
+          }
+          return c;
+        }),
+      );
+    }
+  };
   const [logServices, setLogServices] = useState<LogServiceStat[]>([]);
   const [testing, setTesting] = useState(false);
   const { copiedKey: copiedZeroCfg, copy: copyZeroCfg } = useCopyFeedback<'docker' | 'dropin'>();
@@ -159,7 +198,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   );
 
   const buildPayload = (): ServiceDef => ({
-    id: id.trim() || name.trim().toLowerCase().replace(/[^a-z0-9-_]+/g, '-'),
+    id: id.trim(),
     name: name.trim(),
     group,
     host,
@@ -175,7 +214,9 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
 
   const changeCheckType = (idx: number, nextType: AtomicCheckDef['type']) => {
     setChecks((prev) =>
-      prev.map((c, i) => (i === idx ? { ...createEmptyCheck(nextType), severity: c.severity || 'critical' } : c)),
+      prev.map((c, i) =>
+        i === idx ? { ...createEmptyCheck(nextType, defaultCheckAddr), severity: c.severity || 'critical' } : c,
+      ),
     );
   };
 
@@ -224,7 +265,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   return (
     <Modal
       title={isEdit ? sm.editTitle : sm.addTitle}
-      subtitle={sm.sub}
+      subtitle={sm.sub(intervalSeconds)}
       closeLabel={sm.close}
       onClose={onClose}
     >
@@ -255,7 +296,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
           </div>
           <div className="field">
             <span>{sm.hostLabel}</span>
-            <MacSelect value={host} options={hostOptions} onChange={setHost} minWidth={140} />
+            <MacSelect value={host} options={hostOptions} onChange={handleHostChange} minWidth={140} />
           </div>
           <div className="field">
             <span>{sm.logLabel}</span>
@@ -283,12 +324,18 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
           </div>
         </div>
 
+        {isTargetBeszel && (
+          <div className="guide-tip" style={{ marginTop: 12, marginBottom: 0 }}>
+            {sm.beszelProbeHint}
+          </div>
+        )}
+
         <div className="modal-sec-head">
           <span>{sm.checksSection(checks.length)}</span>
           <button
             type="button"
             className="btn link"
-            onClick={() => setChecks((prev) => [...prev, createEmptyCheck('tcp')])}
+            onClick={() => setChecks((prev) => [...prev, createEmptyCheck('tcp', defaultCheckAddr)])}
           >
             {sm.addCheck}
           </button>
@@ -333,7 +380,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                 <div className="check-fields">
                   <input
                     className="inp mono"
-                    placeholder="http://127.0.0.1:8080/health"
+                    placeholder={`http://${defaultCheckAddr}:8080/health`}
                     value={chk.url || ''}
                     onChange={(e) => updateCheck(idx, { url: e.target.value })}
                     style={{ flex: 1 }}
@@ -379,7 +426,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
                   <input
                     className="inp mono"
                     placeholder={sm.tcpHostPlaceholder}
-                    value={chk.host || '127.0.0.1'}
+                    value={chk.host ?? '127.0.0.1'}
                     onChange={(e) => updateCheck(idx, { host: e.target.value })}
                     style={{ flex: 1 }}
                   />
@@ -496,7 +543,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
         <details className="svc-zerocfg">
           <summary>{sm.zeroCfgTitle}</summary>
           <div className="svc-zerocfg-body">
-            <p className="svc-zerocfg-desc">{sm.zeroCfgDesc}</p>
+            <p className="svc-zerocfg-desc">{sm.zeroCfgDesc(intervalSeconds)}</p>
             <div className="svc-zerocfg-block">
               <div className="svc-zerocfg-bar">
                 <span>Docker Labels</span>

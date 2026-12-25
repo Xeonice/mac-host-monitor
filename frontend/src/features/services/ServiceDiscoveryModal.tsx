@@ -1,14 +1,18 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { api } from '../../shared/api';
+import { useAsyncResource } from '../../shared/hooks/useAsyncResource';
 import { useI18n } from '../../shared/i18n';
 import type { DiscoveredCandidate, ServiceDef } from '../../shared/types';
+import { AsyncState, StaleNotice } from '../../shared/ui/AsyncState';
 import { Modal } from '../../shared/ui/Modal';
 import { SegmentedControl } from '../../shared/ui/SegmentedControl';
+
+const EMPTY_CANDIDATES: DiscoveredCandidate[] = [];
 
 interface ServiceDiscoveryModalProps {
   hostName?: string;
   onClose: () => void;
-  onQuickAdd: (draft: ServiceDef) => Promise<void>;
+  onQuickAdd: (draft: ServiceDef) => Promise<boolean>;
   onCustomize: (draft: ServiceDef) => void;
 }
 
@@ -21,25 +25,23 @@ export const ServiceDiscoveryModal: React.FC<ServiceDiscoveryModalProps> = ({
   const { t, td } = useI18n();
   const dm = t.discoverModal;
 
-  const [loading, setLoading] = useState(true);
-  const [candidates, setCandidates] = useState<DiscoveredCandidate[]>([]);
+  const {
+    data,
+    loading,
+    refreshing,
+    error,
+    lastLoadedAt,
+    reload,
+    setData,
+  } = useAsyncResource<DiscoveredCandidate[]>(
+    () => api.discoverServices(hostName).then((res) => res.candidates),
+    [hostName],
+    { resetKey: hostName || '' },
+  );
+
+  const candidates = data ?? EMPTY_CANDIDATES;
   const [filter, setFilter] = useState<'all' | 'port' | 'container' | 'launchagent'>('all');
   const [addingKey, setAddingKey] = useState<string | null>(null);
-
-  const scan = async () => {
-    setLoading(true);
-    try {
-      const res = await api.discoverServices(hostName);
-      setCandidates(res.candidates);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    void scan();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hostName]);
 
   const visible = candidates.filter((c) => filter === 'all' || c.kind === filter);
 
@@ -65,16 +67,24 @@ export const ServiceDiscoveryModal: React.FC<ServiceDiscoveryModalProps> = ({
           ]}
           onChange={setFilter}
         />
-        <button type="button" className="btn" disabled={loading} onClick={() => void scan()}>
-          {loading ? dm.scanning : dm.rescan}
+        <button type="button" className="btn" disabled={refreshing} onClick={() => void reload()}>
+          {refreshing ? dm.scanning : dm.rescan}
         </button>
       </div>
 
       <div className="modal-body" style={{ paddingTop: 8 }}>
-        {loading ? (
-          <div style={{ padding: 36, textAlign: 'center', color: 'var(--w-text-3)' }}>{dm.scanningBody}</div>
+        {data !== null && error && (
+          <StaleNotice error={error} lastLoadedAt={lastLoadedAt} onRetry={() => void reload()} />
+        )}
+        {data === null ? (
+          <AsyncState
+            loading={loading}
+            error={error}
+            loadingText={dm.scanningBody}
+            onRetry={() => void reload()}
+          />
         ) : visible.length === 0 ? (
-          <div style={{ padding: 36, textAlign: 'center', color: 'var(--w-text-3)' }}>{dm.empty}</div>
+          <AsyncState empty emptyText={dm.empty} />
         ) : (
           <div className="discover-list">
             {visible.map((c) => (
@@ -102,10 +112,12 @@ export const ServiceDiscoveryModal: React.FC<ServiceDiscoveryModalProps> = ({
                     onClick={async () => {
                       setAddingKey(c.key);
                       try {
-                        await onQuickAdd(c.draft);
-                        setCandidates((prev) =>
-                          prev.map((x) => (x.key === c.key ? { ...x, alreadyMonitored: true } : x)),
-                        );
+                        const ok = await onQuickAdd(c.draft);
+                        if (ok) {
+                          setData((prev) =>
+                            (prev ?? []).map((x) => (x.key === c.key ? { ...x, alreadyMonitored: true } : x)),
+                          );
+                        }
                       } finally {
                         setAddingKey(null);
                       }

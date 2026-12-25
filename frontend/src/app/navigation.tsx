@@ -70,11 +70,11 @@ export interface ServiceBadgeState {
   up: number;
   warn: number;
   down: number;
-  badgeCls: '' | 'warn' | 'down';
+  badgeCls: '' | 'warn' | 'down' | 'off';
 }
 
-export function getServiceBadge(services: ServiceStatus[]): ServiceBadgeState {
+export function getServiceBadge(services: ServiceStatus[], hostOffline = false): ServiceBadgeState {
   const { total, up, warn, down } = countServiceStatuses(services);
-  const badgeCls = down ? 'down' : warn ? 'warn' : '';
+  const badgeCls = hostOffline ? 'off' : down ? 'down' : warn ? 'warn' : '';
   return { total, up, warn, down, badgeCls };
 }

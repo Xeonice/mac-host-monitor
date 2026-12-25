@@ -13,7 +13,9 @@ import type {
   OverviewPayload,
   PairingTokenPayload,
   ProbeLayer,
+  RotateNodeTokenResponse,
   ServiceDef,
+  ServicesResponse,
   ServiceStatus,
   TimeRange,
   UpdateJobStatePayload,
@@ -66,11 +68,11 @@ export const api = {
   getOverview: (host: string, range: TimeRange) =>
     request<OverviewPayload>('/api/overview', { query: { host, range } }),
   getServices: (host?: string, range: TimeRange = '24h') =>
-    request<{ checkedAt: number; range: TimeRange; services: ServiceStatus[] }>('/api/services', {
+    request<ServicesResponse>('/api/services', {
       query: { host, range },
     }),
   refreshServices: (host?: string, range: TimeRange = '24h') =>
-    request<{ checkedAt: number; range: TimeRange; services: ServiceStatus[] }>(
+    request<ServicesResponse>(
       '/api/services/refresh',
       { query: { host, range }, method: 'POST' },
     ),
@@ -108,7 +110,7 @@ export const api = {
       method: 'DELETE',
     }),
   rotateNodeToken: (id: string) =>
-    request<{ nodeId: string; nodeName: string; rotated: boolean; pushedLive: boolean }>(
+    request<RotateNodeTokenResponse>(
       `/api/nodes/${encodeURIComponent(id)}/rotate-token`,
       { method: 'POST', body: {} },
     ),

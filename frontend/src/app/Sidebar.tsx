@@ -1,32 +1,27 @@
 import React, { useRef, useState } from 'react';
-import { getDisplayUpdateProgress } from '../features/update/updateState';
+import { getDisplayUpdateProgress, type UpdateStatusSummary } from '../features/update/updateState';
 import { LOCALE_OPTIONS, useI18n } from '../shared/i18n';
 import { copyToClipboard } from '../shared/lib/clipboard';
+import { formatMetric } from '../shared/lib/format';
+import { isHostOnline } from '../shared/lib/host';
 import { getFallbackAppVersionTag } from '../shared/lib/version';
-import type {
-  HostSummary,
-  OverviewPayload,
-  UpdateJobStatePayload,
-  VersionPayload,
-} from '../shared/types';
+import type { OverviewPayload } from '../shared/types';
 import { BrandHostIcon, GlobeIcon, MoonIcon, SunIcon } from '../shared/ui/icons';
 import { SegmentedControl } from '../shared/ui/SegmentedControl';
 import { useDismiss } from '../shared/ui/useDismiss';
 import { getHostCpuValue, getHostSubLabel } from './hostDisplay';
+import { HostListSection, type HostListViewState } from './HostListState';
 import { NAV_ITEMS, type ServiceBadgeState, type TabKey } from './navigation';
 
 interface SidebarProps {
-  hostItems: HostSummary[];
+  hostList: HostListViewState;
   selectedHost: string;
   overview: OverviewPayload | null;
   tab: TabKey;
   serviceBadge: ServiceBadgeState;
   dark: boolean;
   endpointHost: string;
-  versionInfo: VersionPayload | null;
-  updateJob: UpdateJobStatePayload | null;
-  updateReconnecting: boolean;
-  isUpdateRunning: boolean;
+  updateStatus: UpdateStatusSummary;
   onSelectHost: (name: string) => void;
   onSelectTab: (tab: TabKey) => void;
   onOpenNodeWizard: () => void;
@@ -36,17 +31,14 @@ interface SidebarProps {
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
-  hostItems,
+  hostList,
   selectedHost,
   overview,
   tab,
   serviceBadge,
   dark,
   endpointHost,
-  versionInfo,
-  updateJob,
-  updateReconnecting,
-  isUpdateRunning,
+  updateStatus,
   onSelectHost,
   onSelectTab,
   onOpenNodeWizard,
@@ -54,6 +46,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onToggleDark,
   onToast,
 }) => {
+  const { versionInfo, job: updateJob, reconnecting: updateReconnecting, isRunning: isUpdateRunning } = updateStatus;
   const { locale, setLocale, t } = useI18n();
   const [langPopOpen, setLangPopOpen] = useState(false);
   const langPopRef = useRef<HTMLDivElement | null>(null);
@@ -83,27 +76,32 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
         </div>
 
-        {hostItems.map((h) => {
-          const subLabel = getHostSubLabel(h, overview, t.wizard.offlineBadge);
-          const cpuVal = getHostCpuValue(h, overview, selectedHost === h.name);
-          return (
-            <button
-              key={h.id}
-              className={`host-item ${(selectedHost || h.name) === h.name ? 'active' : ''}`}
-              title={h.name}
-              onClick={() => onSelectHost(h.name)}
-            >
-              <div className="host-main">
-                <span className="host-name-line">
-                  <span className={`sdot ${h.status === 'up' ? 'up' : 'off'}`} />
-                  <span className="host-name-txt">{h.name}</span>
-                </span>
-                <span className="host-sub">{subLabel}</span>
-              </div>
-              {cpuVal !== null && <span className="tnum host-cpu-pct">{cpuVal}%</span>}
-            </button>
-          );
-        })}
+        <HostListSection
+          hostList={hostList}
+          renderHost={(h) => {
+            const subLabel = getHostSubLabel(h, overview, t.wizard.offlineBadge);
+            const cpuVal = getHostCpuValue(h, overview, selectedHost === h.name);
+            return (
+              <button
+                key={h.id}
+                className={`host-item ${(selectedHost || h.name) === h.name ? 'active' : ''}`}
+                title={h.name}
+                onClick={() => onSelectHost(h.name)}
+              >
+                <div className="host-main">
+                  <span className="host-name-line">
+                    <span className={`sdot ${isHostOnline(h) ? 'up' : 'off'}`} />
+                    <span className="host-name-txt">{h.name}</span>
+                  </span>
+                  <span className="host-sub">{subLabel}</span>
+                </div>
+                {cpuVal !== null && (
+                  <span className="tnum host-cpu-pct">{formatMetric(cpuVal, 0, '%')}</span>
+                )}
+              </button>
+            );
+          }}
+        />
 
         <div className="sb-section">{t.sidebar.views}</div>
         {NAV_ITEMS.map((item) => {

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 
 use crate::config::expand_home;
-use crate::docker::unix_socket_http_get;
+use crate::docker::{unix_socket_http_get, DockerContainerInfo};
 use crate::models::ProbeLayer;
 use crate::services::batch::{K8sPodSummary, SharedBatchContext};
 use crate::services::definitions::{AtomicCheckDef, JsonAssertion};
@@ -154,13 +154,46 @@ pub fn evaluate_json_assertion(obj: &Value, a: &JsonAssertion) -> (bool, String)
     (ok, desc)
 }
 
+pub(super) fn pod_matches(pod_ns: &str, pod_name: &str, ns: &str, prefix: &str) -> bool {
+    let pf = prefix.trim();
+    pod_ns == ns && (pf.is_empty() || pod_name.starts_with(pf))
+}
+
+/// Finds the single Docker container that `target` will match: exact name or
+/// short ID match always takes precedence over substring name match.
+/// Shared by Docker probes and service discovery.
+pub(super) fn find_matching_docker_container<'a>(
+    containers: &'a [DockerContainerInfo],
+    target: &str,
+) -> Option<&'a DockerContainerInfo> {
+    let t = target.trim().trim_start_matches('/');
+    if t.is_empty() {
+        return None;
+    }
+    containers
+        .iter()
+        .find(|c| {
+            c.name.trim_start_matches('/') == t || (!c.short_id.is_empty() && c.short_id == t)
+        })
+        .or_else(|| {
+            containers
+                .iter()
+                .find(|c| c.name.trim_start_matches('/').contains(t))
+        })
+}
+
+pub(super) fn launchd_label_matches(candidate_label: &str, target_label: &str) -> bool {
+    let t = target_label.trim();
+    !t.is_empty() && candidate_label == t
+}
+
 pub(super) fn match_pods<'a>(
     pods: &'a [K8sPodSummary],
     ns: &str,
     prefix: &str,
 ) -> Vec<&'a K8sPodSummary> {
     pods.iter()
-        .filter(|p| p.namespace == ns && p.name.starts_with(prefix))
+        .filter(|p| pod_matches(&p.namespace, &p.name, ns, prefix))
         .collect()
 }
 
@@ -392,10 +425,7 @@ pub(super) async fn run_atomic_check(
         }
         "docker" => {
             let target = chk.container.as_deref().unwrap_or("").trim();
-            let matched = ctx
-                .docker_containers
-                .iter()
-                .find(|c| c.name == target || c.name.contains(target) || c.short_id == target);
+            let matched = find_matching_docker_container(&ctx.docker_containers, target);
             let running = matched
                 .map(|c| c.state.as_deref() == Some("running"))
                 .unwrap_or(false);
@@ -630,5 +660,93 @@ mod tests {
 
         http_srv.abort();
         u_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn docker_and_k8s_probes_match_keywords_exact_precedence_and_empty_prefix() {
+        let http = reqwest::Client::new();
+        let mk_ctr = |name: &str, short_id: &str, state: &str| DockerContainerInfo {
+            short_id: short_id.into(),
+            name: name.into(),
+            image: "img:latest".into(),
+            state: Some(state.into()),
+            status: Some(state.into()),
+            labels: Default::default(),
+        };
+        let ctx = SharedBatchContext {
+            docker_containers: vec![
+                mk_ctr("proj-web-1", "w111", "running"),
+                mk_ctr("api-old", "old1", "exited"),
+                mk_ctr("api", "cur1", "running"),
+            ],
+            pods: vec![
+                K8sPodSummary {
+                    namespace: "prod".into(),
+                    name: "worker-a".into(),
+                    ready: true,
+                    waiting_reason: None,
+                    labels: Default::default(),
+                    annotations: Default::default(),
+                },
+                K8sPodSummary {
+                    namespace: "prod".into(),
+                    name: "worker-b".into(),
+                    ready: true,
+                    waiting_reason: None,
+                    labels: Default::default(),
+                    annotations: Default::default(),
+                },
+                K8sPodSummary {
+                    namespace: "other".into(),
+                    name: "worker-c".into(),
+                    ready: false,
+                    waiting_reason: Some("CrashLoopBackOff".into()),
+                    labels: Default::default(),
+                    annotations: Default::default(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Keyword "web" hits compose container "proj-web-1"
+        let (ok_web, _, layer_web) = run_atomic_check(
+            &http,
+            &AtomicCheckDef {
+                check_type: "docker".into(),
+                container: Some("web".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await;
+        assert!(ok_web, "layer={layer_web:?}");
+
+        // 2. Exact match "api" takes precedence over earlier exited "api-old"
+        let (ok_api, _, layer_api) = run_atomic_check(
+            &http,
+            &AtomicCheckDef {
+                check_type: "docker".into(),
+                container: Some("api".into()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await;
+        assert!(ok_api, "layer={layer_api:?}");
+
+        // 3. K8s empty prefix checks entire "prod" namespace (2/2 ready), ignoring "other"
+        let (ok_ns, _, layer_ns) = run_atomic_check(
+            &http,
+            &AtomicCheckDef {
+                check_type: "k8s_pod".into(),
+                namespace: Some("prod".into()),
+                prefix: Some(String::new()),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .await;
+        assert!(ok_ns, "layer={layer_ns:?}");
+        assert_eq!(layer_ns.text, "Pod 2/2");
     }
 }

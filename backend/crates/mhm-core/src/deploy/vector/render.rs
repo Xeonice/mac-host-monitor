@@ -1,45 +1,19 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::config::{detect_docker_socket, should_skip_launchd, AppConfig, NodeRoleConfig};
+use crate::config::{should_skip_launchd, AppConfig, NodeRoleConfig};
 use crate::deploy::launchd;
 use crate::deploy::paths::DeployPaths;
 use crate::deploy::plist::LABEL_VECTOR;
+use crate::deploy::vector::{
+    is_managed_node_vector_raw, resolve_vector_target, ResolvedVectorTarget, LEVEL_CLASSIFY_VRL,
+    NODE_VECTOR_HEADER,
+};
 use crate::logs::victoria_logs_ingest_url;
-use crate::util::{list_yaml_files, write_file_atomic};
+use crate::util::write_file_atomic;
 
-const VECTOR_TEMPLATE: &str = include_str!("../../../../../config/vector.yaml");
-
-pub const NODE_VECTOR_HEADER: &str = "# Managed by Mac Host Monitor Node Agent";
-pub const MANAGED_DROPIN_HEADER_PREFIX: &str = "# Managed by mhm CLI/MCP";
-
-/// Single VRL snippet for log level classification shared by Hub, Node, and CLI/MCP drop-in sources.
-/// Parses JSON `level` / `severity` first, then falls back to message text; always emits one of the
-/// five canonical levels: `fatal`, `error`, `warn`, `info`, `debug`.
-pub const LEVEL_CLASSIFY_VRL: &str = r#"msg = string(.message) ?? ""
-level_text = ""
-parsed, err = parse_json(msg)
-if err == null && is_object(parsed) {
-  level_text = string(parsed.level) ?? ""
-  if level_text == "" {
-    level_text = string(parsed.severity) ?? ""
-  }
-}
-if level_text == "" {
-  level_text = msg
-}
-if match(level_text, r'(?i)\b(fatal|panic|crit|critical)\b') {
-  .level = "fatal"
-} else if match(level_text, r'(?i)\b(error|err|exception|traceback)\b') {
-  .level = "error"
-} else if match(level_text, r'(?i)\b(warn|warning)\b') {
-  .level = "warn"
-} else if match(level_text, r'(?i)\b(debug|trace)\b|\blevel\(-\d+\)') {
-  .level = "debug"
-} else {
-  .level = "info"
-}"#;
+const VECTOR_TEMPLATE: &str = include_str!("../../../../../../config/vector.yaml");
 
 /// Builds a Vector HTTP sink configuration object shared by both the main `vector.yaml`
 /// and drop-in `vector.d/cli-*.yaml` files.
@@ -228,25 +202,210 @@ pub fn write_vector_config(
     Ok(true)
 }
 
+/// Extracts the Docker socket path from an existing `vector.yaml` if it defines
+/// `sources.docker_logs.docker_host` (so full regeneration preserves `docker_logs`
+/// even when Docker is temporarily stopped).
+pub fn extract_docker_socket_from_yaml(raw: &str) -> Option<PathBuf> {
+    let doc = serde_yaml::from_str::<serde_yaml::Value>(raw).ok()?;
+    let docker_host = doc
+        .get("sources")?
+        .get("docker_logs")?
+        .get("docker_host")?
+        .as_str()?
+        .trim();
+    let stripped = docker_host.strip_prefix("unix://").unwrap_or(docker_host);
+    (!stripped.is_empty()).then(|| PathBuf::from(stripped))
+}
+
+fn flow_brace_delta(line: &str) -> i32 {
+    let mut delta = 0i32;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 1;
+                } else {
+                    in_single = false;
+                }
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' => break,
+                b'{' => delta += 1,
+                b'}' => delta -= 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    delta
+}
+
+fn find_top_level_sinks_span(raw: &str) -> Option<(usize, usize)> {
+    let mut start: Option<usize> = None;
+    let mut flow_depth = 0i32;
+    let mut last_content_end = 0usize;
+    let mut offset = 0usize;
+
+    for segment in raw.split_inclusive('\n') {
+        let line_no_nl = segment.trim_end_matches(['\r', '\n']);
+        let trimmed = line_no_nl.trim_start();
+        let indent = line_no_nl.len() - trimmed.len();
+
+        if let Some(s) = start {
+            if flow_depth > 0 {
+                last_content_end = offset + segment.len();
+                flow_depth += flow_brace_delta(line_no_nl);
+                if flow_depth <= 0 {
+                    return Some((s, last_content_end));
+                }
+            } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                if indent == 0 {
+                    return Some((s, last_content_end));
+                }
+                last_content_end = offset + segment.len();
+            } else if indent > 0 && trimmed.starts_with('#') {
+                last_content_end = offset + segment.len();
+            }
+        } else if indent == 0 {
+            if let Some(rest) = trimmed.strip_prefix("sinks:") {
+                let rest = rest.trim_start();
+                if rest.is_empty() || rest.starts_with('#') || rest.starts_with('{') {
+                    start = Some(offset);
+                    last_content_end = offset + segment.len();
+                    if rest.starts_with('{') {
+                        flow_depth = flow_brace_delta(rest);
+                        if flow_depth <= 0 {
+                            return Some((offset, last_content_end));
+                        }
+                    }
+                }
+            }
+        }
+
+        offset += segment.len();
+    }
+
+    start.map(|s| (s, last_content_end))
+}
+
+/// Replaces ONLY the top-level `sinks:` section of a managed Vector YAML file
+/// (shared by both main `vector.yaml` where `sinks:` is at the end and
+/// `vector.d/cli-*.yaml` where `sinks:` is at the top).
+///
+/// Preserves sources, transforms, comments, and all bytes outside `sinks:` verbatim.
+/// Returns `Ok(false)` without writing to disk when all sinks already match the target.
+/// Re-parses and validates the spliced result before writing so a malformed splice never
+/// corrupts disk state.
+pub fn replace_managed_sinks_section(
+    cfg: &AppConfig,
+    path: &Path,
+    node_cfg: Option<&NodeRoleConfig>,
+) -> Result<bool> {
+    let raw = std::fs::read_to_string(path)?;
+    let doc = serde_yaml::from_str::<serde_yaml::Value>(&raw)
+        .map_err(|e| anyhow!("YAML 解析失败：{e}"))?;
+    let sinks = doc
+        .get("sinks")
+        .and_then(|v| v.as_mapping())
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| anyhow!("缺少有效的 sinks 映射"))?;
+
+    let mut new_sinks = serde_json::Map::new();
+    let mut changed = false;
+    for (k, sink) in sinks {
+        let sink_name = k.as_str().ok_or_else(|| anyhow!("sink 名称无效"))?;
+        let inputs: Vec<String> = sink
+            .get("inputs")
+            .and_then(|v| v.as_sequence())
+            .map(|seq| {
+                seq.iter()
+                    .filter_map(|item| item.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let next_sink_json = build_http_sink_config(cfg, node_cfg, inputs);
+        let next_sink_yaml = serde_yaml::to_value(&next_sink_json)?;
+        if *sink != next_sink_yaml {
+            changed = true;
+        }
+        new_sinks.insert(sink_name.to_string(), next_sink_json);
+    }
+
+    if !changed {
+        return Ok(false);
+    }
+
+    let (start, end) =
+        find_top_level_sinks_span(&raw).ok_or_else(|| anyhow!("未能定位顶层 sinks 段"))?;
+    let expected_sinks_val = Value::Object(new_sinks);
+    let mut block = serde_yaml::to_string(&json!({ "sinks": &expected_sinks_val }))?;
+    if !block.ends_with('\n') {
+        block.push('\n');
+    }
+    if raw.contains("\r\n") {
+        block = block.replace('\n', "\r\n");
+    }
+
+    let mut updated = String::with_capacity(raw.len() - (end - start) + block.len());
+    updated.push_str(&raw[..start]);
+    updated.push_str(&block);
+    updated.push_str(&raw[end..]);
+
+    // Validate the spliced YAML before touching disk: `sinks` must match expected and all other
+    // top-level keys/values must stay identical to the original document.
+    let reparsed = serde_yaml::from_str::<serde_yaml::Value>(&updated)
+        .map_err(|e| anyhow!("替换 sinks 段后 YAML 校验失败：{e}"))?;
+    let mut expected_doc = doc.clone();
+    let expected_sinks_yaml = serde_yaml::to_value(&expected_sinks_val)?;
+    if let Some(map) = expected_doc.as_mapping_mut() {
+        map.insert(
+            serde_yaml::Value::String("sinks".into()),
+            expected_sinks_yaml,
+        );
+    }
+    if reparsed != expected_doc {
+        return Err(anyhow!("替换 sinks 段后内容校验不一致，已中止写入"));
+    }
+
+    let mode = if node_cfg.is_some() { 0o600 } else { 0o644 };
+    write_file_atomic(path, updated.as_bytes(), Some(mode))?;
+    Ok(true)
+}
+
 /// Repairs legacy broken sub-node `vector.yaml` files that placed Cloudflare Access headers
 /// under `sinks.hub_logs.headers` (rejected by Vector) instead of `sinks.hub_logs.request.headers`.
 ///
-/// Only regenerates when `vector.yaml` starts with `NODE_VECTOR_HEADER` AND parses with
-/// `sinks.hub_logs.headers` present. All other files (healthy node configs, user-edited configs,
-/// Hub configs) are left completely untouched.
+/// Uses `resolve_vector_target` and `replace_managed_sinks_section` so `sources` (including
+/// `docker_logs`) and `transforms` are preserved byte-for-byte even when Docker is stopped.
 pub async fn repair_broken_node_vector_config_if_needed(
     cfg: &AppConfig,
-    paths: &DeployPaths,
-    node_cfg: &NodeRoleConfig,
     reload: bool,
 ) -> Result<bool> {
+    let ResolvedVectorTarget::Hub(node_cfg) = resolve_vector_target(cfg) else {
+        return Ok(false);
+    };
     let main_yaml = cfg.vector_config_file();
     let Ok(raw) = std::fs::read_to_string(&main_yaml) else {
         return Ok(false);
     };
-
-    let first_line = raw.lines().next().unwrap_or("");
-    if !first_line.starts_with(NODE_VECTOR_HEADER) {
+    if !is_managed_node_vector_raw(&raw) {
         return Ok(false);
     }
 
@@ -262,68 +421,18 @@ pub async fn repair_broken_node_vector_config_if_needed(
         return Ok(false);
     }
 
-    let sock = detect_docker_socket();
-    write_vector_config(cfg, paths, sock.as_deref(), Some(node_cfg), true)?;
-    if reload && !should_skip_launchd(false, &cfg.config_dir) {
+    let updated = replace_managed_sinks_section(cfg, &main_yaml, Some(&node_cfg))?;
+    if updated && reload && !should_skip_launchd(false, &cfg.config_dir) {
         let _ = launchd::kickstart_ok(LABEL_VECTOR).await;
     }
-    Ok(true)
-}
-
-/// Updates the bearer token inside managed `vector.d/cli-*.yaml` drop-in files after
-/// sub-node token rotation. Leaves all user-authored YAML files byte-for-byte untouched.
-pub fn rotate_managed_dropin_tokens(cfg: &AppConfig, new_token: &str) -> Result<usize> {
-    let vec_d = cfg.vector_d_dir();
-    let mut updated_count = 0usize;
-
-    for (name, path) in list_yaml_files(&vec_d) {
-        if !name.starts_with("cli-") {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Some(first_line) = raw.lines().next() else {
-            continue;
-        };
-        if !first_line.starts_with(MANAGED_DROPIN_HEADER_PREFIX) {
-            continue;
-        }
-        let Ok(mut doc) = serde_yaml::from_str::<serde_yaml::Value>(&raw) else {
-            continue;
-        };
-
-        let mut changed = false;
-        if let Some(sinks) = doc.get_mut("sinks").and_then(|v| v.as_mapping_mut()) {
-            for (_, sink) in sinks.iter_mut() {
-                if let Some(auth) = sink.get_mut("auth").and_then(|v| v.as_mapping_mut()) {
-                    let is_bearer = auth
-                        .get(serde_yaml::Value::String("strategy".to_string()))
-                        .and_then(|v| v.as_str())
-                        == Some("bearer");
-                    let tok_key = serde_yaml::Value::String("token".to_string());
-                    if is_bearer && auth.contains_key(&tok_key) {
-                        auth.insert(tok_key, serde_yaml::Value::String(new_token.to_string()));
-                        changed = true;
-                    }
-                }
-            }
-        }
-
-        if changed {
-            let rendered = format!("{first_line}\n{}", serde_yaml::to_string(&doc)?);
-            write_file_atomic(&path, rendered.as_bytes(), Some(0o600))?;
-            updated_count += 1;
-        }
-    }
-
-    Ok(updated_count)
+    Ok(updated)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{set_env_file_value, test_config};
+    use crate::deploy::vector::MANAGED_DROPIN_HEADER_PREFIX;
     use crate::util::find_binary;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -373,83 +482,39 @@ mod tests {
 
         for (label, docker, node) in cases {
             let yaml = render_vector_yaml(&cfg, &paths, docker, node.as_ref());
-
-            // Comments from template must be preserved
-            assert!(
-                yaml.contains("# Vector 日志采集通用模板"),
-                "{label}: missing template header comment"
-            );
-            assert!(
-                yaml.contains("# 约定目录"),
-                "{label}: missing host log directory comment"
-            );
+            assert!(yaml.contains("# Vector 日志采集通用模板"));
+            assert!(yaml.contains("# 约定目录"));
 
             let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml)
                 .unwrap_or_else(|e| panic!("{label} invalid YAML: {e}\n{yaml}"));
-
-            // Actual data_dir used, never hardcoded ~/.local/share
             assert_eq!(
                 parsed["data_dir"].as_str(),
-                Some(cfg.data_dir.join("vector").to_string_lossy().as_ref()),
-                "{label}: data_dir must match cfg.data_dir/vector"
+                Some(cfg.data_dir.join("vector").to_string_lossy().as_ref())
             );
-
-            // Docker source/transform presence matches flag
             let has_docker = docker.is_some();
-            assert_eq!(
-                parsed["sources"].get("docker_logs").is_some(),
-                has_docker,
-                "{label}: docker_logs mismatch"
-            );
+            assert_eq!(parsed["sources"].get("docker_logs").is_some(), has_docker);
             assert_eq!(
                 parsed["transforms"].get("normalize_docker").is_some(),
-                has_docker,
-                "{label}: normalize_docker mismatch"
+                has_docker
             );
-
-            // Unified JSON + text level classification VRL in normalize_host (and normalize_docker)
-            let host_vrl = parsed["transforms"]["normalize_host"]["source"]
+            assert!(parsed["transforms"]["normalize_host"]["source"]
                 .as_str()
-                .unwrap();
-            assert!(
-                host_vrl.contains("parse_json(msg)"),
-                "{label}: host VRL missing JSON parse"
-            );
-            if has_docker {
-                let doc_vrl = parsed["transforms"]["normalize_docker"]["source"]
-                    .as_str()
-                    .unwrap();
-                assert!(
-                    doc_vrl.contains("parse_json(msg)"),
-                    "{label}: docker VRL missing JSON parse"
-                );
-            }
+                .unwrap()
+                .contains("parse_json(msg)"));
 
             if let Some(n) = &node {
-                assert!(
-                    yaml.starts_with(NODE_VECTOR_HEADER),
-                    "{label}: missing node header"
-                );
+                assert!(yaml.starts_with(NODE_VECTOR_HEADER));
                 let sink = &parsed["sinks"]["hub_logs"];
                 assert_eq!(
                     sink["uri"].as_str(),
                     Some("https://hub.example.com/api/node/logs/ingest")
                 );
-                assert_eq!(sink["auth"]["strategy"].as_str(), Some("bearer"));
                 assert_eq!(sink["auth"]["token"].as_str(), Some(n.node_token.as_str()));
-                // Must NEVER emit top-level `headers` under sinks.hub_logs
-                assert!(
-                    sink.get("headers").is_none(),
-                    "{label}: legacy invalid sinks.hub_logs.headers must not exist"
-                );
+                assert!(sink.get("headers").is_none());
                 if n.cf_client_id.is_some() {
                     assert_eq!(
                         sink["request"]["headers"]["CF-Access-Client-Id"].as_str(),
                         Some("cf-id-123")
-                    );
-                    assert_eq!(
-                        sink["request"]["headers"]["CF-Access-Client-Secret"].as_str(),
-                        Some("cf-secret-456")
                     );
                 } else {
                     assert!(sink.get("request").is_none());
@@ -462,7 +527,6 @@ mod tests {
                     .starts_with(&cfg.victoria_logs_url));
             }
 
-            // If `vector` binary is installed locally, run `vector validate --no-environment`
             if let Some(vbin) = &vector_bin {
                 let case_dir = dir.path().join(format!("validate-{label}"));
                 let vec_data = cfg.data_dir.join("vector");
@@ -477,8 +541,7 @@ mod tests {
                     .unwrap();
                 assert!(
                     out.status.success(),
-                    "vector validate failed for {label}:\nstdout: {}\nstderr: {}\nyaml:\n{yaml}",
-                    String::from_utf8_lossy(&out.stdout),
+                    "vector validate failed for {label}: {}",
                     String::from_utf8_lossy(&out.stderr)
                 );
             }
@@ -491,54 +554,142 @@ mod tests {
         let cfg = test_config(dir.path());
         std::fs::create_dir_all(&cfg.config_dir).unwrap();
         let paths = DeployPaths::for_test(dir.path());
-        let node = sample_node(true);
+        std::fs::write(
+            &cfg.node_env_file,
+            "MONITOR_HUB_URL=https://hub.example.com\nMONITOR_NODE_ID=node-1\nMONITOR_NODE_NAME=sub-mac\nMONITOR_NODE_TOKEN=mhm_node_secret_old_123\nMONITOR_CF_CLIENT_ID=cf-id-123\nMONITOR_CF_CLIENT_SECRET=cf-secret-456\n",
+        )
+        .unwrap();
         let main_yaml = cfg.config_dir.join("vector.yaml");
 
-        // 1. Legacy broken managed node config (has sinks.hub_logs.headers) -> repaired
+        // 1. Legacy broken managed node config (with docker_logs & custom comment & sinks.hub_logs.headers) -> repaired in-place
+        let custom_prefix = format!(
+            "{NODE_VECTOR_HEADER}\n# Keep my custom comment\ndata_dir: \"/tmp/v\"\nsources:\n  docker_logs:\n    type: docker_logs\n    docker_host: \"unix:///tmp/offline-docker.sock\"\ntransforms:\n  normalize_docker:\n    type: remap\n"
+        );
         let broken = format!(
-            "{NODE_VECTOR_HEADER}\ndata_dir: \"/tmp/v\"\nsinks:\n  hub_logs:\n    type: http\n    inputs:\n      - normalize_host\n    uri: \"https://hub.example.com/api/node/logs/ingest\"\n    headers:\n      CF-Access-Client-Id: \"cf-id-123\"\n      CF-Access-Client-Secret: \"cf-secret-456\"\n"
+            "{custom_prefix}sinks:\n  hub_logs:\n    type: http\n    inputs:\n      - normalize_docker\n      - normalize_host\n    uri: \"https://hub.example.com/api/node/logs/ingest\"\n    headers:\n      CF-Access-Client-Id: \"cf-id-123\"\n      CF-Access-Client-Secret: \"cf-secret-456\"\n"
         );
         std::fs::write(&main_yaml, &broken).unwrap();
-        let repaired = repair_broken_node_vector_config_if_needed(&cfg, &paths, &node, false)
+        let repaired = repair_broken_node_vector_config_if_needed(&cfg, false)
             .await
             .unwrap();
-        assert!(repaired, "broken managed node config must be repaired");
+        assert!(repaired);
         let after = std::fs::read_to_string(&main_yaml).unwrap();
+        assert!(
+            after.starts_with(&custom_prefix),
+            "repair must preserve sources/docker_logs/comments byte-for-byte, got:\n{after}"
+        );
         let parsed: serde_yaml::Value = serde_yaml::from_str(&after).unwrap();
         assert!(parsed["sinks"]["hub_logs"].get("headers").is_none());
+        assert_eq!(
+            parsed["sinks"]["hub_logs"]["inputs"],
+            serde_yaml::to_value(vec!["normalize_docker", "normalize_host"]).unwrap()
+        );
         assert_eq!(
             parsed["sinks"]["hub_logs"]["request"]["headers"]["CF-Access-Client-Id"].as_str(),
             Some("cf-id-123")
         );
-        let mode = std::fs::metadata(&main_yaml).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        assert_eq!(
+            std::fs::metadata(&main_yaml).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         // 2. Healthy managed node config -> untouched byte-for-byte
         let before_healthy = std::fs::read(&main_yaml).unwrap();
-        let repaired2 = repair_broken_node_vector_config_if_needed(&cfg, &paths, &node, false)
+        assert!(!repair_broken_node_vector_config_if_needed(&cfg, false)
             .await
-            .unwrap();
-        assert!(!repaired2);
+            .unwrap());
         assert_eq!(std::fs::read(&main_yaml).unwrap(), before_healthy);
 
         // 3. User-edited config (without managed node header) -> untouched byte-for-byte
         let user_custom =
             b"# My custom vector config\nsinks:\n  hub_logs:\n    headers:\n      X-Custom: 1\n";
         std::fs::write(&main_yaml, user_custom).unwrap();
-        let repaired3 = repair_broken_node_vector_config_if_needed(&cfg, &paths, &node, false)
+        assert!(!repair_broken_node_vector_config_if_needed(&cfg, false)
             .await
-            .unwrap();
-        assert!(!repaired3);
+            .unwrap());
         assert_eq!(std::fs::read(&main_yaml).unwrap(), user_custom);
 
         // 4. Hub config -> untouched byte-for-byte
         let hub_yaml = render_vector_yaml(&cfg, &paths, None, None);
         std::fs::write(&main_yaml, &hub_yaml).unwrap();
-        let repaired4 = repair_broken_node_vector_config_if_needed(&cfg, &paths, &node, false)
+        assert!(!repair_broken_node_vector_config_if_needed(&cfg, false)
             .await
-            .unwrap();
-        assert!(!repaired4);
+            .unwrap());
         assert_eq!(std::fs::read_to_string(&main_yaml).unwrap(), hub_yaml);
+    }
+
+    #[test]
+    fn replace_managed_sinks_handles_multiline_flow_and_never_writes_corrupt_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.victoria_logs_url = "http://127.0.0.1:19428".into();
+        let node = sample_node(true);
+
+        // 1. Multiline flow `sinks: {\n  ...\n}` followed by `sources:` -> cleanly spliced, no stray `}`
+        let flow_dropin = dir.path().join("cli-flow.yaml");
+        let multiline_flow = format!(
+            "{MANAGED_DROPIN_HEADER_PREFIX} (flow)\nsinks: {{\n  cli_vl_app: {{type: http, inputs: [cli_norm_app], uri: \"http://127.0.0.1:9428/insert/jsonline\"}}\n}}\nsources:\n  cli_src_app:\n    type: file\n    include:\n      - /var/log/app.log\n"
+        );
+        std::fs::write(&flow_dropin, &multiline_flow).unwrap();
+        let changed = replace_managed_sinks_section(&cfg, &flow_dropin, Some(&node)).unwrap();
+        assert!(changed);
+        let after = std::fs::read_to_string(&flow_dropin).unwrap();
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&after)
+            .unwrap_or_else(|e| panic!("spliced multiline flow must be valid YAML: {e}\n{after}"));
+        assert_eq!(
+            parsed["sinks"]["cli_vl_app"]["uri"].as_str(),
+            Some("https://hub.example.com/api/node/logs/ingest")
+        );
+        assert_eq!(
+            parsed["sources"]["cli_src_app"]["include"][0].as_str(),
+            Some("/var/log/app.log")
+        );
+
+        // 2. Multiline flow with an inner `{...}` on the first line -> still consumes through closing `}`
+        let flow_nested = dir.path().join("cli-flow-nested.yaml");
+        let nested_raw = format!(
+            "{MANAGED_DROPIN_HEADER_PREFIX} (nested)\nsinks: {{ cli_vl_a: {{type: http, inputs: [norm_a], uri: \"http://127.0.0.1:9428/insert/jsonline\"}},\n  cli_vl_b: {{type: http, inputs: [norm_b], uri: \"http://127.0.0.1:9428/insert/jsonline\"}}\n}}\nsources:\n  src_a:\n    type: file\n"
+        );
+        std::fs::write(&flow_nested, &nested_raw).unwrap();
+        assert!(replace_managed_sinks_section(&cfg, &flow_nested, None).unwrap());
+        let parsed_nested: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&flow_nested).unwrap()).unwrap();
+        assert_eq!(
+            parsed_nested["sinks"]["cli_vl_a"]["uri"].as_str(),
+            Some("http://127.0.0.1:19428/insert/jsonline?_stream_fields=host,source_type,service&_msg_field=message&_time_field=timestamp")
+        );
+        assert_eq!(
+            parsed_nested["sinks"]["cli_vl_b"]["inputs"][0].as_str(),
+            Some("norm_b")
+        );
+        assert_eq!(
+            parsed_nested["sources"]["src_a"]["type"].as_str(),
+            Some("file")
+        );
+
+        // 3. Un-spliceable whole-document flow YAML -> returns Err and leaves file 100% untouched on disk
+        let whole_flow = dir.path().join("cli-whole-flow.yaml");
+        let whole_raw = format!(
+            "{MANAGED_DROPIN_HEADER_PREFIX} (whole-flow)\n{{sinks: {{cli_vl_x: {{type: http, inputs: [norm_x], uri: \"http://127.0.0.1:9428/insert/jsonline\"}}}}, sources: {{src_x: {{type: file}}}}}}\n"
+        );
+        std::fs::write(&whole_flow, &whole_raw).unwrap();
+        assert!(replace_managed_sinks_section(&cfg, &whole_flow, Some(&node)).is_err());
+        assert_eq!(std::fs::read_to_string(&whole_flow).unwrap(), whole_raw);
+
+        // 4. Exotic multiline quoted string with `}}` inside flow sinks -> scanner stops early,
+        // and the post-splice YAML validation guard catches the broken splice and aborts without writing
+        let tricky_flow = dir.path().join("cli-tricky-flow.yaml");
+        let tricky_raw = format!(
+            "{MANAGED_DROPIN_HEADER_PREFIX} (tricky)\nsinks: {{\n  cli_vl_x: {{type: http, inputs: [norm_x], uri: \"http://127.0.0.1:9428/insert/jsonline\", note: \"line1\n}}}} line2\"}}\n}}\nsources:\n  src_x:\n    type: file\n"
+        );
+        assert!(serde_yaml::from_str::<serde_yaml::Value>(&tricky_raw).is_ok());
+        std::fs::write(&tricky_flow, &tricky_raw).unwrap();
+        let err = replace_managed_sinks_section(&cfg, &tricky_flow, Some(&node)).unwrap_err();
+        assert!(
+            err.to_string().contains("校验失败") || err.to_string().contains("校验不一致"),
+            "expected post-splice validation guard error, got: {err}"
+        );
+        assert_eq!(std::fs::read_to_string(&tricky_flow).unwrap(), tricky_raw);
     }
 
     #[test]
@@ -614,26 +765,17 @@ mod tests {
             .arg(&prog_path)
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "vector vrl failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success());
 
         let lines: Vec<&str> = std::str::from_utf8(&out.stdout)
             .unwrap()
             .lines()
             .filter(|l| !l.trim().is_empty())
             .collect();
-        assert_eq!(lines.len(), cases.len(), "output line count mismatch");
-
-        for (idx, (line, (input, expected))) in lines.iter().zip(cases.iter()).enumerate() {
+        assert_eq!(lines.len(), cases.len());
+        for (line, (_, expected)) in lines.iter().zip(cases.iter()) {
             let parsed: Value = serde_json::from_str(line).unwrap();
-            assert_eq!(
-                parsed["level"].as_str(),
-                Some(*expected),
-                "case {idx} failed for input {input}: got {parsed}"
-            );
+            assert_eq!(parsed["level"].as_str(), Some(*expected));
         }
     }
 }

@@ -8,6 +8,23 @@ use crate::services::batch::SharedBatchContext;
 use crate::services::checks::check_http;
 use crate::services::definitions::ServiceDef;
 use crate::services::probe::ProbeOutcome;
+use crate::services::targets::{LocalHostIdentity, MonitoredTargets};
+
+pub(in crate::services) fn collect_monitored_targets(
+    def: &ServiceDef,
+    local: &LocalHostIdentity,
+    out: &mut MonitoredTargets,
+) {
+    if let Some(label) = def.extra_str("launchd_label") {
+        out.add_launchd_label(label);
+    }
+    if let Some(url) = def.extra_str("url") {
+        out.add_url(url, local);
+    }
+    if let Some(wh) = def.extra_str("fallback_webhook_url") {
+        out.add_url(wh, local);
+    }
+}
 
 pub(in crate::services) async fn run_hermes_health_probe(
     http: &reqwest::Client,

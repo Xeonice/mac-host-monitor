@@ -1,15 +1,63 @@
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 
 use crate::app::context::AppContext;
+use crate::app::error::{AppError, AppResult};
 use crate::app::nodes::{list_managed_hosts, paired_node_overview, try_fetch_hub_overview};
-use crate::host::beszel::{build_beszel_overview, list_beszel_hosts, BeszelHost};
+use crate::host::beszel::{
+    build_beszel_overview, list_beszel_hosts, try_list_beszel_hosts, BeszelHost,
+};
 use crate::host::collector::sample_local_snapshot_once;
 use crate::host::mac::{build_local_mac_overview, has_mem_breakdown_data, query_mac_history};
 use crate::host::metrics::overview_to_metrics_json;
 use crate::host::overview::{HostOverview, OverviewRange};
 use crate::models::PairedNodeRow;
 use crate::services::scheduler::filter_snapshots_by_host;
+use crate::util::local_rfc3339_from_millis;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineHostInfo {
+    pub name: String,
+    pub last_seen_at: Option<String>,
+}
+
+/// Single shared notice sentence describing an offline paired node, used by CLI (`status`/`top`)
+/// and `triage_incident`.
+pub fn format_offline_node_notice(name: &str, last_seen_at: Option<&str>, detail: &str) -> String {
+    let seen = last_seen_at
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    format!("Host {name} is offline (last seen {seen}); {detail}.")
+}
+
+/// Resolves offline status for the given paired node IDs via `list_managed_hosts`.
+/// Returns an empty list without querying `list_managed_hosts` when no paired nodes are involved.
+pub(crate) async fn offline_paired_hosts_for_ids(
+    ctx: &AppContext,
+    paired_node_ids: &[String],
+) -> Vec<OfflineHostInfo> {
+    if paired_node_ids.is_empty() {
+        return Vec::new();
+    }
+    let wanted: HashSet<&str> = paired_node_ids.iter().map(String::as_str).collect();
+    list_managed_hosts(ctx)
+        .await
+        .into_iter()
+        .filter(|h| {
+            h.source.as_deref() == Some("paired")
+                && wanted.contains(h.id.as_str())
+                && h.status != "up"
+        })
+        .map(|h| OfflineHostInfo {
+            name: h.name,
+            last_seen_at: h.last_seen_at.and_then(local_rfc3339_from_millis),
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone)]
 pub enum HostTarget {
@@ -18,57 +66,80 @@ pub enum HostTarget {
     Beszel(BeszelHost),
 }
 
-/// Resolves a host query string into a concrete `HostTarget`, returning `None`
-/// for unrecognized host names (including `"all"`).
+pub fn available_host_names(ctx: &AppContext) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |name: String| {
+        let lower = name.to_lowercase();
+        if !name.is_empty() && seen.insert(lower) {
+            out.push(name);
+        }
+    };
+    push(ctx.config.local_host_name());
+    if let Ok(nodes) = ctx.store.list_paired_nodes() {
+        for n in nodes {
+            push(n.name);
+        }
+    }
+    for b in list_beszel_hosts(&ctx.config) {
+        push(b.name);
+    }
+    out
+}
+
+/// Single host resolver used by all host-scoped operations across Web, CLI, and MCP.
 ///
 /// Rules:
-/// - Empty, `"local"`, `"localhost"`, `"127.0.0.1"`, or local host name (case-insensitive) -> `Some(Local)`
-/// - Matching paired sub-node by `id` or `name` (case-insensitive) -> `Some(Paired)`
-/// - Matching non-local Beszel host by `id` or `name` (case-insensitive) -> `Some(Beszel)`
-/// - Anything else -> `None`
-pub fn try_resolve_host(ctx: &AppContext, query: Option<&str>) -> Option<HostTarget> {
+/// - Empty, `"local"`, `"localhost"`, `"127.0.0.1"`, or local host name (case-insensitive) -> `Ok(Local)`
+/// - `"all"` (case-insensitive) -> `Err(InvalidInput)` (callers supporting `all` handle it explicitly)
+/// - Matching paired sub-node by `id` or `name` (case-insensitive) -> `Ok(Paired)`
+/// - Matching non-local Beszel host by `id` or `name` (case-insensitive) -> `Ok(Beszel)`
+/// - Anything else -> `Err(UnknownHost { host, available })` (never falls back to Local)
+pub fn resolve_host(ctx: &AppContext, query: Option<&str>) -> AppResult<HostTarget> {
     let Some(raw) = query.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Some(HostTarget::Local);
+        return Ok(HostTarget::Local);
     };
     let lower = raw.to_lowercase();
+    if lower == "all" {
+        return Err(AppError::invalid_input("此操作需要指定一台主机"));
+    }
     if lower == "local"
         || lower == "localhost"
         || lower == "127.0.0.1"
         || raw.eq_ignore_ascii_case(&ctx.config.local_host_name())
     {
-        return Some(HostTarget::Local);
+        return Ok(HostTarget::Local);
     }
 
-    if let Ok(Some(node)) = ctx.store.find_paired_node(raw) {
-        return Some(HostTarget::Paired(Box::new(node)));
+    if let Some(node) = ctx
+        .store
+        .find_paired_node(raw)
+        .map_err(AppError::Internal)?
+    {
+        return Ok(HostTarget::Paired(Box::new(node)));
     }
 
-    if let Some(b) = list_beszel_hosts(&ctx.config)
+    if let Some(b) = try_list_beszel_hosts(&ctx.config)
+        .map_err(AppError::Internal)?
         .into_iter()
         .find(|h| h.id.eq_ignore_ascii_case(raw) || h.name.eq_ignore_ascii_case(raw))
     {
-        return Some(HostTarget::Beszel(b));
+        return Ok(HostTarget::Beszel(b));
     }
 
-    None
-}
-
-/// Resolves a host query string into a concrete `HostTarget`, falling back to
-/// `HostTarget::Local` when the query is `"all"` or unrecognized.
-pub(crate) fn resolve_host(ctx: &AppContext, query: Option<&str>) -> HostTarget {
-    try_resolve_host(ctx, query).unwrap_or(HostTarget::Local)
+    Err(AppError::unknown_host(raw, available_host_names(ctx)))
 }
 
 pub async fn host_overview(
     ctx: &AppContext,
     query: Option<&str>,
     range: OverviewRange,
-) -> HostOverview {
-    if let Some(ov) = try_fetch_hub_overview(ctx, query, range).await {
-        return ov;
+) -> AppResult<HostOverview> {
+    if let Some(ov) = try_fetch_hub_overview(ctx, query, range).await? {
+        return Ok(ov);
     }
 
-    match resolve_host(ctx, query) {
+    match resolve_host(ctx, query)? {
         HostTarget::Local => {
             let local_name = ctx.config.local_host_name();
             let hist_rows = query_mac_history(&ctx.store, &local_name, range);
@@ -99,7 +170,7 @@ pub async fn host_overview(
                 (snap, Vec::new(), ts)
             };
 
-            build_local_mac_overview(
+            Ok(build_local_mac_overview(
                 &local_name,
                 &snap,
                 range,
@@ -107,9 +178,9 @@ pub async fn host_overview(
                 latest_db.as_ref(),
                 services,
                 ts,
-            )
+            ))
         }
-        HostTarget::Paired(node) => paired_node_overview(ctx, &node, range).await,
+        HostTarget::Paired(node) => Ok(paired_node_overview(ctx, &node, range).await),
         HostTarget::Beszel(beszel_host) => {
             let services = match &ctx.local {
                 Some(local) => filter_snapshots_by_host(
@@ -118,7 +189,12 @@ pub async fn host_overview(
                 ),
                 None => Vec::new(),
             };
-            build_beszel_overview(&ctx.config, &beszel_host, range, services)
+            Ok(build_beszel_overview(
+                &ctx.config,
+                &beszel_host,
+                range,
+                services,
+            ))
         }
     }
 }
@@ -128,13 +204,14 @@ pub async fn get_host_metrics(
     host: Option<&str>,
     range: &str,
     include_series: bool,
-) -> Value {
+) -> AppResult<Value> {
     let norm_range = OverviewRange::parse(Some(range));
-    let (all_hosts, ov) = tokio::join!(
+    let (all_hosts, ov_res) = tokio::join!(
         list_managed_hosts(ctx),
         host_overview(ctx, host, norm_range),
     );
-    overview_to_metrics_json(&ov, &all_hosts, include_series)
+    let ov = ov_res?;
+    Ok(overview_to_metrics_json(&ov, &all_hosts, include_series))
 }
 
 #[cfg(test)]
@@ -157,7 +234,6 @@ mod tests {
         .unwrap();
         let store = MonitorStore::open(&cfg.data_dir).unwrap();
 
-        // Pair a sub-node
         let now = Utc::now().timestamp_millis();
         store
             .insert_pairing_token(
@@ -193,7 +269,6 @@ mod tests {
             })
             .unwrap();
 
-        // Seed Beszel DB with one local (127.0.0.1) and one remote NAS host
         std::fs::create_dir_all(cfg.beszel_db_path.parent().unwrap()).unwrap();
         let conn = Connection::open(&cfg.beszel_db_path).unwrap();
         conn.execute_batch(
@@ -214,59 +289,70 @@ mod tests {
 
         let ctx = AppContext::standalone(cfg, store);
 
-        // Empty, local, all, local name (case-insensitive) -> Local
-        assert!(matches!(resolve_host(&ctx, None), HostTarget::Local));
-        assert!(matches!(resolve_host(&ctx, Some("")), HostTarget::Local));
-        assert!(matches!(
-            resolve_host(&ctx, Some("local")),
-            HostTarget::Local
-        ));
-        assert!(matches!(resolve_host(&ctx, Some("ALL")), HostTarget::Local));
-        assert!(matches!(
-            resolve_host(&ctx, Some("hub-mac")),
-            HostTarget::Local
-        ));
+        // Empty, local, localhost, 127.0.0.1, local name -> Local
+        for alias in [
+            None,
+            Some(""),
+            Some("local"),
+            Some("localhost"),
+            Some("127.0.0.1"),
+            Some("hub-mac"),
+        ] {
+            assert!(
+                matches!(resolve_host(&ctx, alias), Ok(HostTarget::Local)),
+                "alias {alias:?} should resolve to Local"
+            );
+        }
 
         // Paired node by id or name (case-insensitive)
         assert!(matches!(
             resolve_host(&ctx, Some("node-abc")),
-            HostTarget::Paired(n) if n.id == "node-abc"
+            Ok(HostTarget::Paired(n)) if n.id == "node-abc"
         ));
         assert!(matches!(
             resolve_host(&ctx, Some("sub-studio")),
-            HostTarget::Paired(n) if n.name == "Sub-Studio"
+            Ok(HostTarget::Paired(n)) if n.name == "Sub-Studio"
         ));
 
         // Remote Beszel host by id or name (case-insensitive)
         assert!(matches!(
             resolve_host(&ctx, Some("bz-nas")),
-            HostTarget::Beszel(b) if b.id == "bz-nas"
+            Ok(HostTarget::Beszel(b)) if b.id == "bz-nas"
         ));
         assert!(matches!(
             resolve_host(&ctx, Some("nas-box")),
-            HostTarget::Beszel(b) if b.name == "NAS-Box"
+            Ok(HostTarget::Beszel(b)) if b.name == "NAS-Box"
         ));
 
-        // Local Beszel record is excluded from public Beszel list -> falls back to Local
+        // "all" -> InvalidInput (requires a specific host)
+        assert!(matches!(
+            resolve_host(&ctx, Some("all")),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            resolve_host(&ctx, Some("ALL")),
+            Err(AppError::InvalidInput(_))
+        ));
+
+        // Unknown host & excluded local Beszel alias -> UnknownHost with available host list
+        let err = resolve_host(&ctx, Some("unknown-host")).unwrap_err();
+        assert!(matches!(err, AppError::UnknownHost { .. }));
+        let msg = err.to_string();
+        assert!(msg.contains("unknown-host"), "msg={msg}");
+        assert!(msg.contains("Hub-Mac"), "msg={msg}");
+        assert!(msg.contains("Sub-Studio"), "msg={msg}");
+        assert!(msg.contains("NAS-Box"), "msg={msg}");
+
         assert!(matches!(
             resolve_host(&ctx, Some("bz-local")),
-            HostTarget::Local
-        ));
-        assert!(matches!(
-            resolve_host(&ctx, Some("unknown-host")),
-            HostTarget::Local
+            Err(AppError::UnknownHost { .. })
         ));
 
-        // try_resolve_host recognizes localhost/127.0.0.1 as Local and returns None for all/unknown
+        // Corrupted Beszel DB returns Internal (500), never UnknownHost (404)
+        std::fs::write(&ctx.config.beszel_db_path, b"not-a-sqlite-file").unwrap();
         assert!(matches!(
-            try_resolve_host(&ctx, Some("localhost")),
-            Some(HostTarget::Local)
+            resolve_host(&ctx, Some("NAS-Box")),
+            Err(AppError::Internal(_))
         ));
-        assert!(matches!(
-            try_resolve_host(&ctx, Some("127.0.0.1")),
-            Some(HostTarget::Local)
-        ));
-        assert!(try_resolve_host(&ctx, Some("all")).is_none());
-        assert!(try_resolve_host(&ctx, Some("unknown-host")).is_none());
     }
 }

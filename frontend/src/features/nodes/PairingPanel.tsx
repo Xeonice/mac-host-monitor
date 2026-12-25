@@ -2,6 +2,7 @@ import React from 'react';
 import { useI18n } from '../../shared/i18n';
 import { formatCountdown } from '../../shared/lib/format';
 import type { PairingTokenPayload } from '../../shared/types';
+import { AsyncState } from '../../shared/ui/AsyncState';
 import { ChevronDownIcon } from '../../shared/ui/icons';
 import { useCopyFeedback } from '../../shared/ui/useCopyFeedback';
 
@@ -25,6 +26,7 @@ function compactEndpointLabel(urlStr: string): string {
 
 interface PairingPanelProps {
   token: PairingTokenPayload | null;
+  tokenError: string;
   issuing: boolean;
   nowMs: number;
   cmdMode: 'fresh' | 'join';
@@ -45,6 +47,7 @@ interface PairingPanelProps {
 
 export const PairingPanel: React.FC<PairingPanelProps> = ({
   token,
+  tokenError,
   issuing,
   nowMs,
   cmdMode,
@@ -69,11 +72,14 @@ export const PairingPanel: React.FC<PairingPanelProps> = ({
   const pairingCode = token?.code || 'MHM-····-····';
   const remainingMs = token ? Math.max(0, token.expiresAt - nowMs) : 0;
   const isExpired = Boolean(token && remainingMs === 0);
+  const canCopyCode = Boolean(token && !isExpired);
+  const canCopyCmd = Boolean(token && activeHubUrl && !isExpired);
 
-  const pairCommand =
-    cmdMode === 'fresh'
+  const pairCommand = activeHubUrl
+    ? cmdMode === 'fresh'
       ? `curl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- --node --hub ${activeHubUrl} --token ${pairingCode}`
-      : `mhm join --hub ${activeHubUrl} --token ${pairingCode}`;
+      : `mhm join --hub ${activeHubUrl} --token ${pairingCode}`
+    : '';
 
   const copyText = async (text: string, target: 'code' | 'cmd') => {
     const ok = await copy(text, target);
@@ -101,18 +107,22 @@ export const PairingPanel: React.FC<PairingPanelProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          className="nm-code-hero"
-          disabled={!token || isExpired}
-          onClick={() => token && void copyText(token.code, 'code')}
-          title={wz.clickCopyCode}
-        >
-          <span className="nm-code-val mono tnum">{pairingCode}</span>
-          <span className="nm-code-hint">
-            {copiedTarget === 'code' ? wz.copied : wz.clickCopyCode}
-          </span>
-        </button>
+        {tokenError && !token ? (
+          <AsyncState compact error={tokenError} onRetry={onRegenCode} />
+        ) : (
+          <button
+            type="button"
+            className="nm-code-hero"
+            disabled={!canCopyCode}
+            onClick={() => token && void copyText(token.code, 'code')}
+            title={wz.clickCopyCode}
+          >
+            <span className="nm-code-val mono tnum">{pairingCode}</span>
+            <span className="nm-code-hint">
+              {copiedTarget === 'code' ? wz.copied : wz.clickCopyCode}
+            </span>
+          </button>
+        )}
 
         <div className="nm-pair-state">
           {sessionPaired ? (
@@ -151,11 +161,17 @@ export const PairingPanel: React.FC<PairingPanelProps> = ({
               {wz.cmdJoin}
             </button>
           </div>
-          <button type="button" className="nm-link-btn" onClick={onToggleCmdExpanded}>
-            {cmdExpanded ? wz.collapse : wz.expand}
-          </button>
+          {pairCommand && (
+            <button type="button" className="nm-link-btn" onClick={onToggleCmdExpanded}>
+              {cmdExpanded ? wz.collapse : wz.expand}
+            </button>
+          )}
         </div>
-        {cmdExpanded ? (
+        {!activeHubUrl ? (
+          <div className="nm-cmd-line" style={{ color: 'var(--w-text-3)' }}>
+            {issuing ? wz.loadingGateway : wz.noGatewayUrl}
+          </div>
+        ) : cmdExpanded ? (
           <pre className="nm-cmd-pre mono">{pairCommand}</pre>
         ) : (
           <div className="nm-cmd-line mono" title={pairCommand}>
@@ -168,8 +184,8 @@ export const PairingPanel: React.FC<PairingPanelProps> = ({
       <button
         type="button"
         className="nm-cta"
-        disabled={!token || isExpired}
-        onClick={() => void copyText(pairCommand, 'cmd')}
+        disabled={!canCopyCmd}
+        onClick={() => pairCommand && void copyText(pairCommand, 'cmd')}
       >
         {copiedTarget === 'cmd' ? wz.copiedCmd : wz.copyCmd}
       </button>
@@ -177,36 +193,38 @@ export const PairingPanel: React.FC<PairingPanelProps> = ({
       {/* Quiet Footer with Upward Frosted Endpoint Popover */}
       <div className="nm-foot-row">
         <span className="nm-foot-hint">{wz.outboundHint}</span>
-        <div className="nm-ep-wrap" onMouseDown={(e) => e.stopPropagation()}>
-          <button type="button" className="nm-ep-btn mono" onClick={onToggleEpOpen}>
-            <span>{compactEndpointLabel(activeHubUrl)}</span>
-            <ChevronDownIcon size={10} strokeWidth={1.8} />
-          </button>
+        {activeHubUrl && (
+          <div className="nm-ep-wrap" onMouseDown={(e) => e.stopPropagation()}>
+            <button type="button" className="nm-ep-btn mono" onClick={onToggleEpOpen}>
+              <span>{compactEndpointLabel(activeHubUrl)}</span>
+              <ChevronDownIcon size={10} strokeWidth={1.8} />
+            </button>
 
-          {epOpen && (
-            <div className="nm-pop nm-ep-pop" role="menu">
-              {endpointOptions.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  className={`nm-pop-item ${activeHubUrl === opt.url ? 'active' : ''}`}
-                  onClick={() => onSelectHubUrl(opt.url)}
-                >
-                  <div className="nm-pop-main">
-                    <span className="nm-pop-title">{opt.title}</span>
-                    <span className="nm-pop-sub mono">{opt.url}</span>
-                    <span className="nm-pop-cap">{opt.sub}</span>
-                  </div>
-                  {activeHubUrl === opt.url && (
-                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="var(--upd-blue)" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
-                      <path d="M3.5 8.5l3 3 6-6.5" />
-                    </svg>
-                  )}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+            {epOpen && (
+              <div className="nm-pop nm-ep-pop" role="menu">
+                {endpointOptions.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`nm-pop-item ${activeHubUrl === opt.url ? 'active' : ''}`}
+                    onClick={() => onSelectHubUrl(opt.url)}
+                  >
+                    <div className="nm-pop-main">
+                      <span className="nm-pop-title">{opt.title}</span>
+                      <span className="nm-pop-sub mono">{opt.url}</span>
+                      <span className="nm-pop-cap">{opt.sub}</span>
+                    </div>
+                    {activeHubUrl === opt.url && (
+                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="var(--upd-blue)" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M3.5 8.5l3 3 6-6.5" />
+                      </svg>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

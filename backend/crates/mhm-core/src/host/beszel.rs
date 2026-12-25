@@ -5,7 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-use crate::config::AppConfig;
+use crate::config::{is_tailscale_host, AppConfig};
 use crate::host::normalize_host_status;
 use crate::host::overview::{
     CpuBreakdown, CpuCoreUsage, HistoryPoint, HostOverview, OverviewCpu, OverviewDisk, OverviewGpu,
@@ -15,7 +15,7 @@ use crate::host::overview::{
 use crate::host::system::NativeNetInterface;
 use crate::host::workloads::NativeContainerRow;
 use crate::models::ServiceStatusSnapshot;
-use crate::util::{round_to, GIB, MIB, TIB};
+use crate::util::{opt_round, round_to, GIB, MIB, TIB};
 
 fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
@@ -37,6 +37,18 @@ pub struct BeszelHost {
     pub info: Value,
 }
 
+impl BeszelHost {
+    /// Returns the reported CPU/chip model, or `None` when Beszel omitted it.
+    pub fn chip_name(&self) -> Option<String> {
+        self.info
+            .get("m")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct BeszelHostInfo {
@@ -46,8 +58,7 @@ pub struct BeszelHostInfo {
     pub k: String,
     #[serde(deserialize_with = "null_as_default")]
     pub c: i64,
-    #[serde(deserialize_with = "null_as_default")]
-    pub u: u64,
+    pub u: Option<u64>,
     #[serde(deserialize_with = "null_as_default")]
     pub v: String,
 }
@@ -55,50 +66,36 @@ pub struct BeszelHostInfo {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct BeszelGpuStats {
-    #[serde(deserialize_with = "null_as_default")]
     pub n: Option<String>,
-    #[serde(deserialize_with = "null_as_default")]
-    pub u: f64,
-    #[serde(deserialize_with = "null_as_default")]
-    pub p: f64,
+    pub u: Option<f64>,
+    pub p: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct BeszelStats {
-    #[serde(deserialize_with = "null_as_default")]
-    pub cpu: f64,
+    pub cpu: Option<f64>,
     #[serde(deserialize_with = "null_as_default")]
     pub cpub: Vec<f64>,
     #[serde(deserialize_with = "null_as_default")]
     pub cpus: Vec<f64>,
     #[serde(deserialize_with = "null_as_default")]
     pub la: Vec<f64>,
-    #[serde(deserialize_with = "null_as_default")]
-    pub m: f64,
-    #[serde(deserialize_with = "null_as_default")]
-    pub mu: f64,
-    #[serde(deserialize_with = "null_as_default")]
-    pub mp: f64,
-    #[serde(deserialize_with = "null_as_default")]
-    pub s: f64,
-    #[serde(deserialize_with = "null_as_default")]
-    pub su: f64,
-    #[serde(deserialize_with = "null_as_default")]
-    pub d: f64,
-    #[serde(deserialize_with = "null_as_default")]
-    pub du: f64,
-    #[serde(deserialize_with = "null_as_default")]
-    pub dp: f64,
+    pub m: Option<f64>,
+    pub mu: Option<f64>,
+    pub mp: Option<f64>,
+    pub s: Option<f64>,
+    pub su: Option<f64>,
+    pub d: Option<f64>,
+    pub du: Option<f64>,
+    pub dp: Option<f64>,
     #[serde(deserialize_with = "null_as_default")]
     pub dios: Vec<f64>,
     #[serde(deserialize_with = "null_as_default")]
     pub dio: Vec<f64>,
     #[serde(deserialize_with = "null_as_default")]
     pub diot: Vec<f64>,
-    #[serde(deserialize_with = "null_as_default")]
     pub nr: Option<f64>,
-    #[serde(deserialize_with = "null_as_default")]
     pub ns: Option<f64>,
     #[serde(deserialize_with = "null_as_default")]
     pub b: Vec<f64>,
@@ -111,52 +108,77 @@ pub struct BeszelStats {
 }
 
 impl BeszelStats {
-    pub fn disk_read_mb(&self) -> f64 {
+    pub fn cpu_breakdown(&self) -> Option<CpuBreakdown> {
+        if self.cpub.len() < 2 {
+            return None;
+        }
+        let user = self.cpub[0];
+        let system = self.cpub[1];
+        // Beszel `cpub` order: [user, system, iowait, steal, idle, ...]
+        let idle = self
+            .cpub
+            .get(4)
+            .copied()
+            .or_else(|| self.cpu.map(|c| (100.0 - c).max(0.0)))
+            .unwrap_or_else(|| (100.0 - user - system).max(0.0));
+        Some(CpuBreakdown {
+            user: round_to(user, 1),
+            system: round_to(system, 1),
+            idle: round_to(idle, 1),
+        })
+    }
+
+    pub fn load_avg(&self) -> Option<[f64; 3]> {
+        if self.la.len() < 3 {
+            return None;
+        }
+        Some([
+            round_to(self.la[0], 2),
+            round_to(self.la[1], 2),
+            round_to(self.la[2], 2),
+        ])
+    }
+
+    pub fn disk_read_mb(&self) -> Option<f64> {
         self.dios
             .first()
             .copied()
             .or_else(|| self.dio.first().copied().map(|v| v / MIB))
-            .unwrap_or(0.0)
     }
 
-    pub fn disk_write_mb(&self) -> f64 {
+    pub fn disk_write_mb(&self) -> Option<f64> {
         self.dios
             .get(1)
             .copied()
             .or_else(|| self.dio.get(1).copied().map(|v| v / MIB))
-            .unwrap_or(0.0)
     }
 
-    pub fn net_in_mb(&self) -> f64 {
-        self.nr
-            .or_else(|| self.b.get(1).copied().map(|v| v / MIB))
-            .unwrap_or(0.0)
+    pub fn net_in_mb(&self) -> Option<f64> {
+        self.nr.or_else(|| self.b.get(1).copied().map(|v| v / MIB))
     }
 
-    pub fn net_out_mb(&self) -> f64 {
-        self.ns
-            .or_else(|| self.b.first().copied().map(|v| v / MIB))
-            .unwrap_or(0.0)
+    pub fn net_out_mb(&self) -> Option<f64> {
+        self.ns.or_else(|| self.b.first().copied().map(|v| v / MIB))
     }
 
     pub fn primary_gpu(&self) -> Option<&BeszelGpuStats> {
         self.g.values().next()
     }
 
-    pub fn gpu_pct(&self) -> f64 {
-        self.primary_gpu().map(|g| g.u).unwrap_or(0.0)
+    pub fn gpu_pct(&self) -> Option<f64> {
+        self.primary_gpu().and_then(|g| g.u)
     }
 
-    pub fn max_temp(&self) -> f64 {
-        self.t.values().copied().fold(0.0_f64, f64::max)
+    pub fn max_temp(&self) -> Option<f64> {
+        self.t.values().copied().reduce(f64::max)
     }
 
-    pub fn total_read_tb(&self) -> f64 {
-        round_to(self.diot.first().copied().unwrap_or(0.0) / TIB, 2)
+    pub fn total_read_tb(&self) -> Option<f64> {
+        self.diot.first().copied().map(|v| round_to(v / TIB, 2))
     }
 
-    pub fn total_write_tb(&self) -> f64 {
-        round_to(self.diot.get(1).copied().unwrap_or(0.0) / TIB, 2)
+    pub fn total_write_tb(&self) -> Option<f64> {
+        self.diot.get(1).copied().map(|v| round_to(v / TIB, 2))
     }
 
     pub fn cores(&self) -> Vec<CpuCoreUsage> {
@@ -214,25 +236,29 @@ impl BeszelStats {
     }
 
     pub fn to_history_point(&self, ts: i64) -> HistoryPoint {
-        let disk_read = self.disk_read_mb();
-        let disk_write = self.disk_write_mb();
-        let net_in = self.net_in_mb();
-        let net_out = self.net_out_mb();
+        let disk_read = opt_round(self.disk_read_mb(), 2);
+        let disk_write = opt_round(self.disk_write_mb(), 2);
+        let disk_mb = match (disk_read, disk_write) {
+            (Some(r), Some(w)) => Some(round_to(r + w, 2)),
+            (Some(r), None) => Some(r),
+            (None, Some(w)) => Some(w),
+            (None, None) => None,
+        };
         HistoryPoint {
             ts,
             cpu: self.cpu,
             mem: self.mp,
             mem_pressure: None,
             gpu: self.gpu_pct(),
-            temp: self.max_temp(),
+            temp: opt_round(self.max_temp(), 1),
             cpu_temp: None,
             gpu_temp: None,
             sys_power: None,
-            disk_mb: round_to(disk_read + disk_write, 2),
-            disk_read_mb: round_to(disk_read, 2),
-            disk_write_mb: round_to(disk_write, 2),
-            net_in_mb: round_to(net_in, 2),
-            net_out_mb: round_to(net_out, 2),
+            disk_mb,
+            disk_read_mb: disk_read,
+            disk_write_mb: disk_write,
+            net_in_mb: opt_round(self.net_in_mb(), 2),
+            net_out_mb: opt_round(self.net_out_mb(), 2),
         }
     }
 }
@@ -309,10 +335,19 @@ pub(crate) fn try_list_all_beszel_hosts(cfg: &AppConfig) -> Result<Vec<BeszelHos
     Ok(hosts)
 }
 
+/// Lists non-local Beszel hosts (Linux/NAS), propagating DB read errors so
+/// callers can distinguish a transient failure from an empty host list.
+pub(crate) fn try_list_beszel_hosts(cfg: &AppConfig) -> Result<Vec<BeszelHost>> {
+    Ok(try_list_all_beszel_hosts(cfg)?
+        .into_iter()
+        .filter(|h| !h.is_local)
+        .collect())
+}
+
 /// Lists non-local Beszel hosts (Linux/NAS). Local Mac records are excluded.
 pub fn list_beszel_hosts(cfg: &AppConfig) -> Vec<BeszelHost> {
-    match try_list_all_beszel_hosts(cfg) {
-        Ok(hosts) => hosts.into_iter().filter(|h| !h.is_local).collect(),
+    match try_list_beszel_hosts(cfg) {
+        Ok(hosts) => hosts,
         Err(err) => {
             tracing::warn!("failed to list Beszel hosts: {:#}", err);
             Vec::new()
@@ -465,60 +500,55 @@ pub fn build_beszel_overview_from_data(
     services: Vec<ServiceStatusSnapshot>,
 ) -> HostOverview {
     let info: BeszelHostInfo = serde_json::from_value(host.info.clone()).unwrap_or_default();
+    let status = normalize_host_status(&host.status);
+    // Offline Beszel/NAS hosts expose null in live sections while retaining history.
+    let live_stats = if status == "up" { stats } else { None };
 
-    let cpu_pct = round_to(stats.map(|s| s.cpu).unwrap_or(0.0), 1);
-    let cpu_user = round_to(
-        stats
-            .and_then(|s| s.cpub.first().copied())
-            .unwrap_or(cpu_pct * 0.72),
-        1,
-    );
-    let cpu_sys = round_to(
-        stats
-            .and_then(|s| s.cpub.get(1).copied())
-            .unwrap_or(cpu_pct * 0.28),
-        1,
-    );
-    let cpu_idle = round_to((100.0 - cpu_pct).max(0.0), 1);
+    let cpu_pct = opt_round(live_stats.and_then(|s| s.cpu), 1);
+    let cpu_breakdown = live_stats.and_then(|s| s.cpu_breakdown());
+    let load_avg = live_stats.and_then(|s| s.load_avg());
 
-    let load_avg = stats
-        .map(|s| {
-            [
-                round_to(s.la.first().copied().unwrap_or(0.0), 2),
-                round_to(s.la.get(1).copied().unwrap_or(0.0), 2),
-                round_to(s.la.get(2).copied().unwrap_or(0.0), 2),
-            ]
-        })
-        .unwrap_or([0.0, 0.0, 0.0]);
-
-    let ram_total_gb = round_to(stats.map(|s| s.m).unwrap_or(0.0), 1);
-    let ram_used_gb = round_to(stats.map(|s| s.mu).unwrap_or(0.0), 1);
-    let ram_pct = round_to(
-        stats
-            .map(|s| {
-                if s.mp > 0.0 {
-                    s.mp
-                } else if ram_total_gb > 0.0 {
-                    (ram_used_gb / ram_total_gb) * 100.0
-                } else {
-                    0.0
-                }
+    let ram_total_gb = opt_round(live_stats.and_then(|s| s.m), 1);
+    let ram_used_gb = opt_round(live_stats.and_then(|s| s.mu), 1);
+    let ram_pct = opt_round(
+        live_stats.and_then(|s| {
+            s.mp.or_else(|| match (s.m, s.mu) {
+                (Some(tot), Some(used)) if tot > 0.0 => Some((used / tot) * 100.0),
+                _ => None,
             })
-            .unwrap_or(0.0),
+        }),
         1,
     );
 
-    let primary_gpu = stats.and_then(|s| s.primary_gpu());
+    let disk_total_gb = opt_round(live_stats.and_then(|s| s.d), 1);
+    let disk_used_gb = opt_round(live_stats.and_then(|s| s.du), 1);
+    let disk_pct = opt_round(
+        live_stats.and_then(|s| {
+            s.dp.or_else(|| match (s.d, s.du) {
+                (Some(tot), Some(used)) if tot > 0.0 => Some((used / tot) * 100.0),
+                _ => None,
+            })
+        }),
+        1,
+    );
+
+    let primary_gpu = live_stats.and_then(|s| s.primary_gpu());
     let gpu_name = primary_gpu
         .and_then(|g| g.n.as_deref())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("GPU")
+        .map(str::trim)
+        .unwrap_or("")
         .to_string();
-    let gpu_pct = round_to(stats.map(|s| s.gpu_pct()).unwrap_or(0.0), 1);
-    let gpu_power = round_to(primary_gpu.map(|g| g.p).unwrap_or(0.0), 2);
+    let gpu_pct = opt_round(live_stats.and_then(|s| s.gpu_pct()), 1);
+    let gpu_power = opt_round(primary_gpu.and_then(|g| g.p), 2);
 
-    let sensors = stats.map(|s| s.sensors()).unwrap_or_default();
-    let max_temp = round_to(stats.map(|s| s.max_temp()).unwrap_or(0.0), 1);
+    let sensors = live_stats.map(|s| s.sensors()).unwrap_or_default();
+    let max_temp = opt_round(live_stats.and_then(|s| s.max_temp()), 1);
+
+    let (lan_ip, tailscale_ip) = if is_tailscale_host(&host.host) {
+        (String::new(), host.host.clone())
+    } else {
+        (host.host.clone(), String::new())
+    };
 
     HostOverview {
         ts,
@@ -526,79 +556,73 @@ pub fn build_beszel_overview_from_data(
         host: OverviewHost {
             id: host.id.clone(),
             name: host.name.clone(),
-            status: normalize_host_status(&host.status),
+            status: status.clone(),
             is_local: false,
             meta: OverviewHostMeta {
                 hostname: host.name.clone(),
-                chip: if info.m.is_empty() {
-                    "Remote Node".to_string()
-                } else {
-                    info.m
-                },
+                chip: host.chip_name().unwrap_or_default(),
                 os_version: info.k,
                 arch: String::new(),
                 core_count: info.c,
                 memory_gb: None,
-                lan_ip: host.host.clone(),
-                tailscale_ip: host.host.clone(),
+                lan_ip,
+                tailscale_ip,
             },
-            uptime_sec: info.u,
+            uptime_sec: (status == "up")
+                .then(|| info.u.filter(|&u| u > 0))
+                .flatten(),
         },
         cpu: OverviewCpu {
             pct: cpu_pct,
-            breakdown: CpuBreakdown {
-                user: cpu_user,
-                system: cpu_sys,
-                idle: cpu_idle,
-            },
+            breakdown: cpu_breakdown,
             load_avg,
-            p_freq_mhz: 0,
-            s_freq_mhz: 0,
-            power_w: 0.0,
-            active_ratio_pct: 0.0,
-            cores: stats.map(|s| s.cores()).unwrap_or_default(),
+            p_freq_mhz: None,
+            s_freq_mhz: None,
+            power_w: None,
+            active_ratio_pct: None,
+            cores: live_stats.map(|s| s.cores()).unwrap_or_default(),
         },
         memory: OverviewMemory {
             total_gb: ram_total_gb,
             used_gb: ram_used_gb,
             pct: ram_pct,
             pressure_pct: None,
-            pressure_level: 0,
-            swap_total_gb: round_to(stats.map(|s| s.s).unwrap_or(0.0), 2),
-            swap_used_gb: round_to(stats.map(|s| s.su).unwrap_or(0.0), 2),
-            power_w: 0.0,
+            pressure_level: None,
+            swap_total_gb: opt_round(live_stats.and_then(|s| s.s), 2),
+            swap_used_gb: opt_round(live_stats.and_then(|s| s.su), 2),
+            power_w: None,
             breakdown: None,
         },
         gpu: OverviewGpu {
             name: gpu_name,
             pct: gpu_pct,
-            freq_mhz: 0,
-            mem_used_gb: 0.0,
-            mem_alloc_gb: 0.0,
+            freq_mhz: None,
+            mem_used_gb: None,
+            mem_alloc_gb: None,
             power_w: gpu_power,
         },
         power: OverviewPower::default(),
         thermal: OverviewThermal {
-            cpu_avg: 0.0,
-            gpu_avg: 0.0,
+            cpu_avg: None,
+            gpu_avg: None,
             max_temp,
             fan_rpm: None,
             fan_max_rpm: None,
             sensors,
         },
         disk: OverviewDisk {
-            total_gb: round_to(stats.map(|s| s.d).unwrap_or(0.0), 1),
-            used_gb: round_to(stats.map(|s| s.du).unwrap_or(0.0), 1),
-            pct: round_to(stats.map(|s| s.dp).unwrap_or(0.0), 1),
-            read_mb: round_to(stats.map(|s| s.disk_read_mb()).unwrap_or(0.0), 2),
-            write_mb: round_to(stats.map(|s| s.disk_write_mb()).unwrap_or(0.0), 2),
-            total_read_tb: Some(stats.map(|s| s.total_read_tb()).unwrap_or(0.0)),
-            total_write_tb: Some(stats.map(|s| s.total_write_tb()).unwrap_or(0.0)),
+            total_gb: disk_total_gb,
+            used_gb: disk_used_gb,
+            pct: disk_pct,
+            read_mb: opt_round(live_stats.and_then(|s| s.disk_read_mb()), 2),
+            write_mb: opt_round(live_stats.and_then(|s| s.disk_write_mb()), 2),
+            total_read_tb: live_stats.and_then(|s| s.total_read_tb()),
+            total_write_tb: live_stats.and_then(|s| s.total_write_tb()),
         },
         network: OverviewNetwork {
-            in_mb: round_to(stats.map(|s| s.net_in_mb()).unwrap_or(0.0), 2),
-            out_mb: round_to(stats.map(|s| s.net_out_mb()).unwrap_or(0.0), 2),
-            interfaces: stats.map(|s| s.net_interfaces()).unwrap_or_default(),
+            in_mb: opt_round(live_stats.and_then(|s| s.net_in_mb()), 2),
+            out_mb: opt_round(live_stats.and_then(|s| s.net_out_mb()), 2),
+            interfaces: live_stats.map(|s| s.net_interfaces()).unwrap_or_default(),
         },
         history,
         services,
@@ -613,11 +637,10 @@ mod tests {
 
     #[test]
     fn parses_full_missing_and_fallback_beszel_stats() {
-        // 1. Full stats
         let full: BeszelStats = serde_json::from_str(
             r#"{
                 "cpu": 34.5,
-                "cpub": [22.0, 12.5],
+                "cpub": [22.0, 12.5, 1.0, 0.0, 64.5],
                 "cpus": [10.2, 55.6, 80.1],
                 "la": [1.1, 0.9, 0.7],
                 "m": 32.0,
@@ -637,23 +660,29 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(full.disk_read_mb(), 12.5);
-        assert_eq!(full.disk_write_mb(), 8.25);
-        assert_eq!(full.net_in_mb(), 4.5);
-        assert_eq!(full.net_out_mb(), 2.25);
-        assert_eq!(full.total_read_tb(), 2.0);
-        assert_eq!(full.total_write_tb(), 1.0);
-        assert_eq!(full.gpu_pct(), 18.0);
-        assert_eq!(full.max_temp(), 61.8);
+        assert_eq!(
+            full.cpu_breakdown(),
+            Some(CpuBreakdown {
+                user: 22.0,
+                system: 12.5,
+                idle: 64.5
+            })
+        );
+        assert_eq!(full.disk_read_mb(), Some(12.5));
+        assert_eq!(full.disk_write_mb(), Some(8.25));
+        assert_eq!(full.net_in_mb(), Some(4.5));
+        assert_eq!(full.net_out_mb(), Some(2.25));
+        assert_eq!(full.total_read_tb(), Some(2.0));
+        assert_eq!(full.total_write_tb(), Some(1.0));
+        assert_eq!(full.gpu_pct(), Some(18.0));
+        assert_eq!(full.max_temp(), Some(61.8));
 
         let cores = full.cores();
         assert_eq!(cores.len(), 3);
         assert_eq!(cores[0].label, "C1");
-        assert_eq!(cores[0].tier, "P");
         assert_eq!(cores[2].label, "C3");
-        assert_eq!(cores[2].tier, "P");
 
-        // 2. Fallback from dios -> dio and nr/ns -> b (b[0]=sent, b[1]=recv)
+        // Fallback from dios -> dio and nr/ns -> b (b[0]=sent, b[1]=recv)
         let fallback: BeszelStats = serde_json::from_str(
             r#"{
                 "cpu": 12.0,
@@ -662,23 +691,29 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(fallback.disk_read_mb(), 5.0);
-        assert_eq!(fallback.disk_write_mb(), 2.0);
-        assert_eq!(fallback.net_in_mb(), 3.0);
-        assert_eq!(fallback.net_out_mb(), 1.0);
+        assert_eq!(fallback.cpu_breakdown(), None);
+        assert_eq!(fallback.disk_read_mb(), Some(5.0));
+        assert_eq!(fallback.disk_write_mb(), Some(2.0));
+        assert_eq!(fallback.net_in_mb(), Some(3.0));
+        assert_eq!(fallback.net_out_mb(), Some(1.0));
+        assert_eq!(fallback.total_read_tb(), None);
+        assert_eq!(fallback.total_write_tb(), None);
 
         let pt = fallback.to_history_point(1000);
-        assert_eq!(pt.disk_read_mb, 5.0);
-        assert_eq!(pt.disk_write_mb, 2.0);
-        assert_eq!(pt.net_in_mb, 3.0);
-        assert_eq!(pt.net_out_mb, 1.0);
+        assert_eq!(pt.disk_read_mb, Some(5.0));
+        assert_eq!(pt.disk_write_mb, Some(2.0));
+        assert_eq!(pt.net_in_mb, Some(3.0));
+        assert_eq!(pt.net_out_mb, Some(1.0));
+        assert_eq!(pt.temp, None);
+        assert_eq!(pt.gpu, None);
 
-        // 3. Empty / null fields tolerated without error
+        // Missing / null fields become None (never fabricated 0.0)
         let empty: BeszelStats =
             serde_json::from_str(r#"{"t": null, "g": null, "cpus": null}"#).unwrap();
-        assert_eq!(empty.cpu, 0.0);
-        assert_eq!(empty.disk_read_mb(), 0.0);
-        assert_eq!(empty.net_in_mb(), 0.0);
+        assert_eq!(empty.cpu, None);
+        assert_eq!(empty.disk_read_mb(), None);
+        assert_eq!(empty.net_in_mb(), None);
+        assert_eq!(empty.max_temp(), None);
     }
 
     #[test]
@@ -722,37 +757,47 @@ mod tests {
         assert_eq!(v["ts"], 1_700_000_000_000_i64);
         assert_eq!(v["host"]["status"], "up");
         assert_eq!(v["host"]["isLocal"], false);
-        assert_eq!(v["gpu"]["name"], "GPU");
+        assert_eq!(v["host"]["uptimeSec"], 86400);
+        // No cpub -> null breakdown (never fabricated 72/28)
+        assert!(v["cpu"]["breakdown"].is_null());
+        assert!(v["cpu"]["loadAvg"].is_null());
+        assert!(v["cpu"]["pFreqMhz"].is_null());
+        assert!(v["cpu"]["powerW"].is_null());
+        // No GPU -> empty name, null metrics
+        assert_eq!(v["gpu"]["name"], "");
+        assert!(v["gpu"]["pct"].is_null());
+        assert!(v["gpu"]["powerW"].is_null());
         assert!(v["memory"]["pressurePct"].is_null());
+        assert!(v["memory"]["pressureLevel"].is_null());
+        assert!(v["memory"]["swapTotalGb"].is_null());
         assert!(v["memory"]["breakdown"].is_null());
+        assert!(v["power"]["sysW"].is_null());
+        assert!(v["thermal"]["cpuAvg"].is_null());
+        assert!(v["thermal"]["maxTemp"].is_null());
         assert!(v["thermal"]["fanRpm"].is_null());
         assert!(v["thermal"]["fanMaxRpm"].is_null());
-        // Linux disk includes totalReadTb & totalWriteTb, and never nandTemp
+        // No diot -> totalReadTb & totalWriteTb omitted
         assert_eq!(
             keys(&v["disk"]),
-            expected(&[
-                "totalGb",
-                "usedGb",
-                "pct",
-                "readMb",
-                "writeMb",
-                "totalReadTb",
-                "totalWriteTb",
-            ])
+            expected(&["totalGb", "usedGb", "pct", "readMb", "writeMb"])
         );
         assert_eq!(v["disk"]["readMb"], 1.0);
         assert_eq!(v["disk"]["writeMb"], 2.0);
         assert_eq!(v["network"]["inMb"], 4.0);
         assert_eq!(v["network"]["outMb"], 1.0);
-        // Beszel history point omits Mac-only memPressure/cpuTemp/gpuTemp/sysPower
+        // HistoryPoint always includes all fields, with null for unknown
         assert_eq!(
             keys(&v["history"][0]),
             expected(&[
                 "ts",
                 "cpu",
                 "mem",
+                "memPressure",
                 "gpu",
                 "temp",
+                "cpuTemp",
+                "gpuTemp",
+                "sysPower",
                 "diskMb",
                 "diskReadMb",
                 "diskWriteMb",
@@ -760,5 +805,116 @@ mod tests {
                 "netOutMb",
             ])
         );
+        assert!(v["history"][0]["memPressure"].is_null());
+        assert!(v["history"][0]["temp"].is_null());
+
+        // Offline NAS host: live sections are all null while history is preserved;
+        // missing chip model renders as empty string (never "Remote Node").
+        let mut offline_host = host;
+        offline_host.status = "down".into();
+        offline_host.info = json!({"k": "Linux 6.6", "c": 4});
+        assert_eq!(offline_host.chip_name(), None);
+        let off_ov = build_beszel_overview_from_data(
+            &offline_host,
+            Some(&stats),
+            1_700_000_000_000,
+            OverviewRange::OneHour,
+            vec![stats.to_history_point(1000)],
+            vec![],
+        );
+        assert_eq!(off_ov.host.status, "off");
+        assert_eq!(off_ov.host.meta.chip, "");
+        assert_eq!(off_ov.host.uptime_sec, None);
+        assert_eq!(off_ov.cpu.pct, None);
+        assert_eq!(off_ov.memory.used_gb, None);
+        assert_eq!(off_ov.disk.read_mb, None);
+        assert_eq!(off_ov.network.in_mb, None);
+        assert_eq!(off_ov.history.len(), 1);
+    }
+
+    #[test]
+    fn beszel_overview_classifies_tailscale_vs_lan_addresses_only_for_cgnat_or_ts_net() {
+        let make_host = |addr: &str| BeszelHost {
+            id: "bz-1".into(),
+            name: "nas-box".into(),
+            host: addr.into(),
+            port: "45876".into(),
+            status: "up".into(),
+            info: json!({}),
+            is_local: false,
+        };
+
+        let ov_lan = build_beszel_overview_from_data(
+            &make_host("192.168.1.50"),
+            None,
+            1_700_000_000_000,
+            OverviewRange::OneHour,
+            vec![],
+            vec![],
+        );
+        assert_eq!(ov_lan.host.meta.lan_ip, "192.168.1.50");
+        assert_eq!(ov_lan.host.meta.tailscale_ip, "");
+
+        let ov_not_ts = build_beszel_overview_from_data(
+            &make_host("100.128.0.1"),
+            None,
+            1_700_000_000_000,
+            OverviewRange::OneHour,
+            vec![],
+            vec![],
+        );
+        assert_eq!(ov_not_ts.host.meta.lan_ip, "100.128.0.1");
+        assert_eq!(ov_not_ts.host.meta.tailscale_ip, "");
+
+        let ov_ts_ip = build_beszel_overview_from_data(
+            &make_host("100.64.12.34"),
+            None,
+            1_700_000_000_000,
+            OverviewRange::OneHour,
+            vec![],
+            vec![],
+        );
+        assert_eq!(ov_ts_ip.host.meta.lan_ip, "");
+        assert_eq!(ov_ts_ip.host.meta.tailscale_ip, "100.64.12.34");
+
+        let ov_ts_dns = build_beszel_overview_from_data(
+            &make_host("nas.tail1234.ts.net"),
+            None,
+            1_700_000_000_000,
+            OverviewRange::OneHour,
+            vec![],
+            vec![],
+        );
+        assert_eq!(ov_ts_dns.host.meta.lan_ip, "");
+        assert_eq!(ov_ts_dns.host.meta.tailscale_ip, "nas.tail1234.ts.net");
+    }
+
+    #[test]
+    fn beszel_containers_preserve_nulls_without_dropping_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::test_config(dir.path());
+        std::fs::create_dir_all(cfg.beszel_db_path.parent().unwrap()).unwrap();
+        let conn = Connection::open(&cfg.beszel_db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE containers (
+                id TEXT, system TEXT, name TEXT, image TEXT, status TEXT,
+                health INTEGER, cpu REAL, memory REAL, net REAL, updated TEXT
+            );
+            INSERT INTO containers VALUES
+                ('c1', 'sys-1', 'null-ctr', 'busybox', 'Up', 1, NULL, NULL, NULL, '2026-01-01'),
+                ('c2', 'sys-1', 'known-ctr', 'nginx', 'Up', 1, 2.5, 120.0, 4.2, '2026-01-01');",
+        )
+        .unwrap();
+
+        let rows = get_beszel_containers(&cfg, "sys-1");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "known-ctr");
+        assert_eq!(rows[0].cpu, Some(2.5));
+        assert_eq!(rows[0].memory, Some(120.0));
+        assert_eq!(rows[0].net, Some(4.2));
+        assert_eq!(rows[1].name, "null-ctr");
+        assert_eq!(rows[1].cpu, None);
+        assert_eq!(rows[1].memory, None);
+        assert_eq!(rows[1].net, None);
     }
 }

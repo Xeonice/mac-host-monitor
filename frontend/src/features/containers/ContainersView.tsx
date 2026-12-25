@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../shared/api';
+import { useAsyncResource } from '../../shared/hooks/useAsyncResource';
 import { useI18n } from '../../shared/i18n';
-import { formatMemMb } from '../../shared/lib/format';
+import { formatMemMb, formatMetric } from '../../shared/lib/format';
 import type { ContainerRow, HostProcessRow } from '../../shared/types';
+import { AsyncState, StaleNotice } from '../../shared/ui/AsyncState';
 import { SearchIcon } from '../../shared/ui/icons';
 import { SegmentedControl } from '../../shared/ui/SegmentedControl';
 import { SortBar, SortHeadCell } from './SortControls';
@@ -20,6 +22,9 @@ interface ParsedContainer {
   row: ContainerRow;
   meta: { display: string; category: string; logSvc: string };
 }
+
+const EMPTY_CONTAINERS: ContainerRow[] = [];
+const EMPTY_PROCESSES: HostProcessRow[] = [];
 
 function parseK8sContainerName(name: string): { display: string; category: string; logSvc: string } {
   const m = name.match(/^k8s_([^_]+)_([^_]+)_([^_]+)_/);
@@ -39,30 +44,36 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
 
   const containerCols = useMemo<Array<SortColumnDef<ContainerSortKey, ParsedContainer>>>(
     () => [
-      { key: 'name', label: cv.colContainer, defaultDir: 'asc', compare: (a, b) => a.meta.display.localeCompare(b.meta.display) },
-      { key: 'category', label: cv.colCategory, defaultDir: 'asc', compare: (a, b) => a.meta.category.localeCompare(b.meta.category) },
-      { key: 'status', label: cv.colStatus, defaultDir: 'asc', compare: (a, b) => a.row.status.localeCompare(b.row.status) },
-      { key: 'cpu', label: cv.colCpu, defaultDir: 'desc', compare: (a, b) => a.row.cpu - b.row.cpu },
-      { key: 'memory', label: cv.colMemory, defaultDir: 'desc', compare: (a, b) => a.row.memory - b.row.memory },
+      { key: 'name', label: cv.colContainer, defaultDir: 'asc', getValue: (x) => x.meta.display },
+      { key: 'category', label: cv.colCategory, defaultDir: 'asc', getValue: (x) => x.meta.category },
+      { key: 'status', label: cv.colStatus, defaultDir: 'asc', getValue: (x) => x.row.status },
+      { key: 'cpu', label: cv.colCpu, defaultDir: 'desc', getValue: (x) => x.row.cpu },
+      { key: 'memory', label: cv.colMemory, defaultDir: 'desc', getValue: (x) => x.row.memory },
     ],
     [cv],
   );
 
   const processCols = useMemo<Array<SortColumnDef<ProcessSortKey, HostProcessRow>>>(
     () => [
-      { key: 'pid', label: cv.colPid, defaultDir: 'asc', compare: (a, b) => a.pid - b.pid },
-      { key: 'name', label: cv.colProcName, defaultDir: 'asc', compare: (a, b) => a.name.localeCompare(b.name) },
-      { key: 'cpu', label: cv.colCpu, defaultDir: 'desc', compare: (a, b) => a.cpu - b.cpu },
-      { key: 'rssMb', label: cv.colMemory, defaultDir: 'desc', compare: (a, b) => a.rssMb - b.rssMb },
+      { key: 'pid', label: cv.colPid, defaultDir: 'asc', getValue: (x) => x.pid },
+      { key: 'name', label: cv.colProcName, defaultDir: 'asc', getValue: (x) => x.name },
+      { key: 'cpu', label: cv.colCpu, defaultDir: 'desc', getValue: (x) => x.cpu },
+      { key: 'rssMb', label: cv.colMemory, defaultDir: 'desc', getValue: (x) => x.rssMb },
     ],
     [cv],
   );
 
   const [tab, setTab] = useState<'containers' | 'processes'>('containers');
   const [search, setSearch] = useState('');
-  const [containers, setContainers] = useState<ContainerRow[]>([]);
-  const [processes, setProcesses] = useState<HostProcessRow[]>([]);
-  const [loading, setLoading] = useState(true);
+
+  const { data, loading, error, lastLoadedAt, reload } = useAsyncResource(
+    () => api.getContainers(host),
+    [host],
+    { enabled: Boolean(host), resetKey: host, pollIntervalMs: 10_000 },
+  );
+
+  const containers = data?.containers ?? EMPTY_CONTAINERS;
+  const processes = data?.processes ?? EMPTY_PROCESSES;
 
   const containerSort = useSortRules(containerCols, [{ key: 'cpu', dir: 'desc' }]);
   const processSort = useSortRules(processCols, [{ key: 'cpu', dir: 'desc' }]);
@@ -71,24 +82,6 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
   useEffect(() => {
     bodyRef.current?.scrollTo({ top: 0 });
   }, [tab]);
-
-  const load = async () => {
-    try {
-      const res = await api.getContainers(host);
-      setContainers(res.containers);
-      setProcesses(res.processes);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    setLoading(true);
-    void load();
-    const timer = setInterval(() => void load(), 10_000);
-    return () => clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [host]);
 
   const q = search.trim().toLowerCase();
 
@@ -122,14 +115,22 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
       <div className="toolbar">
         <div>
           <div className="page-title">{cv.title}</div>
-          <div className="page-sub tnum">{cv.sub(containers.length, processes.length)}</div>
+          {data !== null && (
+            <div className="page-sub tnum">{cv.sub(containers.length, processes.length)}</div>
+          )}
         </div>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
           <SegmentedControl
             value={tab}
             options={[
-              { value: 'containers', label: cv.tabContainers(containers.length) },
-              { value: 'processes', label: cv.tabProcesses(processes.length) },
+              {
+                value: 'containers',
+                label: data !== null ? cv.tabContainers(containers.length) : cv.tabContainersLabel,
+              },
+              {
+                value: 'processes',
+                label: data !== null ? cv.tabProcesses(processes.length) : cv.tabProcessesLabel,
+              },
             ]}
             onChange={setTab}
           />
@@ -144,6 +145,10 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
           </div>
         </div>
       </div>
+
+      {data !== null && error && (
+        <StaleNotice error={error} lastLoadedAt={lastLoadedAt} onRetry={() => void reload()} />
+      )}
 
       <div className="card table-card">
         {isContainers ? (
@@ -185,8 +190,15 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
         </div>
 
         <div ref={bodyRef} className="tbl-body tnum">
-          {loading ? (
-            <div style={{ padding: 28, textAlign: 'center', color: 'var(--w-text-3)' }}>{cv.loading}</div>
+          {data === null ? (
+            <AsyncState
+              loading={loading}
+              error={error}
+              empty={!host}
+              loadingText={cv.loading}
+              emptyText={t.common.noHosts}
+              onRetry={() => void reload()}
+            />
           ) : isContainers ? (
             sortedContainers.length > 0 ? (
               sortedContainers.map(({ row: c, meta: info }) => {
@@ -205,7 +217,7 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
                         <span style={{ color: 'var(--w-text-2)' }}>{c.status}</span>
                       </span>
                     </div>
-                    <div className="tbl-cell c-cpu">{c.cpu.toFixed(2)}%</div>
+                    <div className="tbl-cell c-cpu">{formatMetric(c.cpu, 2, '%')}</div>
                     <div className="tbl-cell c-mem">{formatMemMb(c.memory)}</div>
                     <div className="tbl-cell right c-log">
                       <button className="btn link flush-r" onClick={() => onJumpLogs(info.logSvc)}>
@@ -216,7 +228,7 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
                 );
               })
             ) : (
-              <div style={{ textAlign: 'center', color: 'var(--w-text-3)', padding: 24 }}>{cv.emptyContainers}</div>
+              <AsyncState empty emptyText={cv.emptyContainers} />
             )
           ) : sortedProcesses.length > 0 ? (
             sortedProcesses.map((p) => (
@@ -237,7 +249,7 @@ export const ContainersView: React.FC<ContainersViewProps> = ({ host, onJumpLogs
               </div>
             ))
           ) : (
-            <div style={{ textAlign: 'center', color: 'var(--w-text-3)', padding: 24 }}>{cv.emptyProcesses}</div>
+            <AsyncState empty emptyText={cv.emptyProcesses} />
           )}
         </div>
       </div>

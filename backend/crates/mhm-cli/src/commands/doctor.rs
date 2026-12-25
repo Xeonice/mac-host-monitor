@@ -1,16 +1,20 @@
 use anyhow::Result;
 
-use mhm_core::app::doctor::run_doctor;
+use mhm_core::app::doctor::run_doctor_for_host;
 use mhm_core::app::triage::triage_incident;
 use mhm_core::config::AppConfig;
 
 use super::open_standalone_ctx;
 use crate::args::TriageArgs;
-use crate::output::print_json;
+use crate::output::{fmt_json_num, print_json};
 
-pub(crate) async fn run_doctor_cmd(cfg: AppConfig, as_json: bool) -> Result<()> {
+pub(crate) async fn run_doctor_cmd(
+    cfg: AppConfig,
+    host: Option<String>,
+    as_json: bool,
+) -> Result<()> {
     let ctx = open_standalone_ctx(cfg)?;
-    let report = run_doctor(&ctx).await;
+    let report = run_doctor_for_host(&ctx, host.as_deref()).await?;
     if as_json {
         print_json(&report)?;
     } else {
@@ -48,7 +52,7 @@ pub(crate) async fn run_triage(cfg: AppConfig, args: TriageArgs) -> Result<()> {
         args.service.as_deref(),
         &args.since,
     )
-    .await;
+    .await?;
     if args.json {
         print_json(&data)?;
     } else {
@@ -66,19 +70,11 @@ pub(crate) async fn run_triage(cfg: AppConfig, args: TriageArgs) -> Result<()> {
             }
         }
         println!(
-            "Hardware: CPU {}% · Mem {}% · Peak {}°C · Disk {}%",
-            data["hardware"]["current"]["cpuPct"]
-                .as_f64()
-                .unwrap_or(0.0),
-            data["hardware"]["current"]["memory"]["usedPct"]
-                .as_f64()
-                .unwrap_or(0.0),
-            data["hardware"]["current"]["thermal"]["maxTempC"]
-                .as_f64()
-                .unwrap_or(0.0),
-            data["hardware"]["current"]["disk"]["usedPct"]
-                .as_f64()
-                .unwrap_or(0.0),
+            "Hardware: CPU {} · Mem {} · Peak {} · Disk {}",
+            fmt_json_num(&data["hardware"]["current"]["cpuPct"], "%"),
+            fmt_json_num(&data["hardware"]["current"]["memory"]["usedPct"], "%"),
+            fmt_json_num(&data["hardware"]["current"]["thermal"]["maxTempC"], "°C"),
+            fmt_json_num(&data["hardware"]["current"]["disk"]["usedPct"], "%"),
         );
         println!(
             "Services: {}/{} UP · Error Logs ({}): {}",
@@ -87,7 +83,7 @@ pub(crate) async fn run_triage(cfg: AppConfig, args: TriageArgs) -> Result<()> {
             data["recentErrorLogs"]["serviceFilter"]
                 .as_str()
                 .unwrap_or("all"),
-            data["recentErrorLogs"]["count"].as_u64().unwrap_or(0),
+            fmt_json_num(&data["recentErrorLogs"]["count"], ""),
         );
     }
     Ok(())

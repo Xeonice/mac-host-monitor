@@ -362,10 +362,13 @@
 
   /* Alerts inline tables */
   .tbl-grid-rules {
-    grid-template-columns: 1.3fr 1fr auto;
+    grid-template-columns: minmax(0, 1fr) 132px 54px;
   }
   .tbl-grid-rules > :nth-child(3) {
     display: none;
+  }
+  .tbl-grid-events {
+    grid-template-columns: 66px minmax(0, 1fr) 118px;
   }
   .inline-tbl-card .tbl-body.inline-body {
     max-height: none;
@@ -423,6 +426,10 @@
   }
   .m-tab-dot.down {
     background: var(--w-red-bar);
+  }
+  .m-tab-dot.off {
+    background: var(--w-text-3);
+    opacity: 0.6;
   }
 
   /* 4. Native iOS Bottom Sheet */
@@ -567,6 +574,10 @@
     font-size: 10.5px;
     line-height: 1.3;
   }
+  .nm-row-pop {
+    top: auto;
+    bottom: calc(100% + 6px);
+  }
   .upd-sheet-handle {
     display: block;
     width: 36px;
@@ -596,6 +607,10 @@
     left: 50%;
     transform: translateX(-50%);
     bottom: calc(70px + env(safe-area-inset-bottom));
-    white-space: nowrap;
+    width: max-content;
+    max-width: calc(100vw - 24px);
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: center;
   }
 }

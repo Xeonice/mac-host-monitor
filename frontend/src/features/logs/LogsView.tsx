@@ -1,9 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { api, apiUrl, errorText } from '../../shared/api';
+import { api, apiUrl } from '../../shared/api';
+import { useAsyncResource } from '../../shared/hooks/useAsyncResource';
+import { useEventSource } from '../../shared/hooks/useEventSource';
 import { useI18n } from '../../shared/i18n';
 import { formatLocalTime } from '../../shared/lib/format';
 import { buildLogServiceOptions } from '../../shared/lib/services';
 import type { HostSummary, LogEntry, LogHostStat, LogServiceStat } from '../../shared/types';
+import { AsyncState, StaleNotice } from '../../shared/ui/AsyncState';
 import { MacSelect, type MacSelectOption } from '../../shared/ui/MacSelect';
 import { SearchIcon } from '../../shared/ui/icons';
 
@@ -13,31 +16,63 @@ interface LogsViewProps {
   managedHosts?: HostSummary[];
 }
 
+interface LogsQueryResult {
+  entries: LogEntry[];
+  resolvedSince: string;
+}
+
+async function queryLogsWithAutoWiden(params: {
+  host: string;
+  service: string;
+  level: string;
+  q: string;
+  since: string;
+  allowAutoWiden: boolean;
+}): Promise<LogsQueryResult> {
+  const { host, service, level, q, since, allowAutoWiden } = params;
+  const res = await api.queryLogs({ host, service, level, q, since, limit: 150 });
+  if (
+    res.entries.length === 0 &&
+    allowAutoWiden &&
+    since === '1h' &&
+    host !== 'all' &&
+    service === 'all' &&
+    level === 'all' &&
+    !q.trim()
+  ) {
+    for (const widerSince of ['24h', '7d'] as const) {
+      const wider = await api.queryLogs({ host, service, level, q, since: widerSince, limit: 150 });
+      if (wider.entries.length > 0) {
+        return { entries: wider.entries, resolvedSince: widerSince };
+      }
+    }
+  }
+  return { entries: res.entries, resolvedSince: since };
+}
+
+const EMPTY_LOG_ENTRIES: LogEntry[] = [];
+const EMPTY_LOG_HOSTS: LogHostStat[] = [];
+const EMPTY_LOG_SERVICES: LogServiceStat[] = [];
+const EMPTY_MANAGED_HOSTS: HostSummary[] = [];
+
 export const LogsView: React.FC<LogsViewProps> = ({
   initialService,
   selectedHost = '',
-  managedHosts = [],
+  managedHosts = EMPTY_MANAGED_HOSTS,
 }) => {
   const { t } = useI18n();
   const lv = t.logs;
 
-  const [hosts, setHosts] = useState<LogHostStat[]>([]);
   const [host, setHost] = useState(() => selectedHost || 'all');
-  const [services, setServices] = useState<LogServiceStat[]>([]);
   const [service, setService] = useState(initialService || 'all');
   const [level, setLevel] = useState('all');
   const [since, setSince] = useState('1h');
   const [q, setQ] = useState('');
-  const [queryNonce, setQueryNonce] = useState(0);
-  const [entries, setEntries] = useState<LogEntry[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const [submittedQ, setSubmittedQ] = useState('');
   const [liveTail, setLiveTail] = useState(false);
-  const esRef = useRef<EventSource | null>(null);
+
   const prevSelectedHostRef = useRef(selectedHost);
   const userPickedSinceRef = useRef(false);
-  const querySeqRef = useRef(0);
-  const skipFetchOnceRef = useRef('');
 
   const fmtLogTs = (ts: string): string => formatLocalTime(ts, t.langTag, ts.slice(11, 19));
 
@@ -67,112 +102,71 @@ export const LogsView: React.FC<LogsViewProps> = ({
     setSince(nextSince);
   };
 
-  useEffect(() => {
-    let cancelled = false;
-    void api
-      .getLogHosts(since)
-      .then((r) => {
-        if (!cancelled) setHosts(r.hosts);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [since]);
+  const queryKey = `${host}|${service}|${level}|${since}|${submittedQ}`;
 
-  useEffect(() => {
-    let cancelled = false;
-    void api
-      .getLogServices(since, host)
-      .then((r) => {
-        if (!cancelled) setServices(r.services);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [since, host]);
+  const {
+    data: logData,
+    loading,
+    refreshing,
+    error,
+    lastLoadedAt,
+    reload: reloadLogs,
+    setData: setLogData,
+  } = useAsyncResource<LogsQueryResult>(
+    () =>
+      queryLogsWithAutoWiden({
+        host,
+        service,
+        level,
+        q: submittedQ,
+        since,
+        allowAutoWiden: !userPickedSinceRef.current,
+      }),
+    [host, service, level, since, submittedQ],
+    { resetKey: queryKey },
+  );
 
-  const fetchLogs = async () => {
-    const seq = ++querySeqRef.current;
-    setLoading(true);
-    setError('');
-    try {
-      const res = await api.queryLogs({ host, service, level, q, since, limit: 150 });
-      if (seq !== querySeqRef.current) return;
+  const effectiveSince = logData?.resolvedSince ?? since;
+  const entries = logData?.entries ?? EMPTY_LOG_ENTRIES;
 
-      if (
-        res.entries.length === 0 &&
-        !userPickedSinceRef.current &&
-        since === '1h' &&
-        host !== 'all' &&
-        service === 'all' &&
-        level === 'all' &&
-        !q.trim()
-      ) {
-        for (const widerSince of ['24h', '7d'] as const) {
-          const wider = await api.queryLogs({ host, service, level, q, since: widerSince, limit: 150 });
-          if (seq !== querySeqRef.current) return;
-          if (wider.entries.length > 0) {
-            userPickedSinceRef.current = true;
-            skipFetchOnceRef.current = `${host}|${service}|${level}|${widerSince}`;
-            setEntries(wider.entries);
-            setSince(widerSince);
-            return;
-          }
-        }
-      }
+  const { data: logHostsData } = useAsyncResource<LogHostStat[]>(
+    () => api.getLogHosts(effectiveSince).then((r) => r.hosts),
+    [effectiveSince],
+  );
+  const hosts = logHostsData ?? EMPTY_LOG_HOSTS;
 
-      setEntries(res.entries);
-    } catch (e) {
-      if (seq === querySeqRef.current) {
-        setError(errorText(e));
-      }
-    } finally {
-      if (seq === querySeqRef.current) {
-        setLoading(false);
-      }
-    }
-  };
+  const { data: logServicesData } = useAsyncResource<LogServiceStat[]>(
+    () => api.getLogServices(effectiveSince, host).then((r) => r.services),
+    [effectiveSince, host],
+    { resetKey: host },
+  );
+  const services = logServicesData ?? EMPTY_LOG_SERVICES;
 
-  useEffect(() => {
-    const key = `${host}|${service}|${level}|${since}`;
-    if (skipFetchOnceRef.current === key) {
-      skipFetchOnceRef.current = '';
-      return;
-    }
-    void fetchLogs();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [host, service, level, since, queryNonce]);
-
-  useEffect(() => {
-    if (esRef.current) {
-      esRef.current.close();
-      esRef.current = null;
-    }
-    if (!liveTail) return;
-    const es = new EventSource(
-      apiUrl('/api/logs/tail', {
+  const tailUrl = liveTail
+    ? apiUrl('/api/logs/tail', {
         host: host !== 'all' ? host : undefined,
         service: service !== 'all' ? service : undefined,
         level: level !== 'all' ? level : undefined,
-        q: q.trim() || undefined,
-      }),
-    );
-    es.addEventListener('log', (ev) => {
-      try {
-        const entry = JSON.parse((ev as MessageEvent).data) as LogEntry;
-        setEntries((prev) => [entry, ...prev].slice(0, 200));
-      } catch {
-        // skip
-      }
-    });
-    esRef.current = es;
-    return () => {
-      es.close();
-      esRef.current = null;
-    };
-  }, [liveTail, host, service, level, q]);
+        q: submittedQ.trim() || undefined,
+      })
+    : null;
+
+  const { reconnecting: tailReconnecting } = useEventSource(tailUrl, {
+    enabled: liveTail,
+    events: {
+      log: (raw) => {
+        try {
+          const entry = JSON.parse(raw) as LogEntry;
+          setLogData((prev) => ({
+            entries: [entry, ...(prev?.entries ?? [])].slice(0, 200),
+            resolvedSince: prev?.resolvedSince ?? effectiveSince,
+          }));
+        } catch {
+          // skip
+        }
+      },
+    },
+  });
 
   const mergedHosts = useMemo<LogHostStat[]>(() => {
     const out = [...hosts];
@@ -235,8 +229,17 @@ export const LogsView: React.FC<LogsViewProps> = ({
     [lv],
   );
 
-  const sinceLabel = sinceOptions.find((o) => o.value === since)?.label || since;
-  const hasActiveFilter = service !== 'all' || level !== 'all' || Boolean(q.trim());
+  const sinceLabel = sinceOptions.find((o) => o.value === effectiveSince)?.label || effectiveSince;
+  const hasActiveFilter = service !== 'all' || level !== 'all' || Boolean(submittedQ.trim());
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (q !== submittedQ) {
+      setSubmittedQ(q);
+    } else {
+      void reloadLogs();
+    }
+  };
 
   return (
     <div className="pane-page">
@@ -248,11 +251,18 @@ export const LogsView: React.FC<LogsViewProps> = ({
         <div style={{ display: 'flex', gap: 8 }}>
           <button
             className="btn"
-            style={liveTail ? { borderColor: 'var(--w-blue)', color: 'var(--w-blue)' } : undefined}
+            style={
+              liveTail
+                ? {
+                    borderColor: tailReconnecting ? 'var(--w-orange)' : 'var(--w-blue)',
+                    color: tailReconnecting ? 'var(--w-orange)' : 'var(--w-blue)',
+                  }
+                : undefined
+            }
             onClick={() => setLiveTail((v) => !v)}
           >
-            <span className={`sdot ${liveTail ? 'up' : 'off'}`} />
-            {liveTail ? lv.liveTailOn : lv.liveTailOff}
+            <span className={`sdot ${liveTail ? (tailReconnecting ? 'warn' : 'up') : 'off'}`} />
+            {liveTail ? (tailReconnecting ? lv.liveTailReconnecting : lv.liveTailOn) : lv.liveTailOff}
           </button>
           <a className="btn" href={apiUrl('/select/vmui/')} target="_blank" rel="noreferrer">
             {lv.openVmui}
@@ -260,13 +270,7 @@ export const LogsView: React.FC<LogsViewProps> = ({
         </div>
       </div>
 
-      <form
-        className="log-bar"
-        onSubmit={(e) => {
-          e.preventDefault();
-          void fetchLogs();
-        }}
-      >
+      <form className="log-bar" onSubmit={handleSubmit}>
         {mergedHosts.length > 1 && (
           <MacSelect
             ariaLabel={lv.ariaHost}
@@ -298,7 +302,7 @@ export const LogsView: React.FC<LogsViewProps> = ({
 
         <MacSelect
           ariaLabel={lv.ariaSince}
-          value={since}
+          value={effectiveSince}
           options={sinceOptions}
           onChange={handleSinceChange}
           minWidth={118}
@@ -314,50 +318,60 @@ export const LogsView: React.FC<LogsViewProps> = ({
             onChange={(e) => setQ(e.target.value)}
           />
         </div>
-        <button className="btn" type="submit" disabled={loading}>
-          {loading ? lv.searching : lv.search}
+        <button className="btn" type="submit" disabled={refreshing}>
+          {refreshing ? lv.searching : lv.search}
         </button>
       </form>
 
-      {error && (
-        <div className="card" style={{ marginBottom: 12, color: 'var(--w-red)' }}>
-          {error}
-        </div>
+      {error && logData !== null && entries.length > 0 && (
+        <StaleNotice error={error} lastLoadedAt={lastLoadedAt} onRetry={() => void reloadLogs()} />
       )}
 
       <div className="log-list">
-        {entries.length === 0 ? (
-          <div style={{ padding: 28, textAlign: 'center', color: 'var(--w-text-3)' }}>
-            <div>{loading ? lv.searching : lv.empty}</div>
-            {!loading && (since === '15m' || since === '1h' || since === '6h' || since === '24h' || hasActiveFilter) && (
-              <div style={{ display: 'flex', justifyContent: 'center', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
-                {(since === '15m' || since === '1h' || since === '6h') && (
-                  <button type="button" className="btn" onClick={() => handleSinceChange('24h')}>
-                    {lv.expand24h}
-                  </button>
-                )}
-                {since === '24h' && (
-                  <button type="button" className="btn" onClick={() => handleSinceChange('7d')}>
-                    {lv.expand7d}
-                  </button>
-                )}
-                {hasActiveFilter && (
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => {
-                      setService('all');
-                      setLevel('all');
-                      setQ('');
-                      setQueryNonce((n) => n + 1);
-                    }}
-                  >
-                    {lv.resetFilters}
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
+        {logData === null || entries.length === 0 ? (
+          <AsyncState
+            loading={loading}
+            error={error}
+            empty={!loading && !error}
+            loadingText={lv.searching}
+            emptyText={lv.empty}
+            onRetry={() => void reloadLogs()}
+          >
+            {!loading &&
+              !error &&
+              (effectiveSince === '15m' ||
+                effectiveSince === '1h' ||
+                effectiveSince === '6h' ||
+                effectiveSince === '24h' ||
+                hasActiveFilter) && (
+                <div style={{ display: 'flex', justifyContent: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {(effectiveSince === '15m' || effectiveSince === '1h' || effectiveSince === '6h') && (
+                    <button type="button" className="btn" onClick={() => handleSinceChange('24h')}>
+                      {lv.expand24h}
+                    </button>
+                  )}
+                  {effectiveSince === '24h' && (
+                    <button type="button" className="btn" onClick={() => handleSinceChange('7d')}>
+                      {lv.expand7d}
+                    </button>
+                  )}
+                  {hasActiveFilter && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        setService('all');
+                        setLevel('all');
+                        setQ('');
+                        setSubmittedQ('');
+                      }}
+                    >
+                      {lv.resetFilters}
+                    </button>
+                  )}
+                </div>
+              )}
+          </AsyncState>
         ) : (
           entries.map((r, i) => {
             const isErr = /error|fatal|crit|panic/i.test(r.level);

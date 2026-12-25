@@ -1,4 +1,5 @@
 pub mod bundle;
+pub mod health;
 pub mod identity;
 pub mod job;
 pub(crate) mod launchd;

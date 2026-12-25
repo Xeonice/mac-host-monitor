@@ -4,7 +4,7 @@ use std::path::Path;
 
 use mhm_core::config::expand_home;
 use mhm_core::services::definitions::{
-    normalize_service_def, parse_tcp_target, AtomicCheckDef, JsonAssertion, ServiceDef,
+    parse_tcp_target, AtomicCheckDef, JsonAssertion, ServiceDef,
 };
 
 use crate::args::ProbeFlags;
@@ -175,7 +175,7 @@ pub(crate) fn build_service_from_flags(flags: &ProbeFlags) -> Result<ServiceDef>
         .or_else(|| flags.id.clone())
         .unwrap_or_else(|| "Custom Service".to_string());
 
-    normalize_service_def(&ServiceDef {
+    Ok(ServiceDef {
         id: flags.id.clone().unwrap_or_default(),
         name,
         badge: flags.badge.clone(),

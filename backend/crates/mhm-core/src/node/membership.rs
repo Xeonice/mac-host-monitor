@@ -3,17 +3,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-use crate::config::{detect_docker_socket, should_skip_launchd, AppConfig, NodeRoleConfig};
+use crate::config::{should_skip_launchd, AppConfig, NodeRoleConfig};
 use crate::deploy::launchd;
 use crate::deploy::paths::DeployPaths;
 use crate::deploy::plist::{
-    vector_plist, write_node_plist, write_plist, LABEL_BESZEL_AGENT, LABEL_BESZEL_HUB, LABEL_NODE,
-    LABEL_VECTOR, LABEL_VICTORIALOGS, LABEL_WATCHDOG, LABEL_WEB,
+    write_node_plist, LABEL_BESZEL_AGENT, LABEL_BESZEL_HUB, LABEL_NODE, LABEL_VICTORIALOGS,
+    LABEL_WATCHDOG, LABEL_WEB,
 };
-use crate::deploy::vector::write_vector_config;
+use crate::deploy::vector::{
+    classify_join_vector_status, retarget_managed_vector_configs, VectorFileError,
+    VectorRetargetIntent, VectorSetupStatus,
+};
 use crate::host::system::collect_local_machine_meta;
 use crate::hub_client::apply_cf_access_headers;
-use crate::util::{find_binary, write_file_atomic};
+use crate::util::write_file_atomic;
 use crate::version::{get_build_meta, get_runtime_mhm_bin};
 
 #[derive(Debug, Clone, Default)]
@@ -38,6 +41,9 @@ pub struct JoinHubResult {
     pub node_env_file: String,
     pub node_plist: String,
     pub vector_configured: bool,
+    pub vector_status: VectorSetupStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vector_errors: Vec<VectorFileError>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +51,14 @@ pub struct JoinHubResult {
 pub struct LeaveHubResult {
     pub left: bool,
     pub previous_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmanaged_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vector_errors: Vec<VectorFileError>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_hub_services_stopped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_hint: Option<String>,
 }
 
 pub fn save_node_config(cfg: &AppConfig, node: &NodeRoleConfig) -> Result<()> {
@@ -64,39 +78,6 @@ pub fn save_node_config(cfg: &AppConfig, node: &NodeRoleConfig) -> Result<()> {
     let mut content = lines.join("\n");
     content.push('\n');
     write_file_atomic(&cfg.node_env_file, content.as_bytes(), Some(0o600))
-}
-
-pub async fn render_node_vector_config(
-    cfg: &AppConfig,
-    node: &NodeRoleConfig,
-    reload: bool,
-) -> Result<bool> {
-    let Some(vector_bin) = find_binary("vector") else {
-        return Ok(false);
-    };
-    let paths = DeployPaths::from_home();
-    let main_yaml = cfg.vector_config_file();
-    let backup_yaml = cfg.config_dir.join("vector.hub.yaml");
-    if main_yaml.exists() && !backup_yaml.exists() {
-        if let Ok(existing) = std::fs::read_to_string(&main_yaml) {
-            if !existing.contains("/api/node/logs/ingest") {
-                let _ = write_file_atomic(&backup_yaml, existing.as_bytes(), Some(0o644));
-            }
-        }
-    }
-    let sock = detect_docker_socket();
-    write_vector_config(cfg, &paths, sock.as_deref(), Some(node), true)?;
-
-    if !reload || should_skip_launchd(false, &cfg.config_dir) {
-        return Ok(true);
-    }
-
-    std::fs::create_dir_all(&paths.log_dir)?;
-    std::fs::create_dir_all(&paths.launch_agents_dir)?;
-    let plist_path = paths.plist_path(LABEL_VECTOR);
-    write_plist(&plist_path, &vector_plist(cfg, &paths, &vector_bin))?;
-    launchd::reload_plist(LABEL_VECTOR, &plist_path).await?;
-    Ok(true)
 }
 
 async fn install_node_launch_agent(cfg: &AppConfig) -> Result<String> {
@@ -192,9 +173,20 @@ pub async fn join_hub(
     };
     save_node_config(cfg, &node_cfg)?;
 
+    let paths = DeployPaths::from_home();
     let mut node_plist = String::new();
-    let mut vector_configured = false;
-    if !should_skip_launchd(opts.skip_launchd, &cfg.config_dir) {
+    let skip_ld = should_skip_launchd(opts.skip_launchd, &cfg.config_dir);
+    let vec_report = retarget_managed_vector_configs(
+        cfg,
+        &paths,
+        VectorRetargetIntent::JoinHub(&node_cfg),
+        &[],
+        opts.skip_launchd,
+    )
+    .await;
+    let vec_status = classify_join_vector_status(&vec_report, skip_ld);
+    let vector_configured = matches!(vec_status, VectorSetupStatus::Configured);
+    if !skip_ld {
         if !opts.keep_local_web {
             for lbl in [
                 LABEL_WEB,
@@ -207,9 +199,6 @@ pub async fn join_hub(
             }
         }
         node_plist = install_node_launch_agent(cfg).await?;
-        vector_configured = render_node_vector_config(cfg, &node_cfg, true)
-            .await
-            .unwrap_or(false);
     }
 
     Ok(JoinHubResult {
@@ -225,26 +214,105 @@ pub async fn join_hub(
         node_env_file: cfg.node_env_file.to_string_lossy().into_owned(),
         node_plist,
         vector_configured,
+        vector_status: vec_status,
+        vector_errors: vec_report.errors,
     })
 }
 
-pub async fn leave_hub(cfg: &AppConfig, skip_launchd: bool) -> LeaveHubResult {
+pub async fn leave_hub(cfg: &AppConfig, skip_launchd: bool) -> Result<LeaveHubResult> {
+    leave_hub_with_paths(cfg, &DeployPaths::from_home(), skip_launchd).await
+}
+
+pub(crate) async fn leave_hub_with_paths(
+    cfg: &AppConfig,
+    paths: &DeployPaths,
+    skip_launchd: bool,
+) -> Result<LeaveHubResult> {
     let prev = cfg.load_node_config();
-    let _ = std::fs::remove_file(&cfg.node_env_file);
-    if !should_skip_launchd(skip_launchd, &cfg.config_dir) {
-        let plist_path = DeployPaths::from_home().plist_path(LABEL_NODE);
-        let _ = std::fs::remove_file(plist_path);
-        let main_yaml = cfg.vector_config_file();
-        let backup_yaml = cfg.config_dir.join("vector.hub.yaml");
-        if backup_yaml.exists() {
-            let _ = std::fs::copy(&backup_yaml, &main_yaml);
-            let _ = std::fs::remove_file(&backup_yaml);
-            let _ = launchd::kickstart_ok(LABEL_VECTOR).await;
+    let old_hub_url = prev.as_ref().map(|p| p.hub_url.clone());
+
+    // Delete node.env FIRST; if removal fails (other than NotFound), abort cleanly before
+    // mutating Vector or launchd so the user can fix permissions and retry.
+    match std::fs::remove_file(&cfg.node_env_file) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(anyhow!("删除 {} 失败：{err}", cfg.node_env_file.display()));
+        }
+    }
+
+    let hints: Vec<&str> = old_hub_url.as_deref().into_iter().collect();
+    let skip_ld = should_skip_launchd(skip_launchd, &cfg.config_dir);
+    let mut vec_report = retarget_managed_vector_configs(
+        cfg,
+        paths,
+        VectorRetargetIntent::LeaveToLocal,
+        &hints,
+        skip_launchd,
+    )
+    .await;
+    let mut local_hub_services_stopped = false;
+    if !skip_ld {
+        let plist_path = paths.plist_path(LABEL_NODE);
+        match std::fs::remove_file(&plist_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => vec_report.errors.push(VectorFileError {
+                file: format!("{LABEL_NODE}.plist"),
+                error: err.to_string(),
+            }),
         }
         launchd::bootout_and_wait(LABEL_NODE, 20, Duration::from_millis(150)).await;
+        if vec_report.has_local_vl && paths.plist_path(LABEL_VICTORIALOGS).exists() {
+            let st = launchd::print_status(LABEL_VICTORIALOGS, Duration::from_millis(2000)).await;
+            if st.pid.is_none() {
+                local_hub_services_stopped = true;
+            }
+        }
     }
-    LeaveHubResult {
+    let restart_hint = local_hub_services_stopped.then(|| "./scripts/manage.sh start".to_string());
+    Ok(LeaveHubResult {
         left: true,
         previous_node: prev.map(|p| p.node_name),
+        unmanaged_warnings: vec_report.unmanaged_with_old_url,
+        vector_errors: vec_report.errors,
+        local_hub_services_stopped,
+        restart_hint,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::test_config;
+    use crate::deploy::vector::NODE_VECTOR_HEADER;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn leave_aborts_before_touching_vector_when_node_env_cannot_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(dir.path());
+        let paths = DeployPaths::for_test(dir.path());
+        std::fs::create_dir_all(&cfg.config_dir).unwrap();
+        std::fs::write(
+            &cfg.node_env_file,
+            "MONITOR_HUB_URL=https://hub.example.com\nMONITOR_NODE_ID=n1\nMONITOR_NODE_NAME=sub\nMONITOR_NODE_TOKEN=tok\n",
+        )
+        .unwrap();
+        let vec_content = format!("{NODE_VECTOR_HEADER}\nsinks: {{}}\n");
+        std::fs::write(cfg.vector_config_file(), &vec_content).unwrap();
+
+        // Make config dir read-only so deleting node.env fails
+        std::fs::set_permissions(&cfg.config_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = leave_hub_with_paths(&cfg, &paths, true).await;
+        std::fs::set_permissions(&cfg.config_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = res.expect_err("leave must fail when node.env cannot be removed");
+        assert!(err.to_string().contains("node.env"));
+        assert!(cfg.node_env_file.exists());
+        assert_eq!(
+            std::fs::read_to_string(cfg.vector_config_file()).unwrap(),
+            vec_content
+        );
     }
 }

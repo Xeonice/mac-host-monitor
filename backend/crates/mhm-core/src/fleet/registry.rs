@@ -7,11 +7,11 @@ use tokio::sync::{broadcast, watch, Mutex, RwLock};
 
 use crate::alerts::engine::AlertEngine;
 use crate::config::AppConfig;
-use crate::fleet::telemetry::{build_paired_mac_overview, NodeTelemetryPayload};
+use crate::fleet::telemetry::{build_paired_mac_overview, live_node_source, NodeTelemetryPayload};
 use crate::fleet::{
     is_node_online_at, FleetEvent, LiveNodeState, NodeServicesUpdate, PendingRpc, RpcStreamEntry,
 };
-use crate::host::beszel::list_beszel_hosts;
+use crate::host::beszel::try_list_beszel_hosts;
 use crate::host::collector::LocalCollector;
 use crate::host::mac::{
     build_mac_host_info, build_mac_sample_input, derive_mac_readings, query_mac_history, MacSource,
@@ -22,11 +22,13 @@ use crate::host::workloads::{HostProcess, NativeContainerRow};
 use crate::models::{
     HostSummary, PairedNodeRow, PairedNodeTelemetryDbPatch, ProbeLayer, ServiceStatusSnapshot,
 };
+use crate::services::definitions::ServiceConfigIssue;
 use crate::services::history::{
-    enrich_snapshots_for_range, normalize_service_range, persist_service_check,
+    compute_service_history, enrich_snapshots_for_range, normalize_service_range,
+    persist_service_check,
 };
 use crate::store::MonitorStore;
-use crate::util::{round_to, GIB};
+use crate::util::{opt_round, round_to, GIB};
 use crate::version::BuildMeta;
 
 pub struct NodeRegistry {
@@ -61,18 +63,39 @@ impl NodeRegistry {
     }
 
     pub fn start_watchdog(self: &Arc<Self>, store: MonitorStore, alerts: Arc<AlertEngine>) {
+        // Offline detection and alert retries run in separate loops so slow
+        // webhook/Telegram retries never delay node-offline checks.
         let me = Arc::clone(self);
-        let mut stop_rx = self.watchdog_stop_tx.subscribe();
+        let offline_alerts = Arc::clone(&alerts);
+        let mut offline_stop = self.watchdog_stop_tx.subscribe();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(15));
             ticker.tick().await;
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        me.check_offline_nodes(&store, &alerts).await;
+                        me.check_offline_nodes(&store, &offline_alerts).await;
                     }
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() {
+                    _ = offline_stop.changed() => {
+                        if *offline_stop.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut retry_stop = self.watchdog_stop_tx.subscribe();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(15));
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        alerts.process_retries().await;
+                    }
+                    _ = retry_stop.changed() => {
+                        if *retry_stop.borrow() {
                             break;
                         }
                     }
@@ -105,19 +128,30 @@ impl NodeRegistry {
         update: NodeServicesUpdate,
     ) {
         let now = Utc::now().timestamp_millis();
-        let mut should_eval_services: Option<Vec<ServiceStatusSnapshot>> = None;
+        let mut should_eval_services: Option<(Vec<ServiceStatusSnapshot>, bool)> = None;
         let NodeServicesUpdate {
             services,
             checked_at,
+            interval_seconds,
+            config_issues,
         } = update;
+        let is_complete = checked_at.unwrap_or(0) > 0;
         {
             let mut map = self.live_map.write().await;
             let cur = map.entry(node.id.clone()).or_default();
+            if interval_seconds.is_some() {
+                cur.services_interval_seconds = interval_seconds;
+            }
+            if let Some(issues) = config_issues {
+                cur.services_config_issues = issues;
+            }
             if !services.is_empty() {
                 let normalized: Vec<ServiceStatusSnapshot> = services
                     .into_iter()
                     .map(|mut s| {
                         s.host = node.name.clone();
+                        // Hub computes uptime24h from its own SQLite history.
+                        s.uptime_24h = None;
                         s
                     })
                     .collect();
@@ -130,14 +164,22 @@ impl NodeRegistry {
                     for s in &normalized {
                         let _ = persist_service_check(store, checked_ts, s);
                     }
-                    should_eval_services = Some(normalized);
+                    should_eval_services = Some((normalized, is_complete));
                 }
             } else {
                 cur.services.clear();
+                if is_complete {
+                    if let Some(ts) = checked_at {
+                        cur.last_service_persist_ts = cur.last_service_persist_ts.max(ts);
+                    }
+                    should_eval_services = Some((Vec::new(), true));
+                }
             }
         }
-        if let Some(svcs) = should_eval_services {
-            alerts.evaluate_service_alerts(&svcs).await;
+        if let Some((svcs, complete)) = should_eval_services {
+            alerts
+                .evaluate_service_alerts_for_source_at(&node.id, &svcs, complete, now)
+                .await;
         }
     }
 
@@ -174,14 +216,24 @@ impl NodeRegistry {
             },
         );
 
-        let services_update = payload
-            .services
-            .clone()
-            .map(|svcs| (svcs, payload.services_checked_at));
+        let services_update = payload.services.clone().map(|svcs| NodeServicesUpdate {
+            services: svcs,
+            checked_at: payload.services_checked_at,
+            interval_seconds: payload.services_interval_seconds,
+            config_issues: payload.services_config_issues.clone(),
+        });
+        let tel_interval = payload.services_interval_seconds;
+        let tel_issues = payload.services_config_issues.clone();
         {
             let mut map = self.live_map.write().await;
             let cur = map.entry(node.id.clone()).or_default();
             cur.telemetry_at = now;
+            if tel_interval.is_some() {
+                cur.services_interval_seconds = tel_interval;
+            }
+            if let Some(issues) = tel_issues {
+                cur.services_config_issues = issues;
+            }
 
             if now - cur.last_persist_ts >= 10_000 {
                 let src = MacSource::from_node_telemetry(Some(&payload), next_mem_gb);
@@ -194,17 +246,8 @@ impl NodeRegistry {
             cur.telemetry = Some(payload);
         }
 
-        if let Some((svcs, checked_at)) = services_update {
-            self.update_node_services(
-                store,
-                alerts,
-                node,
-                NodeServicesUpdate {
-                    services: svcs,
-                    checked_at,
-                },
-            )
-            .await;
+        if let Some(update) = services_update {
+            self.update_node_services(store, alerts, node, update).await;
         }
         alerts
             .evaluate_node_offline_alerts(&node.name, true, now)
@@ -224,6 +267,8 @@ impl NodeRegistry {
         let Ok(rows) = store.list_paired_nodes() else {
             return;
         };
+        let active_names: HashSet<String> = rows.iter().map(|r| r.name.clone()).collect();
+        alerts.cleanup_removed_paired_nodes(&active_names).await;
         let mut changed = false;
         for row in rows {
             let has_rpc = self.has_rpc_stream(&row.id).await;
@@ -242,6 +287,20 @@ impl NodeRegistry {
         }
         if changed {
             self.notify_change(json!({ "event": "watchdog" }));
+        }
+    }
+
+    pub async fn get_node_service_meta(
+        &self,
+        node_id: &str,
+    ) -> (Option<u64>, Vec<ServiceConfigIssue>) {
+        let map = self.live_map.read().await;
+        match map.get(node_id) {
+            Some(l) => (
+                l.services_interval_seconds,
+                l.services_config_issues.clone(),
+            ),
+            None => (None, Vec::new()),
         }
     }
 
@@ -275,7 +334,8 @@ impl NodeRegistry {
             .await
             .get(node_id)
             .and_then(|l| l.telemetry.as_ref())
-            .and_then(|t| t.containers.clone())
+            .and_then(|t| t.containers.as_ref())
+            .map(|rows| rows.iter().cloned().map(NativeContainerRow::from).collect())
             .unwrap_or_default()
     }
 
@@ -321,7 +381,7 @@ impl NodeRegistry {
                     source: "dropin".to_string(),
                     editable: true,
                     checked_at: r.ts,
-                    uptime_24h: 100.0,
+                    uptime_24h: None,
                     range: None,
                     uptime_pct: None,
                     strip: Vec::new(),
@@ -337,6 +397,7 @@ impl NodeRegistry {
         node: &PairedNodeRow,
         range: &str,
     ) -> Vec<ServiceStatusSnapshot> {
+        let norm_range = normalize_service_range(Some(range));
         let raw: Vec<ServiceStatusSnapshot> = self
             .get_node_services_raw(store, node)
             .await
@@ -346,7 +407,15 @@ impl NodeRegistry {
                 s
             })
             .collect();
-        enrich_snapshots_for_range(store, raw, range)
+        let mut enriched = enrich_snapshots_for_range(store, raw, norm_range);
+        for item in &mut enriched {
+            item.uptime_24h = if norm_range == "24h" {
+                item.uptime_pct
+            } else {
+                compute_service_history(store, &item.host, &item.id, "24h").uptime_pct
+            };
+        }
+        enriched
     }
 
     pub async fn list_managed_hosts(
@@ -356,13 +425,34 @@ impl NodeRegistry {
         collector: &LocalCollector,
         boot_meta: &BuildMeta,
     ) -> Vec<HostSummary> {
+        self.list_managed_hosts_with_status(cfg, store, collector, boot_meta)
+            .await
+            .0
+    }
+
+    /// Returns `(hosts, complete)` where `complete` is `true` only if both SQLite
+    /// paired-node listing and Beszel DB listing succeeded without error.
+    pub async fn list_managed_hosts_with_status(
+        &self,
+        cfg: &AppConfig,
+        store: &MonitorStore,
+        collector: &LocalCollector,
+        boot_meta: &BuildMeta,
+    ) -> (Vec<HostSummary>, bool) {
         let local_name = cfg.local_host_name();
         let snap = collector.snapshot().await;
-        let beszel_hosts = list_beszel_hosts(cfg);
+        let (beszel_hosts, beszel_ok) = match try_list_beszel_hosts(cfg) {
+            Ok(list) => (list, true),
+            Err(err) => {
+                tracing::warn!("failed to list Beszel hosts: {:#}", err);
+                (Vec::new(), false)
+            }
+        };
+        let now = Utc::now().timestamp_millis();
         let local_src = MacSource::from_collector_snapshot(&snap);
-        let local_readings = derive_mac_readings(&local_src, None);
-        let local_cpu = round_to(local_readings.cpu_pct, 1);
-        let local_uptime = local_readings.uptime_sec as f64;
+        let local_readings = derive_mac_readings(&local_src, None, now);
+        let local_cpu = opt_round(local_readings.cpu_pct, 1);
+        let local_uptime = local_readings.uptime_sec;
         let local_display = snap.meta.with_defaults("Apple Silicon");
 
         let port_str = cfg.port.to_string();
@@ -392,72 +482,78 @@ impl NodeRegistry {
                 Some(snap.meta.tailscale_ip.clone())
             },
             agent_version: Some(boot_meta.tag.clone()),
-            last_seen_at: Some(Utc::now().timestamp_millis()),
+            last_seen_at: Some(now),
             rpc_connected: Some(true),
-            cpu_pct: Some(local_cpu),
+            cpu_pct: local_cpu,
         }];
 
         let mut seen: HashSet<String> = HashSet::new();
         seen.insert(local_name.to_lowercase());
 
-        if let Ok(paired) = store.list_paired_nodes() {
-            let now = Utc::now().timestamp_millis();
-            let live_map = self.live_map.read().await;
-            let streams = self.rpc_streams.read().await;
-            for n in paired {
-                seen.insert(n.name.to_lowercase());
-                let rpc_conn = streams.contains_key(&n.id);
-                let online = is_node_online_at(&n, rpc_conn, now);
-                let live = live_map.get(&n.id);
-                let tel = live.and_then(|l| l.telemetry.as_ref());
-                let node_src = MacSource::from_node_telemetry(tel, n.machine.memory_gb);
-                let node_readings = derive_mac_readings(&node_src, None);
-                let cpu_pct = online.then(|| round_to(node_readings.cpu_pct, 1));
-                let node_uptime = node_readings.uptime_sec as f64;
-                let display = n.display_machine();
-                let ip = n.machine.preferred_ip().unwrap_or("outbound").to_string();
-                hosts.push(HostSummary {
-                    id: n.id.clone(),
-                    name: n.name.clone(),
-                    host: ip,
-                    port: "node".to_string(),
-                    status: if online { "up" } else { "off" }.to_string(),
-                    is_local: false,
-                    info: build_mac_host_info(&display, node_uptime),
-                    role: Some("node".to_string()),
-                    source: Some("paired".to_string()),
-                    chip: Some(display.chip),
-                    memory_gb: Some(n.machine.memory_gb),
-                    os_version: Some(display.os_version),
-                    arch: if n.machine.arch.is_empty() {
-                        None
-                    } else {
-                        Some(n.machine.arch)
-                    },
-                    core_count: if n.machine.core_count > 0 {
-                        Some(n.machine.core_count)
-                    } else {
-                        None
-                    },
-                    lan_ip: Some(n.machine.lan_ip),
-                    tailscale_ip: Some(n.machine.tailscale_ip),
-                    agent_version: if n.agent.agent_version.is_empty() {
-                        None
-                    } else {
-                        Some(n.agent.agent_version)
-                    },
-                    last_seen_at: Some(n.last_seen_at),
-                    rpc_connected: Some(rpc_conn),
-                    cpu_pct,
-                });
+        let paired_ok = match store.list_paired_nodes() {
+            Ok(paired) => {
+                let live_map = self.live_map.read().await;
+                let streams = self.rpc_streams.read().await;
+                for n in paired {
+                    seen.insert(n.name.to_lowercase());
+                    let rpc_conn = streams.contains_key(&n.id);
+                    let online = is_node_online_at(&n, rpc_conn, now);
+                    let tel = live_map.get(&n.id).and_then(|l| l.telemetry.as_ref());
+                    let node_src = live_node_source(online, tel, n.machine.memory_gb);
+                    let node_readings = derive_mac_readings(&node_src, None, now);
+                    let cpu_pct = opt_round(node_readings.cpu_pct, 1);
+                    let node_uptime = node_readings.uptime_sec;
+                    let display = n.display_machine();
+                    let ip = n.machine.preferred_ip().unwrap_or("outbound").to_string();
+                    hosts.push(HostSummary {
+                        id: n.id.clone(),
+                        name: n.name.clone(),
+                        host: ip,
+                        port: "node".to_string(),
+                        status: if online { "up" } else { "off" }.to_string(),
+                        is_local: false,
+                        info: build_mac_host_info(&display, node_uptime),
+                        role: Some("node".to_string()),
+                        source: Some("paired".to_string()),
+                        chip: Some(display.chip),
+                        memory_gb: Some(n.machine.memory_gb),
+                        os_version: Some(display.os_version),
+                        arch: if n.machine.arch.is_empty() {
+                            None
+                        } else {
+                            Some(n.machine.arch)
+                        },
+                        core_count: if n.machine.core_count > 0 {
+                            Some(n.machine.core_count)
+                        } else {
+                            None
+                        },
+                        lan_ip: Some(n.machine.lan_ip),
+                        tailscale_ip: Some(n.machine.tailscale_ip),
+                        agent_version: if n.agent.agent_version.is_empty() {
+                            None
+                        } else {
+                            Some(n.agent.agent_version)
+                        },
+                        last_seen_at: Some(n.last_seen_at),
+                        rpc_connected: Some(rpc_conn),
+                        cpu_pct,
+                    });
+                }
+                true
             }
-        }
+            Err(err) => {
+                tracing::warn!("failed to list paired nodes: {:#}", err);
+                false
+            }
+        };
 
         for b in beszel_hosts {
             if b.is_local || seen.contains(&b.name.to_lowercase()) {
                 continue;
             }
             seen.insert(b.name.to_lowercase());
+            let chip = b.chip_name();
             hosts.push(HostSummary {
                 id: b.id,
                 name: b.name,
@@ -468,12 +564,7 @@ impl NodeRegistry {
                 info: b.info.clone(),
                 role: Some("beszel".to_string()),
                 source: Some("beszel".to_string()),
-                chip: b
-                    .info
-                    .get("m")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-                    .or_else(|| Some("Remote Node".to_string())),
+                chip,
                 memory_gb: None,
                 os_version: b.info.get("k").and_then(|v| v.as_str()).map(String::from),
                 arch: None,
@@ -491,7 +582,7 @@ impl NodeRegistry {
             });
         }
 
-        hosts
+        (hosts, beszel_ok && paired_ok)
     }
 
     pub async fn build_paired_node_overview(
@@ -646,17 +737,19 @@ mod tests {
                         cached_gb: 8.0,
                         free_gb: 28.0,
                     }),
-                    containers: Some(vec![NativeContainerRow {
-                        id: "c1".into(),
-                        name: "redis-cache".into(),
-                        image: "redis:7".into(),
-                        status: "Up 1 hour".into(),
-                        health: 1,
-                        cpu: 1.2,
-                        memory: 64.0,
-                        net: 0.0,
-                        updated: String::new(),
-                    }]),
+                    containers: Some(vec![crate::fleet::telemetry::WireContainerRow::from(
+                        NativeContainerRow {
+                            id: "c1".into(),
+                            name: "redis-cache".into(),
+                            image: "redis:7".into(),
+                            status: "Up 1 hour".into(),
+                            health: 1,
+                            cpu: Some(1.2),
+                            memory: Some(64.0),
+                            net: None,
+                            updated: String::new(),
+                        },
+                    )]),
                     top_processes: Some(vec![HostProcess {
                         pid: 4242,
                         name: "postgres".into(),
@@ -680,7 +773,7 @@ mod tests {
                         source: "dropin".into(),
                         editable: true,
                         checked_at: now,
-                        uptime_24h: 100.0,
+                        uptime_24h: Some(100.0),
                         range: None,
                         uptime_pct: None,
                         strip: vec![],
@@ -714,13 +807,15 @@ mod tests {
                         source: "dropin".into(),
                         editable: true,
                         checked_at: now + 5000,
-                        uptime_24h: 100.0,
+                        uptime_24h: Some(100.0),
                         range: None,
                         uptime_pct: None,
                         strip: vec![],
                         buckets: None,
                     }],
                     checked_at: Some(now + 5000),
+                    interval_seconds: None,
+                    config_issues: None,
                 },
             )
             .await;
@@ -729,8 +824,8 @@ mod tests {
         let ov = fleet
             .build_paired_node_overview(&store, &node, OverviewRange::OneHour)
             .await;
-        assert_eq!(ov.cpu.pct, 41.5);
-        assert_eq!(ov.memory.used_gb, 28.0);
+        assert_eq!(ov.cpu.pct, Some(41.5));
+        assert_eq!(ov.memory.used_gb, Some(28.0));
 
         let containers = fleet.get_node_containers(&node.id).await;
         assert_eq!(containers.len(), 1);
@@ -746,5 +841,65 @@ mod tests {
         assert_eq!(svcs.len(), 1);
         assert_eq!(svcs[0].id, "svc-new");
         assert_eq!(svcs[0].host, "studio-sub");
+    }
+
+    #[tokio::test]
+    async fn hub_computes_subnode_uptime24h_from_own_history_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(dir.path());
+        let store = MonitorStore::open(&cfg.data_dir).unwrap();
+        let fleet = NodeRegistry::new();
+        let tok = fleet.create_pairing_token(&store, "", Some(15)).unwrap();
+        let paired = fleet
+            .complete_pairing(
+                &cfg,
+                &store,
+                CompletePairingInput {
+                    token: tok.code,
+                    name: Some("offline-sub".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let node = store.find_paired_node(&paired.node_id).unwrap().unwrap();
+
+        // Seed 10 checks 3 hours ago (9 up, 1 down => 90% in 24h, empty in 1h)
+        let base_ts = Utc::now().timestamp_millis() - 3 * 3_600_000;
+        for i in 0..10 {
+            store
+                .record_service_check(&crate::models::ServiceCheckHourlyInput {
+                    ts: base_ts + i * 1000,
+                    host_id: "offline-sub".into(),
+                    service_id: "web-api".into(),
+                    status: if i == 0 { "down" } else { "up" }.into(),
+                    latency_ms: 10,
+                    summary: "check".into(),
+                    layers_json: "[]".into(),
+                })
+                .unwrap();
+        }
+
+        // Fresh NodeRegistry simulates Hub restart (empty live_map)
+        let restarted_fleet = NodeRegistry::new();
+        let svcs_1h = restarted_fleet
+            .get_node_services_for_range(&store, &node, "1h")
+            .await;
+        assert_eq!(svcs_1h.len(), 1);
+        assert_eq!(svcs_1h[0].uptime_pct, None);
+        assert_eq!(svcs_1h[0].uptime_24h, Some(90.0));
+
+        let svcs_24h = restarted_fleet
+            .get_node_services_for_range(&store, &node, "24h")
+            .await;
+        assert_eq!(svcs_24h[0].uptime_pct, Some(90.0));
+        assert_eq!(svcs_24h[0].uptime_24h, Some(90.0));
+
+        let ov = restarted_fleet
+            .build_paired_node_overview(&store, &node, OverviewRange::OneHour)
+            .await;
+        assert_eq!(ov.services.len(), 1);
+        assert_eq!(ov.services[0].uptime_24h, Some(90.0));
+        assert_eq!(ov.services[0].uptime_pct, None);
     }
 }

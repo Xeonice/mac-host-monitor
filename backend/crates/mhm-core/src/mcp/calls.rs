@@ -2,8 +2,8 @@ use serde_json::{json, Value};
 
 use crate::app::alerts::{get_alerts_overview, send_test_alert, set_alert_rule, TestAlertSource};
 use crate::app::context::AppContext;
-use crate::app::doctor::{run_doctor, run_doctor_for_host};
-use crate::app::hosts::{get_host_metrics, try_resolve_host, HostTarget};
+use crate::app::doctor::run_doctor_for_host;
+use crate::app::hosts::{get_host_metrics, resolve_host, HostTarget};
 use crate::app::log_sources::{
     add_log_source, list_log_hosts_and_services, list_log_sources_for_host, remove_log_source,
 };
@@ -27,7 +27,7 @@ fn assert_local_host_mutation_only(
     host_arg: Option<&str>,
     tool_name: &str,
 ) -> std::result::Result<(), McpRpcError> {
-    if matches!(try_resolve_host(ctx, host_arg), Some(HostTarget::Local)) {
+    if matches!(resolve_host(ctx, host_arg), Ok(HostTarget::Local)) {
         return Ok(());
     }
     let h = host_arg.unwrap_or("").trim();
@@ -62,7 +62,7 @@ pub async fn handle_mcp_tool_call(
                 .get("include_series")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            Ok(get_host_metrics(ctx, arg_str_nonempty("host"), range, inc).await)
+            Ok(get_host_metrics(ctx, arg_str_nonempty("host"), range, inc).await?)
         }
         "list_workloads" => {
             let kind = arg_str_nonempty("kind").unwrap_or("all");
@@ -76,15 +76,16 @@ pub async fn handle_mcp_tool_call(
                 arg_str_nonempty("query"),
                 limit,
             )
-            .await)
+            .await?)
         }
         "get_monitor_doctor" => Ok(run_doctor_for_host(ctx, arg_str_nonempty("host")).await?),
         "get_host_health" => {
+            let host = arg_str_nonempty("host");
             let (doctor, services) = tokio::join!(
-                run_doctor(ctx),
-                get_services_overview(ctx, arg_str_nonempty("host"), "24h", false)
+                run_doctor_for_host(ctx, host),
+                get_services_overview(ctx, host, "24h", false)
             );
-            Ok(json!({ "doctor": doctor, "services": services }))
+            Ok(json!({ "doctor": doctor?, "services": services? }))
         }
         "get_services_status" => {
             let range = normalize_service_range(arg_str_nonempty("range").or(Some("24h")));
@@ -92,7 +93,7 @@ pub async fn handle_mcp_tool_call(
                 .get("incidents_only")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            Ok(get_services_overview(ctx, arg_str_nonempty("host"), range, inc_only).await)
+            Ok(get_services_overview(ctx, arg_str_nonempty("host"), range, inc_only).await?)
         }
         "discover_services" => {
             let filter = DiscoverFilter {
@@ -113,6 +114,7 @@ pub async fn handle_mcp_tool_call(
             Ok(json!({
                 "host": res.host,
                 "interval_seconds": res.interval_seconds,
+                "configIssues": res.config_issues,
                 "services": res.definitions,
             }))
         }
@@ -242,8 +244,7 @@ pub async fn handle_mcp_tool_call(
                 threshold: args.get("threshold").and_then(|v| v.as_f64()),
                 duration_mins: args.get("duration_mins").and_then(|v| v.as_i64()),
             };
-            let updated = set_alert_rule(&ctx.store, id, &patch)?
-                .ok_or_else(|| McpRpcError::new(-32603, format!("Alert rule not found: {id}")))?;
+            let updated = set_alert_rule(ctx, id, &patch).await?;
             Ok(json!({ "updated": true, "rule": updated }))
         }
         "send_test_alert" => {
@@ -261,7 +262,7 @@ pub async fn handle_mcp_tool_call(
             arg_str_nonempty("service"),
             arg_str_nonempty("since").unwrap_or("1h"),
         )
-        .await),
+        .await?),
         "get_onboarding_info" => {
             let snap = ctx.local_collector().await.snapshot().await;
             Ok(get_node_onboarding_info(&ctx.config, &snap.meta).await)
@@ -353,5 +354,153 @@ mod tests {
         let rem_val: Value = serde_json::from_str(rem_text).unwrap();
         assert_eq!(rem_val["deleted"], json!(false));
         assert!(rem_val.get("file").is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_get_host_health_routes_doctor_by_host_and_rejects_unknown_or_nas() {
+        use crate::alerts::engine::AlertEngine;
+        use crate::app::context::{HubRuntime, LocalRuntime};
+        use crate::fleet::registry::NodeRegistry;
+        use crate::fleet::{CompletePairingInput, RpcResponse, RpcStreamMsg};
+        use crate::host::collector::LocalCollector;
+        use crate::services::scheduler::ProbeScheduler;
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::test_config(dir.path());
+        std::fs::create_dir_all(cfg.beszel_db_path.parent().unwrap()).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&cfg.beszel_db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE systems (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    port TEXT NOT NULL,
+                    status TEXT,
+                    info TEXT,
+                    created TEXT NOT NULL DEFAULT ''
+                );
+                INSERT INTO systems (id, name, host, port, status, info, created) VALUES
+                    ('bz-1', 'NAS-Box', '192.168.1.99', '45876', 'up', '{}', '2025-01-01 00:00:01Z');",
+            )
+            .unwrap();
+        }
+        let store = MonitorStore::open(&cfg.data_dir).unwrap();
+        let http = reqwest::Client::new();
+        let fleet = NodeRegistry::new();
+        let alerts = AlertEngine::new(http.clone(), cfg.clone(), store.clone());
+
+        let tok = fleet.create_pairing_token(&store, "", Some(15)).unwrap();
+        let paired = fleet
+            .complete_pairing(
+                &cfg,
+                &store,
+                CompletePairingInput {
+                    token: tok.code,
+                    name: Some("Sub-Mac".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (sid, mut rx) = fleet.register_rpc_stream(&paired.node_id).await;
+        let fleet_c = Arc::clone(&fleet);
+        let id_c = paired.node_id.clone();
+        let responder = tokio::spawn(async move {
+            while let Some(RpcStreamMsg::Request(req)) = rx.recv().await {
+                if req.method == "get_doctor" {
+                    fleet_c
+                        .resolve_rpc_result(
+                            &id_c,
+                            RpcResponse {
+                                id: req.id,
+                                ok: true,
+                                result: Some(json!({
+                                    "ok": true,
+                                    "role": "node",
+                                    "host": "Sub-Mac",
+                                    "issues": []
+                                })),
+                                error: None,
+                                error_kind: None,
+                            },
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let ctx = AppContext::hub(
+            cfg.clone(),
+            store,
+            http,
+            LocalRuntime {
+                collector: LocalCollector::new(),
+                probes: ProbeScheduler::new(),
+            },
+            HubRuntime {
+                fleet: Arc::clone(&fleet),
+                alerts,
+                boot_meta: crate::version::get_build_meta(&cfg.data_dir),
+            },
+        );
+
+        // 1. Paired sub-node -> doctor comes from Sub-Mac RPC (NOT Hub)
+        let sub_resp = process_jsonrpc_message(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "get_host_health", "arguments": { "host": "Sub-Mac" } }
+            }),
+            McpScope::Readonly,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sub_resp["result"]["isError"], json!(false));
+        let payload: Value =
+            serde_json::from_str(sub_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(payload["doctor"]["role"], "node");
+        assert_eq!(payload["doctor"]["host"], "Sub-Mac");
+
+        // 2. Unknown host -> MCP tool error
+        let ghost_resp = process_jsonrpc_message(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "get_host_health", "arguments": { "host": "ghost-host" } }
+            }),
+            McpScope::Readonly,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ghost_resp["result"]["isError"], json!(true));
+        assert!(ghost_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("未找到主机"));
+
+        // 3. Beszel/NAS -> MCP tool error (unsupported)
+        let nas_resp = process_jsonrpc_message(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "get_host_health", "arguments": { "host": "NAS-Box" } }
+            }),
+            McpScope::Readonly,
+        )
+        .await
+        .unwrap();
+        assert_eq!(nas_resp["result"]["isError"], json!(true));
+
+        fleet.unregister_rpc_stream(&paired.node_id, &sid).await;
+        responder.abort();
     }
 }

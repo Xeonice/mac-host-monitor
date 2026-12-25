@@ -1,12 +1,13 @@
 use axum::{
     extract::{Query, State},
+    response::{IntoResponse, Response},
     Json,
 };
 use serde_json::{json, Value};
 
-use mhm_core::app::workloads::{host_workloads, HostWorkloads, WorkloadFetchOpts};
-use mhm_core::host::overview::HostOverview;
+use mhm_core::app::workloads::{host_workloads, WorkloadFetchOpts};
 
+use crate::response::app_error_response;
 use crate::routes::{HostOnlyQuery, OverviewQuery};
 use crate::state::AppState;
 
@@ -19,19 +20,21 @@ pub(crate) async fn hosts_handler(State(state): State<AppState>) -> Json<Value> 
 pub(crate) async fn overview_handler(
     State(state): State<AppState>,
     Query(q): Query<OverviewQuery>,
-) -> Json<HostOverview> {
-    Json(
-        state
-            .build_overview(q.host.as_deref(), q.range.as_deref())
-            .await,
-    )
+) -> Response {
+    match state
+        .build_overview(q.host.as_deref(), q.range.as_deref())
+        .await
+    {
+        Ok(ov) => Json(ov).into_response(),
+        Err(err) => app_error_response(err),
+    }
 }
 
 pub(crate) async fn containers_handler(
     State(state): State<AppState>,
     Query(q): Query<HostOnlyQuery>,
-) -> Json<HostWorkloads> {
-    let workloads = host_workloads(
+) -> Response {
+    match host_workloads(
         &state.app,
         q.host.as_deref(),
         WorkloadFetchOpts {
@@ -40,6 +43,9 @@ pub(crate) async fn containers_handler(
             all_local_processes: false,
         },
     )
-    .await;
-    Json(workloads)
+    .await
+    {
+        Ok(workloads) => Json(workloads).into_response(),
+        Err(err) => app_error_response(err),
+    }
 }

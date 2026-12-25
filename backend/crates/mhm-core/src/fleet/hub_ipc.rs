@@ -1,5 +1,6 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use serde_json::Value;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
@@ -7,6 +8,20 @@ use subtle::ConstantTimeEq;
 use crate::config::AppConfig;
 use crate::fleet::random_bytes;
 use crate::util::write_file_atomic;
+
+#[derive(Debug, Clone)]
+pub struct HubIpcError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl fmt::Display for HubIpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for HubIpcError {}
 
 pub fn hub_local_token_path(data_dir: &Path) -> PathBuf {
     data_dir.join(".hub-local-token")
@@ -47,7 +62,7 @@ pub async fn query_hub_internal(
     method: &str,
     body: Option<&Value>,
     timeout_ms: u64,
-) -> Result<Option<Value>> {
+) -> std::result::Result<Option<Value>, HubIpcError> {
     if cfg.is_node_mode() {
         return Ok(None);
     }
@@ -58,7 +73,7 @@ pub async fn query_hub_internal(
     if token.is_empty() {
         return Ok(None);
     }
-    let url = format!("http://127.0.0.1:{}{api_path}", cfg.port);
+    let url = format!("{}{api_path}", cfg.effective_web_base_url());
     let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
     let mut req = http
         .request(m, &url)
@@ -70,10 +85,20 @@ pub async fn query_hub_internal(
     match req.send().await {
         Ok(res) if res.status().is_success() => Ok(res.json::<Value>().await.ok()),
         Ok(res) => {
+            let status = res.status().as_u16();
             if let Ok(err_val) = res.json::<Value>().await {
                 if let Some(msg) = err_val.get("error").and_then(|v| v.as_str()) {
-                    return Err(anyhow!("{msg}"));
+                    return Err(HubIpcError {
+                        status,
+                        message: msg.to_string(),
+                    });
                 }
+            }
+            if status == 400 || status == 404 || status == 502 {
+                return Err(HubIpcError {
+                    status,
+                    message: format!("Hub 内部接口返回 HTTP {status}"),
+                });
             }
             Ok(None)
         }

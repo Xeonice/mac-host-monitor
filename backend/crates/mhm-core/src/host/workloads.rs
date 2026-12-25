@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::config::detect_docker_socket;
 use crate::docker::{list_docker_containers, DockerContainerInfo};
 use crate::host::system::parse_mem_usage_to_mb;
-use crate::util::{find_binary, round_to, run_cmd_stdout};
+use crate::util::{find_binary, opt_round, round_to, run_cmd_stdout};
 
 static MACOS_APP_BIN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/Contents/MacOS/([^/\n]+?)(?:\s+--|\s+-\S|\s+/|$)").unwrap());
@@ -32,17 +32,26 @@ pub struct NativeContainerRow {
     pub image: String,
     pub status: String,
     pub health: i64,
-    pub cpu: f64,
-    pub memory: f64,
-    pub net: f64,
+    pub cpu: Option<f64>,
+    pub memory: Option<f64>,
+    pub net: Option<f64>,
     pub updated: String,
 }
 
+fn cmp_opt_f64_desc(a: Option<f64>, b: Option<f64>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => y.partial_cmp(&x).unwrap_or(std::cmp::Ordering::Equal),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
 fn cmp_by_cpu_or_mem(
-    a_cpu: f64,
-    a_mem: f64,
-    b_cpu: f64,
-    b_mem: f64,
+    a_cpu: Option<f64>,
+    a_mem: Option<f64>,
+    b_cpu: Option<f64>,
+    b_mem: Option<f64>,
     sort_by_memory: bool,
 ) -> std::cmp::Ordering {
     let ((a1, b1), (a2, b2)) = if sort_by_memory {
@@ -50,9 +59,7 @@ fn cmp_by_cpu_or_mem(
     } else {
         ((a_cpu, b_cpu), (a_mem, b_mem))
     };
-    b1.partial_cmp(&a1)
-        .unwrap_or(std::cmp::Ordering::Equal)
-        .then_with(|| b2.partial_cmp(&a2).unwrap_or(std::cmp::Ordering::Equal))
+    cmp_opt_f64_desc(a1, b1).then_with(|| cmp_opt_f64_desc(a2, b2))
 }
 
 pub fn cmp_containers(
@@ -64,7 +71,13 @@ pub fn cmp_containers(
 }
 
 pub fn cmp_processes(a: &HostProcess, b: &HostProcess, sort_by_memory: bool) -> std::cmp::Ordering {
-    cmp_by_cpu_or_mem(a.cpu, a.rss_mb, b.cpu, b.rss_mb, sort_by_memory)
+    cmp_by_cpu_or_mem(
+        Some(a.cpu),
+        Some(a.rss_mb),
+        Some(b.cpu),
+        Some(b.rss_mb),
+        sort_by_memory,
+    )
 }
 
 pub fn extract_process_name(args: &str) -> String {
@@ -126,9 +139,31 @@ pub async fn sample_all_host_processes() -> Vec<HostProcess> {
     parse_ps_output(&stdout, false, 180)
 }
 
+/// Parses `docker stats --no-stream --format "{{.ID}}\t{{.CPUPerc}}\t{{.MemUsage}}"` output.
+/// CPU and memory are parsed independently; unparseable values become `None`.
+pub fn parse_docker_stats_output(stdout: &str) -> HashMap<String, (Option<f64>, Option<f64>)> {
+    let mut stats_by_id = HashMap::new();
+    for line in stdout.lines() {
+        let mut parts = line.split('\t');
+        let Some(cid) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let cpu = parts
+            .next()
+            .map(|s| s.trim().trim_end_matches('%'))
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite());
+        let mem_mb = parts.next().and_then(parse_mem_usage_to_mb);
+        let short: String = cid.chars().take(12).collect();
+        stats_by_id.insert(short, (cpu, mem_mb));
+    }
+    stats_by_id
+}
+
 pub(crate) fn docker_containers_to_telemetry_rows(
     list: &[DockerContainerInfo],
-    stats_by_id: &HashMap<String, (f64, f64)>,
+    stats_by_id: &HashMap<String, (Option<f64>, Option<f64>)>,
     now_iso: &str,
 ) -> Vec<NativeContainerRow> {
     let mut rows = Vec::new();
@@ -136,7 +171,10 @@ pub(crate) fn docker_containers_to_telemetry_rows(
         if c.should_skip() {
             continue;
         }
-        let (cpu, mem_mb) = stats_by_id.get(&c.short_id).copied().unwrap_or((0.0, 0.0));
+        let (cpu, mem_mb) = stats_by_id
+            .get(&c.short_id)
+            .copied()
+            .unwrap_or((None, None));
         let state_str = c.state.as_deref().unwrap_or("").to_lowercase();
         let status_str = c
             .status
@@ -153,9 +191,9 @@ pub(crate) fn docker_containers_to_telemetry_rows(
             image: c.image.clone(),
             status: status_str.to_string(),
             health: i64::from(state_str == "running"),
-            cpu: round_to(cpu, 2),
-            memory: round_to(mem_mb, 1),
-            net: 0.0,
+            cpu: opt_round(cpu, 2),
+            memory: opt_round(mem_mb, 1),
+            net: None,
             updated: now_iso.to_string(),
         });
     }
@@ -171,10 +209,9 @@ pub async fn sample_docker_containers() -> Vec<NativeContainerRow> {
         return Vec::new();
     };
 
-    let mut stats_by_id: HashMap<String, (f64, f64)> = HashMap::new();
-    let docker_bin = find_binary("docker");
-    if let (Some(bin), false) = (docker_bin, list.is_empty()) {
-        if let Some(stdout) = run_cmd_stdout(
+    let docker_host = format!("unix://{}", sock.display());
+    let stats_by_id = if let (Some(bin), false) = (find_binary("docker"), list.is_empty()) {
+        run_cmd_stdout(
             &bin,
             &[
                 "stats",
@@ -183,24 +220,14 @@ pub async fn sample_docker_containers() -> Vec<NativeContainerRow> {
                 "{{.ID}}\t{{.CPUPerc}}\t{{.MemUsage}}",
             ],
             3500,
-            &[],
+            &[("DOCKER_HOST", docker_host.as_str())],
         )
         .await
-        {
-            for line in stdout.lines() {
-                let mut parts = line.split('\t');
-                let Some(cid) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                let cpu_raw = parts.next().unwrap_or("0").trim().trim_end_matches('%');
-                let mem_raw = parts.next().unwrap_or("");
-                let cpu = cpu_raw.parse::<f64>().unwrap_or(0.0);
-                let mem_mb = parse_mem_usage_to_mb(mem_raw);
-                let short: String = cid.chars().take(12).collect();
-                stats_by_id.insert(short, (cpu, mem_mb));
-            }
-        }
-    }
+        .map(|stdout| parse_docker_stats_output(&stdout))
+        .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
 
     let now_iso = Utc::now().to_rfc3339();
     docker_containers_to_telemetry_rows(&list, &stats_by_id, &now_iso)
@@ -253,5 +280,50 @@ mod tests {
         let filtered = parse_ps_output(sample, true, 140);
         assert_eq!(filtered.len(), 2);
         assert!(filtered.iter().any(|p| p.pid == 98432));
+    }
+
+    #[test]
+    fn docker_stats_parses_independently_and_sorts_unknowns_last() {
+        let stats_stdout = "\
+aaaaaaaaaaaa\t12.34%\t512MiB / 4GiB\n\
+bbbbbbbbbbbb\t--\t256MiB / 4GiB\n\
+cccccccccccc\t3.50%\t-- / --\n";
+        let stats = parse_docker_stats_output(stats_stdout);
+        assert_eq!(stats.get("aaaaaaaaaaaa"), Some(&(Some(12.34), Some(512.0))));
+        assert_eq!(stats.get("bbbbbbbbbbbb"), Some(&(None, Some(256.0))));
+        assert_eq!(stats.get("cccccccccccc"), Some(&(Some(3.5), None)));
+
+        let mk = |id: &str, name: &str| DockerContainerInfo {
+            short_id: id.into(),
+            name: name.into(),
+            image: "alpine:latest".into(),
+            state: Some("running".into()),
+            status: Some("Up 1 hour".into()),
+            labels: std::collections::BTreeMap::new(),
+        };
+        let list = vec![
+            mk("dddddddddddd", "missing-stats"),
+            mk("bbbbbbbbbbbb", "mem-only"),
+            mk("cccccccccccc", "cpu-only"),
+            mk("aaaaaaaaaaaa", "both-known"),
+        ];
+        let mut rows = docker_containers_to_telemetry_rows(&list, &stats, "2026-01-01T00:00:00Z");
+        // Default sort is by CPU descending, unknowns last (with secondary memory tie-break)
+        let names_cpu: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names_cpu,
+            vec!["both-known", "cpu-only", "mem-only", "missing-stats"]
+        );
+        assert!(rows.iter().all(|r| r.net.is_none()));
+        assert_eq!(rows[3].cpu, None);
+        assert_eq!(rows[3].memory, None);
+
+        // Sort by memory descending -> unknowns last
+        rows.sort_by(|a, b| cmp_containers(a, b, true));
+        let names_mem: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names_mem,
+            vec!["both-known", "mem-only", "cpu-only", "missing-stats"]
+        );
     }
 }

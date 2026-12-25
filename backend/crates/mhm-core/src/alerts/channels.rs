@@ -146,11 +146,107 @@ pub fn mask_chat_id(chat_id: &str) -> String {
     format!("{head}***{tail}")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotificationRoute {
+    WebhookWithFallback { has_telegram: bool },
+    TelegramDirect,
+    Unavailable,
+}
+
+/// Single source of truth for selecting the notification channel and checking
+/// whether any usable delivery channel is configured.
+pub(crate) fn resolve_notification_route(cfg: &AppConfig, force_direct: bool) -> NotificationRoute {
+    let has_telegram = read_telegram_creds(cfg).is_some();
+    if !force_direct && read_webhook_config(cfg).is_some() {
+        return NotificationRoute::WebhookWithFallback { has_telegram };
+    }
+    if has_telegram {
+        NotificationRoute::TelegramDirect
+    } else {
+        NotificationRoute::Unavailable
+    }
+}
+
 pub(super) fn telegram_api_base() -> String {
     env_non_empty("TELEGRAM_API_BASE")
         .map(|s| s.trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_TELEGRAM_API_BASE.to_string())
+}
+
+pub(super) async fn send_via_telegram_direct(
+    http: &reqwest::Client,
+    cfg: &AppConfig,
+    telegram_api_base: &str,
+    host_id: &str,
+    title: &str,
+    message: &str,
+) -> bool {
+    let Some(creds) = read_telegram_creds(cfg) else {
+        return false;
+    };
+    let base = telegram_api_base.trim_end_matches('/');
+    let url = format!("{base}/bot{}/sendMessage", creds.token);
+    let text = format!("【{host_id} 监控】{title}\n{message}");
+    let res = http
+        .post(url)
+        .timeout(Duration::from_secs(8))
+        .header("Content-Type", "application/json")
+        .json(&json!({
+            "chat_id": creds.chat_id,
+            "text": text,
+            "disable_web_page_preview": true,
+        }))
+        .send()
+        .await;
+    matches!(res, Ok(r) if r.status().is_success())
+}
+
+pub(super) async fn send_via_route(
+    http: &reqwest::Client,
+    cfg: &AppConfig,
+    telegram_api_base: &str,
+    route: NotificationRoute,
+    host_id: &str,
+    title: &str,
+    message: &str,
+) -> (bool, String) {
+    match route {
+        NotificationRoute::WebhookWithFallback { has_telegram } => {
+            let (ok, kind) = send_via_webhook(http, cfg, title, message).await;
+            if ok {
+                let ch = if kind == Some("hermes") {
+                    "hermes_webhook"
+                } else {
+                    "custom_webhook"
+                };
+                (true, ch.to_string())
+            } else {
+                let fb_ok = if has_telegram {
+                    let fallback_msg = format!("{message}\n(Webhook 通道暂不可用，已自动降级直发)");
+                    send_via_telegram_direct(
+                        http,
+                        cfg,
+                        telegram_api_base,
+                        host_id,
+                        title,
+                        &fallback_msg,
+                    )
+                    .await
+                } else {
+                    false
+                };
+                (fb_ok, "telegram_direct_fallback".to_string())
+            }
+        }
+        NotificationRoute::TelegramDirect => {
+            let ok =
+                send_via_telegram_direct(http, cfg, telegram_api_base, host_id, title, message)
+                    .await;
+            (ok, "telegram_direct".to_string())
+        }
+        NotificationRoute::Unavailable => (false, "telegram_direct".to_string()),
+    }
 }
 
 pub async fn send_via_webhook(

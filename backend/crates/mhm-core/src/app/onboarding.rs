@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use crate::config::{AppConfig, DEFAULT_BESZEL_AGENT_PORT, DEFAULT_VICTORIA_LOGS_PORT};
+use crate::config::{AppConfig, DEFAULT_BESZEL_AGENT_PORT};
 use crate::logs::victoria_logs_ingest_url;
 use crate::models::MachineMeta;
 use crate::util::run_cmd_stdout;
@@ -30,6 +30,7 @@ pub async fn get_node_onboarding_info(cfg: &AppConfig, meta: &MachineMeta) -> Va
 
     let hub_ip = meta.preferred_ip().unwrap_or("<HUB_IP>");
     let gw_port = cfg.recommended_gateway_port();
+    let vl_port = cfg.victoria_logs_port();
     let recommended_gateway_url = recommended_hub_url(cfg, meta);
 
     json!({
@@ -44,7 +45,7 @@ pub async fn get_node_onboarding_info(cfg: &AppConfig, meta: &MachineMeta) -> Va
         "beszelPublicKey": beszel_public_key,
         "beszelAgentPort": DEFAULT_BESZEL_AGENT_PORT,
         "victorialogsEndpoint": victoria_logs_ingest_url(&format!(
-            "http://{hub_ip}:{DEFAULT_VICTORIA_LOGS_PORT}"
+            "http://{hub_ip}:{vl_port}"
         )),
         "servicesDDir": cfg.config_dir.join("services.d").to_string_lossy(),
         "hostLogDirConvention": "~/logs/<service-name>/*.log",

@@ -1,12 +1,116 @@
+mod loader;
+
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::fmt;
+use std::path::PathBuf;
 
 use crate::config::AppConfig;
-use crate::util::{list_yaml_files, sanitize_service_id};
+use crate::util::{
+    allocate_stable_id, list_yaml_files, sanitize_service_id, sanitize_service_id_opt,
+    short_identity_hash, StableIdSpec,
+};
+
+pub use loader::{load_services_config, load_services_config_with_cache};
+
+pub const DEFAULT_PROBE_INTERVAL_SECONDS: u64 = 30;
+pub const MIN_PROBE_INTERVAL_SECONDS: u64 = 15;
+
+/// Single source of truth for the effective probe interval floor.
+pub fn effective_probe_interval(configured: u64) -> u64 {
+    configured.max(MIN_PROBE_INTERVAL_SECONDS)
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceConfigIssueCode {
+    ReadFailed,
+    ParseFailed,
+    InvalidService,
+    DuplicateId,
+}
+
+impl ServiceConfigIssueCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadFailed => "read_failed",
+            Self::ParseFailed => "parse_failed",
+            Self::InvalidService => "invalid_service",
+            Self::DuplicateId => "duplicate_id",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::ReadFailed => "读取失败",
+            Self::ParseFailed => "解析失败",
+            Self::InvalidService => "服务定义无效",
+            Self::DuplicateId => "服务 ID 重复",
+        }
+    }
+}
+
+impl fmt::Display for ServiceConfigIssueCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceConfigIssue {
+    pub host: String,
+    pub file: String,
+    pub code: ServiceConfigIssueCode,
+    pub service_id: Option<String>,
+    pub detail: String,
+    pub using_last_good: bool,
+}
+
+impl ServiceConfigIssue {
+    pub fn new(
+        host: impl Into<String>,
+        file: impl Into<String>,
+        code: ServiceConfigIssueCode,
+        service_id: Option<String>,
+        detail: impl Into<String>,
+        using_last_good: bool,
+    ) -> Self {
+        Self {
+            host: host.into(),
+            file: file.into(),
+            code,
+            service_id,
+            detail: detail.into(),
+            using_last_good,
+        }
+    }
+
+    /// Single shared Chinese one-line presentation used by `mhm doctor` and `mhm service list`.
+    pub fn format_line(&self) -> String {
+        let svc_part = self
+            .service_id
+            .as_deref()
+            .map(|id| format!("（{id}）"))
+            .unwrap_or_default();
+        let fallback = if self.using_last_good {
+            "（已沿用上次可用配置）"
+        } else {
+            ""
+        };
+        format!(
+            "服务配置问题 [{}] {}{}：{}{}",
+            self.code.label_zh(),
+            self.file,
+            svc_part,
+            self.detail,
+            fallback
+        )
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonAssertion {
@@ -124,8 +228,21 @@ impl ServiceDef {
 #[derive(Debug, Clone)]
 pub struct ServicesConfig {
     pub interval_seconds: u64,
-    pub failure_threshold: u64,
     pub services: Vec<ServiceDef>,
+    pub config_issues: Vec<ServiceConfigIssue>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CachedFileEntry {
+    pub(super) interval_seconds: Option<u64>,
+    pub(super) services: Vec<ServiceDef>,
+}
+
+/// Per-file last-good cache + change-only issue logger for long-running daemons.
+#[derive(Debug, Default)]
+pub struct ServiceConfigCache {
+    pub(super) files: HashMap<PathBuf, CachedFileEntry>,
+    pub(super) last_logged_issues: Vec<ServiceConfigIssue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,7 +253,9 @@ pub struct DeleteDropinResult {
 }
 
 pub fn sanitize_id(raw: &str) -> String {
-    sanitize_service_id(raw, 48, || format!("svc-{}", Utc::now().timestamp_millis()))
+    sanitize_service_id(raw, 48, || {
+        format!("svc-{}", short_identity_hash(raw.trim()))
+    })
 }
 
 pub(super) fn normalize_group(raw: Option<&str>) -> String {
@@ -144,105 +263,6 @@ pub(super) fn normalize_group(raw: Option<&str>) -> String {
         Some("k8s") => "k8s".to_string(),
         Some("monitor") => "monitor".to_string(),
         _ => "host".to_string(),
-    }
-}
-
-pub fn load_services_config(cfg: &AppConfig) -> ServicesConfig {
-    let mut interval_seconds: u64 = 30;
-    let mut failure_threshold: u64 = 2;
-    let mut services: Vec<ServiceDef> = Vec::new();
-    let mut index_by_id: HashMap<String, usize> = HashMap::new();
-
-    let mut upsert = |mut def: ServiceDef, source: &str, file: &Path| {
-        if def.id.trim().is_empty() || def.name.trim().is_empty() {
-            return;
-        }
-        def.source = Some(source.to_string());
-        def.source_file = Some(file.to_string_lossy().into_owned());
-        if let Some(&idx) = index_by_id.get(&def.id) {
-            services[idx] = def;
-        } else {
-            index_by_id.insert(def.id.clone(), services.len());
-            services.push(def);
-        }
-    };
-
-    // 1. Base services.yaml (first existing candidate wins)
-    let mut candidates = Vec::new();
-    if let Some(p) = &cfg.services_config_file {
-        candidates.push(p.clone());
-    }
-    candidates.push(cfg.config_dir.join("services.yaml"));
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(parent) = cwd.parent() {
-            candidates.push(parent.join("config/services.yaml"));
-        }
-        candidates.push(cwd.join("config/services.yaml"));
-    }
-
-    for p in candidates {
-        if p.exists() {
-            if let Ok(raw) = std::fs::read_to_string(&p) {
-                if let Ok(parsed) = serde_yaml::from_str::<Value>(&raw) {
-                    if let Some(iv) = parsed.get("interval_seconds").and_then(|v| v.as_u64()) {
-                        if iv > 0 {
-                            interval_seconds = iv;
-                        }
-                    }
-                    if let Some(ft) = parsed.get("failure_threshold").and_then(|v| v.as_u64()) {
-                        if ft > 0 {
-                            failure_threshold = ft;
-                        }
-                    }
-                    if let Some(arr) = parsed.get("services").and_then(|v| v.as_array()) {
-                        for item in arr {
-                            if let Ok(def) = serde_json::from_value::<ServiceDef>(item.clone()) {
-                                upsert(def, "config", &p);
-                            }
-                        }
-                    }
-                }
-            }
-            break;
-        }
-    }
-
-    // 2. Drop-in services.d/*.yaml (hot-reloaded every probe cycle)
-    if cfg.services_d_dir.exists() {
-        for (_, full) in list_yaml_files(&cfg.services_d_dir) {
-            let Ok(raw) = std::fs::read_to_string(&full) else {
-                continue;
-            };
-            let Ok(parsed) = serde_yaml::from_str::<Value>(&raw) else {
-                continue;
-            };
-            let items: Vec<ServiceDef> =
-                if let Some(arr) = parsed.get("services").and_then(|v| v.as_array()) {
-                    arr.iter()
-                        .filter_map(|v| serde_json::from_value::<ServiceDef>(v.clone()).ok())
-                        .collect()
-                } else if let Some(arr) = parsed.as_array() {
-                    arr.iter()
-                        .filter_map(|v| serde_json::from_value::<ServiceDef>(v.clone()).ok())
-                        .collect()
-                } else if parsed.is_object() {
-                    serde_json::from_value::<ServiceDef>(parsed)
-                        .ok()
-                        .into_iter()
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-            for def in items {
-                upsert(def, "dropin", &full);
-            }
-        }
-    }
-
-    ServicesConfig {
-        interval_seconds,
-        failure_threshold,
-        services,
     }
 }
 
@@ -264,17 +284,36 @@ pub fn parse_tcp_target(raw: &str) -> Option<(String, u16)> {
     Some((h.to_string(), port))
 }
 
-pub fn normalize_service_def(input: &ServiceDef) -> Result<ServiceDef> {
+/// Validates and normalizes a service definition, allocating its ID via the shared
+/// collision-free allocator (`allocate_stable_id`).
+pub fn normalize_service_def_for_save<F>(
+    input: &ServiceDef,
+    existing_id: Option<&str>,
+    identity_key: &str,
+    is_taken: F,
+) -> Result<ServiceDef>
+where
+    F: Fn(&str) -> bool,
+{
     let name = input.name.trim().to_string();
     if name.is_empty() {
         return Err(anyhow!("服务名称不能为空"));
     }
-    let id_seed = if input.id.trim().is_empty() {
-        &name
-    } else {
-        input.id.trim()
+    let explicit_id = Some(input.id.trim()).filter(|s| !s.is_empty());
+    let spec = StableIdSpec {
+        sep: '-',
+        empty_prefix: "svc",
+        max_len: 48,
+        sanitize: sanitize_service_id_opt,
     };
-    let id = sanitize_id(id_seed);
+    let id = allocate_stable_id(
+        &spec,
+        explicit_id,
+        &name,
+        identity_key,
+        existing_id,
+        is_taken,
+    );
     let checks: Vec<AtomicCheckDef> = input
         .checks
         .clone()
@@ -354,20 +393,13 @@ pub fn save_dropin_service(cfg: &AppConfig, clean: &ServiceDef) -> Result<Servic
     Ok(saved)
 }
 
-pub fn delete_dropin_service(cfg: &AppConfig, id: &str) -> DeleteDropinResult {
-    if !cfg.services_d_dir.exists() {
-        return DeleteDropinResult {
+pub fn delete_dropin_service(cfg: &AppConfig, id: &str) -> Result<DeleteDropinResult> {
+    let target_id = id.trim();
+    if target_id.is_empty() || !cfg.services_d_dir.exists() {
+        return Ok(DeleteDropinResult {
             deleted: false,
             file: None,
-        };
-    }
-    let safe = sanitize_id(id);
-    let direct = cfg.services_d_dir.join(format!("ui-{safe}.yaml"));
-    if direct.exists() && std::fs::remove_file(&direct).is_ok() {
-        return DeleteDropinResult {
-            deleted: true,
-            file: Some(direct.to_string_lossy().into_owned()),
-        };
+        });
     }
     for (_, full) in list_yaml_files(&cfg.services_d_dir) {
         let Ok(raw) = std::fs::read_to_string(&full) else {
@@ -376,123 +408,20 @@ pub fn delete_dropin_service(cfg: &AppConfig, id: &str) -> DeleteDropinResult {
         let Ok(parsed) = serde_yaml::from_str::<Value>(&raw) else {
             continue;
         };
-        if parsed.is_object()
+        let matched = parsed.is_object()
             && parsed.get("services").is_none()
-            && parsed.get("id").and_then(|v| v.as_str()) == Some(id)
-            && std::fs::remove_file(&full).is_ok()
-        {
-            return DeleteDropinResult {
+            && parsed.get("id").and_then(|v| v.as_str()).map(str::trim) == Some(target_id);
+        if matched {
+            std::fs::remove_file(&full)
+                .map_err(|err| anyhow!("删除服务配置文件 {} 失败：{err}", full.display()))?;
+            return Ok(DeleteDropinResult {
                 deleted: true,
                 file: Some(full.to_string_lossy().into_owned()),
-            };
+            });
         }
     }
-    DeleteDropinResult {
+    Ok(DeleteDropinResult {
         deleted: false,
         file: None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::test_config;
-
-    #[test]
-    fn loads_multitype_yaml_dropin_override_and_delete() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = test_config(dir.path());
-        std::fs::write(
-            dir.path().join("services.yaml"),
-            r#"
-interval_seconds: 25
-failure_threshold: 3
-services:
-  - id: gw
-    name: Gateway
-    type: composite
-    checks:
-      - type: http
-        url: http://127.0.0.1:15021/healthz
-        assert_json:
-          - path: status
-            equals: ok
-  - id: k8s-pods-test
-    name: Storage Pods
-    type: k8s_pods
-    checks:
-      - namespace: default
-        prefix: pg
-        label: Postgres
-  - id: k8s-mp
-    name: Multi Port
-    type: k8s_multi_port
-    checks:
-      - namespace: default
-        prefix: grafana
-        label: Grafana
-        port: 3000
-  - id: hermes
-    name: Hermes
-    type: hermes_health
-    url: http://127.0.0.1:8642/health/detailed
-    require_platforms: [telegram]
-  - id: monitor-stack
-    name: Monitor Stack
-    type: monitor_stack
-    beszel_url: http://127.0.0.1:8090/api/health
-"#,
-        )
-        .unwrap();
-
-        let loaded = load_services_config(&cfg);
-        assert_eq!(loaded.interval_seconds, 25);
-        assert_eq!(loaded.failure_threshold, 3);
-        assert_eq!(loaded.services.len(), 5);
-        assert_eq!(
-            loaded.services[1].checks.as_ref().unwrap()[0].check_type,
-            ""
-        );
-
-        // Drop-in save overrides base id & creates ui- file
-        let clean = normalize_service_def(&ServiceDef {
-            id: "my-custom".to_string(),
-            name: "My Custom".to_string(),
-            group: Some("host".to_string()),
-            checks: Some(vec![AtomicCheckDef {
-                check_type: "tcp".to_string(),
-                host: Some("127.0.0.1".to_string()),
-                port: Some(6379),
-                ..Default::default()
-            }]),
-            ..Default::default()
-        })
-        .unwrap();
-        let saved = save_dropin_service(&cfg, &clean).unwrap();
-        assert_eq!(saved.source.as_deref(), Some("dropin"));
-        let reloaded = load_services_config(&cfg);
-        assert_eq!(reloaded.services.len(), 6);
-        assert_eq!(reloaded.services[5].source.as_deref(), Some("dropin"));
-
-        // Non-dropin delete returns false
-        assert!(!delete_dropin_service(&cfg, "monitor-stack").deleted);
-        // Drop-in delete removes file
-        let del = delete_dropin_service(&cfg, "my-custom");
-        assert!(del.deleted);
-        assert_eq!(load_services_config(&cfg).services.len(), 5);
-    }
-
-    #[test]
-    fn parse_tcp_target_handles_host_port_and_invalid_inputs() {
-        assert_eq!(parse_tcp_target("8080"), Some(("127.0.0.1".into(), 8080)));
-        assert_eq!(parse_tcp_target(":6379"), Some(("127.0.0.1".into(), 6379)));
-        assert_eq!(
-            parse_tcp_target(" 192.168.1.5:5432 "),
-            Some(("192.168.1.5".into(), 5432))
-        );
-        assert_eq!(parse_tcp_target(""), None);
-        assert_eq!(parse_tcp_target("0"), None);
-        assert_eq!(parse_tcp_target("127.0.0.1:0"), None);
-        assert_eq!(parse_tcp_target("host:abc"), None);
-    }
+    })
 }
