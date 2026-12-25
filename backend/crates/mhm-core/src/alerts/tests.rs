@@ -54,6 +54,49 @@ struct MockWebhookState {
     gate_enabled: AtomicBool,
     request_arrived: Notify,
     release_response: Notify,
+    bodies: std::sync::Mutex<Vec<String>>,
+}
+
+async fn read_http_body(socket: &mut tokio::net::TcpStream) -> Option<String> {
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    loop {
+        let n = socket.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&tmp[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                for line in hdr_str.lines() {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                header_end = Some(pos + 4);
+            }
+        }
+        if let Some(end) = header_end {
+            if raw.len() >= end + content_len {
+                break;
+            }
+        }
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    let body = header_end
+        .map(|end| {
+            let slice = &raw[end..(end + content_len).min(raw.len())];
+            String::from_utf8_lossy(slice).into_owned()
+        })
+        .unwrap_or_default();
+    Some(body)
 }
 
 async fn spawn_toggle_server() -> (String, Arc<MockWebhookState>, tokio::task::JoinHandle<()>) {
@@ -66,6 +109,7 @@ async fn spawn_toggle_server() -> (String, Arc<MockWebhookState>, tokio::task::J
         gate_enabled: AtomicBool::new(false),
         request_arrived: Notify::new(),
         release_response: Notify::new(),
+        bodies: std::sync::Mutex::new(Vec::new()),
     });
     let st_loop = Arc::clone(&st);
     let handle = tokio::spawn(async move {
@@ -75,11 +119,9 @@ async fn spawn_toggle_server() -> (String, Arc<MockWebhookState>, tokio::task::J
             };
             let st_req = Arc::clone(&st_loop);
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 8192];
-                let n = socket.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
+                let Some(body) = read_http_body(&mut socket).await else {
                     return;
-                }
+                };
                 if st_req.gate_enabled.load(Ordering::SeqCst) {
                     st_req.request_arrived.notify_one();
                     st_req.release_response.notified().await;
@@ -89,6 +131,7 @@ async fn spawn_toggle_server() -> (String, Arc<MockWebhookState>, tokio::task::J
                         tokio::time::sleep(Duration::from_millis(delay as u64)).await;
                     }
                 }
+                st_req.bodies.lock().unwrap().push(body);
                 st_req.hits.fetch_add(1, Ordering::SeqCst);
                 let resp = if st_req.fail.load(Ordering::SeqCst) {
                     "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\nConnection: close\r\n\r\nerr"
@@ -1058,4 +1101,144 @@ fn temp_high_default_and_v203_db_migration_are_one_time_and_respect_user_version
     let cr = custom.get_alert_rule("temp_high").unwrap().unwrap();
     assert_eq!(cr.threshold, 95.0);
     assert_eq!(cr.description, "自定义温度说明");
+}
+
+#[tokio::test]
+async fn repeated_fault_and_recovery_emit_distinct_webhook_bodies_with_unique_event_ids() {
+    let h = setup_toggle_engine(false).await;
+    let down = vec![sample_service("hub-mac", "api", "down")];
+    let up = vec![sample_service("hub-mac", "api", "up")];
+    let t0 = 20_000_000_i64;
+
+    // Cycle 1: fault -> recovery
+    h.engine
+        .evaluate_service_alerts_for_source_at("hub", &down, true, t0)
+        .await;
+    h.engine
+        .evaluate_service_alerts_for_source_at("hub", &down, true, t0 + 10_000)
+        .await;
+    h.engine
+        .evaluate_service_alerts_for_source_at("hub", &up, true, t0 + 20_000)
+        .await;
+
+    // Cycle 2: identical fault -> identical recovery
+    h.engine
+        .evaluate_service_alerts_for_source_at("hub", &down, true, t0 + 30_000)
+        .await;
+    h.engine
+        .evaluate_service_alerts_for_source_at("hub", &down, true, t0 + 40_000)
+        .await;
+    h.engine
+        .evaluate_service_alerts_for_source_at("hub", &up, true, t0 + 50_000)
+        .await;
+
+    let bodies = h.srv_st.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 4);
+    let unique_raw: std::collections::HashSet<&String> = bodies.iter().collect();
+    assert_eq!(
+        unique_raw.len(),
+        4,
+        "all four webhook bodies must be distinct"
+    );
+
+    let parsed: Vec<serde_json::Value> = bodies
+        .iter()
+        .map(|b| serde_json::from_str(b).unwrap())
+        .collect();
+    for p in &parsed {
+        let obj = p.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["event_id", "message", "title"]);
+        assert!(!obj["event_id"].as_str().unwrap().is_empty());
+    }
+    assert_eq!(parsed[0]["title"], parsed[2]["title"]);
+    assert_eq!(parsed[0]["message"], parsed[2]["message"]);
+    assert_ne!(parsed[0]["event_id"], parsed[2]["event_id"]);
+    assert_eq!(parsed[1]["title"], parsed[3]["title"]);
+    assert_eq!(parsed[1]["message"], parsed[3]["message"]);
+    assert_ne!(parsed[1]["event_id"], parsed[3]["event_id"]);
+}
+
+#[tokio::test]
+async fn retry_sends_byte_identical_webhook_body() {
+    let h = setup_toggle_engine(true).await;
+    let down = vec![sample_service("hub-mac", "api", "down")];
+    let t0 = 30_000_000_i64;
+
+    h.engine
+        .evaluate_service_alerts_for_source_at("hub", &down, true, t0)
+        .await;
+    h.engine
+        .evaluate_service_alerts_for_source_at("hub", &down, true, t0 + 10_000)
+        .await;
+    assert_eq!(h.srv_st.hits.load(Ordering::SeqCst), 1);
+
+    h.srv_st.fail.store(false, Ordering::SeqCst);
+    h.engine.process_retries_at(t0 + 10_000 + 60_000).await;
+    assert_eq!(h.srv_st.hits.load(Ordering::SeqCst), 2);
+
+    let bodies = h.srv_st.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(
+        bodies[0], bodies[1],
+        "retried webhook body must be byte-for-byte identical to the initial attempt"
+    );
+
+    let events = h.store.get_recent_alert_events(10).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].delivered, 1);
+    assert_eq!(events[0].channel_used, "custom_webhook");
+    let parsed: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    assert_eq!(
+        parsed["event_id"].as_str(),
+        Some(format!("{}-{}", events[0].ts, events[0].id).as_str())
+    );
+}
+
+#[tokio::test]
+async fn repeated_test_alerts_emit_distinct_bodies_and_record_actual_channel() {
+    let h = setup_toggle_engine(false).await;
+    let opts = DispatchNotificationOpts {
+        host_id: "hub-mac",
+        rule_id: "manual_test",
+        target: "Test",
+        severity: "info",
+        title: "Test Alert",
+        message: "same copy",
+        force_direct: false,
+    };
+
+    let r1 = h.engine.dispatch_notification(opts.clone()).await;
+    let r2 = h.engine.dispatch_notification(opts.clone()).await;
+    assert!(r1.delivered && r1.channel == "custom_webhook");
+    assert!(r2.delivered && r2.channel == "custom_webhook");
+
+    let bodies = h.srv_st.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    assert_ne!(bodies[0], bodies[1]);
+    let p1: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
+    let p2: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+    assert_eq!(p1["title"], p2["title"]);
+    assert_eq!(p1["message"], p2["message"]);
+    assert_ne!(p1["event_id"], p2["event_id"]);
+
+    let events = h.store.get_recent_alert_events(10).unwrap();
+    assert_eq!(events.len(), 2);
+    for ev in &events {
+        assert_eq!(ev.delivered, 1);
+        assert_eq!(ev.channel_used, "custom_webhook");
+    }
+
+    // Even when recording the pending event to SQLite fails, dispatch still sends the alert.
+    {
+        let conn = rusqlite::Connection::open(h.cfg.data_dir.join("monitor.db")).unwrap();
+        conn.execute("DROP TABLE alert_events", []).unwrap();
+    }
+    let r3 = h.engine.dispatch_notification(opts).await;
+    assert!(r3.delivered && r3.channel == "custom_webhook");
+    let bodies_after = h.srv_st.bodies.lock().unwrap().clone();
+    assert_eq!(bodies_after.len(), 3);
+    let p3: serde_json::Value = serde_json::from_str(&bodies_after[2]).unwrap();
+    assert!(p3["event_id"].as_str().unwrap().ends_with("-0"));
 }

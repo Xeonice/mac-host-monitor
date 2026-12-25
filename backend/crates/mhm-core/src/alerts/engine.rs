@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::alerts::channels::{
-    resolve_notification_route, send_via_route, telegram_api_base, NotificationRoute,
+    resolve_notification_route, send_via_route, telegram_api_base, AlertPayload, NotificationRoute,
 };
 use crate::alerts::state::{
     backoff_ms, AlertDecision, AlertKey, AlertObservation, AlertStateMachine, PHASE_FIRING,
@@ -166,23 +166,50 @@ impl AlertEngine {
             .await;
     }
 
-    async fn send_via_route(
+    fn record_pending_event(&self, opts: &DispatchNotificationOpts<'_>, ts_ms: i64) -> i64 {
+        let event = NewAlertEvent {
+            host_id: opts.host_id.to_string(),
+            rule_id: opts.rule_id.to_string(),
+            target: opts.target.to_string(),
+            severity: opts.severity.to_string(),
+            title: opts.title.to_string(),
+            message: opts.message.to_string(),
+            channel_used: "pending".to_string(),
+            delivered: false,
+        };
+        match self.store.insert_alert_event_at(&event, ts_ms) {
+            Ok(id) => id,
+            Err(err) => {
+                tracing::warn!("failed to pre-record alert_event: {err}");
+                0
+            }
+        }
+    }
+
+    async fn deliver_and_record(
         &self,
         route: NotificationRoute,
-        host_id: &str,
-        title: &str,
-        message: &str,
+        payload: &AlertPayload<'_>,
     ) -> DispatchResult {
         let (delivered, channel) = send_via_route(
             &self.http,
             &self.config,
             &self.telegram_api_base,
             route,
-            host_id,
-            title,
-            message,
+            payload,
         )
         .await;
+        if payload.row_id > 0 {
+            if let Err(err) =
+                self.store
+                    .update_alert_event_delivery(payload.row_id, &channel, delivered)
+            {
+                tracing::warn!(
+                    "failed to update alert_event {} delivery: {err}",
+                    payload.row_id
+                );
+            }
+        }
         DispatchResult { delivered, channel }
     }
 
@@ -191,24 +218,19 @@ impl AlertEngine {
         opts: DispatchNotificationOpts<'_>,
     ) -> DispatchResult {
         let route = resolve_notification_route(&self.config, opts.force_direct);
-        let res = self
-            .send_via_route(route, opts.host_id, opts.title, opts.message)
-            .await;
-
-        if let Err(err) = self.store.insert_alert_event(&NewAlertEvent {
-            host_id: opts.host_id.to_string(),
-            rule_id: opts.rule_id.to_string(),
-            target: opts.target.to_string(),
-            severity: opts.severity.to_string(),
-            title: opts.title.to_string(),
-            message: opts.message.to_string(),
-            channel_used: res.channel.clone(),
-            delivered: res.delivered,
-        }) {
-            tracing::warn!("failed to record alert_event: {err}");
-        }
-
-        res
+        let now_ms = Utc::now().timestamp_millis();
+        let row_id = self.record_pending_event(&opts, now_ms);
+        self.deliver_and_record(
+            route,
+            &AlertPayload {
+                row_id,
+                ts_ms: now_ms,
+                host_id: opts.host_id,
+                title: opts.title,
+                message: opts.message,
+            },
+        )
+        .await
     }
 
     /// Unified evaluation + delivery + persistence pipeline shared by service,
@@ -322,6 +344,16 @@ impl AlertEngine {
             _ => return None,
         };
 
+        let opts = DispatchNotificationOpts {
+            host_id: &obs.key.host_id,
+            rule_id: &obs.key.rule_id,
+            target: &obs.event_target,
+            severity: content.severity,
+            title: &content.title,
+            message: &content.message,
+            force_direct: obs.force_direct,
+        };
+
         // Atomically verify in-flight validity and persist pre-send state before network I/O
         // so an abrupt crash mid-send recovers via retry, while concurrent cleanup wins cleanly.
         let (event_id, pre_row) = {
@@ -329,25 +361,7 @@ impl AlertEngine {
             if !st.is_in_flight_valid(&obs.key, seq) {
                 return None;
             }
-            let event_id = match self.store.insert_alert_event_at(
-                &NewAlertEvent {
-                    host_id: obs.key.host_id.clone(),
-                    rule_id: obs.key.rule_id.clone(),
-                    target: obs.event_target.clone(),
-                    severity: content.severity.to_string(),
-                    title: content.title.clone(),
-                    message: content.message.clone(),
-                    channel_used: "pending".to_string(),
-                    delivered: false,
-                },
-                obs.now_ms,
-            ) {
-                Ok(id) => id,
-                Err(err) => {
-                    tracing::warn!("failed to pre-record alert_event: {err}");
-                    0
-                }
-            };
+            let event_id = self.record_pending_event(&opts, obs.now_ms);
             let pre_row = AlertStateRow {
                 rule_id: obs.key.rule_id.clone(),
                 host_id: obs.key.host_id.clone(),
@@ -369,14 +383,17 @@ impl AlertEngine {
         };
 
         let res = self
-            .send_via_route(route, &obs.key.host_id, &content.title, &content.message)
+            .deliver_and_record(
+                route,
+                &AlertPayload {
+                    row_id: event_id,
+                    ts_ms: obs.now_ms,
+                    host_id: opts.host_id,
+                    title: opts.title,
+                    message: opts.message,
+                },
+            )
             .await;
-
-        if event_id > 0 {
-            let _ = self
-                .store
-                .update_alert_event_delivery(event_id, &res.channel, res.delivered);
-        }
 
         if is_recover {
             if res.delivered || !has_channel {
@@ -497,11 +514,17 @@ impl AlertEngine {
         }
 
         let res = self
-            .send_via_route(route, &row.host_id, &event.title, &event.message)
+            .deliver_and_record(
+                route,
+                &AlertPayload {
+                    row_id: event.id,
+                    ts_ms: event.ts,
+                    host_id: &row.host_id,
+                    title: &event.title,
+                    message: &event.message,
+                },
+            )
             .await;
-        let _ = self
-            .store
-            .update_alert_event_delivery(row.event_id, &res.channel, res.delivered);
 
         if row.phase == PHASE_RECOVERING {
             if res.delivered {

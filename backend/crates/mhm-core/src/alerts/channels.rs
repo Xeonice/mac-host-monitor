@@ -167,6 +167,23 @@ pub(crate) fn resolve_notification_route(cfg: &AppConfig, force_direct: bool) ->
     }
 }
 
+/// Notification content passed through alert delivery channels.
+pub(super) struct AlertPayload<'a> {
+    pub(super) row_id: i64,
+    pub(super) ts_ms: i64,
+    pub(super) host_id: &'a str,
+    pub(super) title: &'a str,
+    pub(super) message: &'a str,
+}
+
+impl AlertPayload<'_> {
+    /// Combines event timestamp and row ID into a stable delivery ID so webhook receivers
+    /// that deduplicate by request body hash distinguish separate alerts while matching retries.
+    fn event_id(&self) -> String {
+        format!("{}-{}", self.ts_ms, self.row_id)
+    }
+}
+
 pub(super) fn telegram_api_base() -> String {
     env_non_empty("TELEGRAM_API_BASE")
         .map(|s| s.trim_end_matches('/').to_string())
@@ -178,16 +195,17 @@ pub(super) async fn send_via_telegram_direct(
     http: &reqwest::Client,
     cfg: &AppConfig,
     telegram_api_base: &str,
-    host_id: &str,
-    title: &str,
-    message: &str,
+    payload: &AlertPayload<'_>,
 ) -> bool {
     let Some(creds) = read_telegram_creds(cfg) else {
         return false;
     };
     let base = telegram_api_base.trim_end_matches('/');
     let url = format!("{base}/bot{}/sendMessage", creds.token);
-    let text = format!("【{host_id} 监控】{title}\n{message}");
+    let text = format!(
+        "【{} 监控】{}\n{}",
+        payload.host_id, payload.title, payload.message
+    );
     let res = http
         .post(url)
         .timeout(Duration::from_secs(8))
@@ -207,13 +225,11 @@ pub(super) async fn send_via_route(
     cfg: &AppConfig,
     telegram_api_base: &str,
     route: NotificationRoute,
-    host_id: &str,
-    title: &str,
-    message: &str,
+    payload: &AlertPayload<'_>,
 ) -> (bool, String) {
     match route {
         NotificationRoute::WebhookWithFallback { has_telegram } => {
-            let (ok, kind) = send_via_webhook(http, cfg, title, message).await;
+            let (ok, kind) = send_via_webhook(http, cfg, payload).await;
             if ok {
                 let ch = if kind == Some("hermes") {
                     "hermes_webhook"
@@ -223,16 +239,15 @@ pub(super) async fn send_via_route(
                 (true, ch.to_string())
             } else {
                 let fb_ok = if has_telegram {
-                    let fallback_msg = format!("{message}\n(Webhook 通道暂不可用，已自动降级直发)");
-                    send_via_telegram_direct(
-                        http,
-                        cfg,
-                        telegram_api_base,
-                        host_id,
-                        title,
-                        &fallback_msg,
-                    )
-                    .await
+                    let fallback_msg = format!(
+                        "{}\n(Webhook 通道暂不可用，已自动降级直发)",
+                        payload.message
+                    );
+                    let fb_payload = AlertPayload {
+                        message: &fallback_msg,
+                        ..*payload
+                    };
+                    send_via_telegram_direct(http, cfg, telegram_api_base, &fb_payload).await
                 } else {
                     false
                 };
@@ -240,20 +255,17 @@ pub(super) async fn send_via_route(
             }
         }
         NotificationRoute::TelegramDirect => {
-            let ok =
-                send_via_telegram_direct(http, cfg, telegram_api_base, host_id, title, message)
-                    .await;
+            let ok = send_via_telegram_direct(http, cfg, telegram_api_base, payload).await;
             (ok, "telegram_direct".to_string())
         }
         NotificationRoute::Unavailable => (false, "telegram_direct".to_string()),
     }
 }
 
-pub async fn send_via_webhook(
+async fn send_via_webhook(
     http: &reqwest::Client,
     cfg: &AppConfig,
-    title: &str,
-    message: &str,
+    payload: &AlertPayload<'_>,
 ) -> (bool, Option<&'static str>) {
     let Some(wh) = read_webhook_config(cfg) else {
         return (false, None);
@@ -262,7 +274,11 @@ pub async fn send_via_webhook(
         .post(&wh.url)
         .timeout(Duration::from_secs(5))
         .header("Content-Type", "application/json")
-        .json(&json!({ "title": title, "message": message }));
+        .json(&json!({
+            "event_id": payload.event_id(),
+            "title": payload.title,
+            "message": payload.message,
+        }));
     if !wh.secret.is_empty() {
         req = req.header(&wh.header_name, &wh.secret);
     }

@@ -1,5 +1,4 @@
 use anyhow::Result;
-use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 
 use super::MonitorStore;
@@ -64,8 +63,9 @@ impl MonitorStore {
         }))
     }
 
-    pub fn insert_alert_event(&self, ev: &NewAlertEvent) -> Result<i64> {
-        self.insert_alert_event_at(ev, Utc::now().timestamp_millis())
+    #[cfg(test)]
+    pub(crate) fn insert_alert_event(&self, ev: &NewAlertEvent) -> Result<i64> {
+        self.insert_alert_event_at(ev, chrono::Utc::now().timestamp_millis())
     }
 
     pub fn insert_alert_event_at(&self, ev: &NewAlertEvent, ts_ms: i64) -> Result<i64> {
