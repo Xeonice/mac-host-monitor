@@ -66,6 +66,8 @@ pub(crate) async fn stream_handler(
     Query(q): Query<OverviewQuery>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    // Shorten EventSource reconnect delay from the 3-5s browser default so restarts recover quickly.
+    let _ = tx.send(Ok(Event::default().retry(Duration::from_secs(1))));
     let host = q.host;
     let range = q.range.or_else(|| Some("1h".to_string()));
     let mut ver_rx = state.release_watcher.subscribe();

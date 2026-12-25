@@ -31,3 +31,5 @@ pub mod store;
 pub(crate) mod test_support;
 pub(crate) mod util;
 pub mod version;
+
+pub use util::shutdown_signal;

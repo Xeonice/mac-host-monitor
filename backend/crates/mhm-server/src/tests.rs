@@ -1651,3 +1651,73 @@ async fn rotate_token_error_vector_errors_and_exact_service_delete() {
     assert_eq!(r_perm.status(), 500);
     assert!(svc_file.exists());
 }
+
+#[tokio::test]
+async fn exit_ends_event_streams_on_both_listeners() {
+    use axum::body::Body;
+    use futures_util::{future, stream, StreamExt};
+    use std::convert::Infallible;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    // VictoriaLogs stand-in whose live tail never ends on its own.
+    let vl = spawn_router(Router::new().fallback(|| async {
+        let line =
+            json!({ "_time": "2025-01-01T00:00:00Z", "_msg": "tail-open", "service": "app" });
+        let first = stream::once(future::ready(Ok::<_, Infallible>(format!("{line}\n"))));
+        Body::from_stream(first.chain(stream::pending()))
+    }))
+    .await;
+    let srv = TestServer::spawn_management_with(|_, cfg| cfg.victoria_logs_url = vl).await;
+    let node = srv.pair_node("sub-mac", None).await;
+
+    let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web_addr = web.local_addr().unwrap();
+    let gateway_addr = gateway.local_addr().unwrap();
+    let (exit_tx, exit_rx) = oneshot::channel();
+    let serving = tokio::spawn(crate::serve::serve_until(
+        vec![
+            (web, build_management_router(srv.state.clone(), &[])),
+            (gateway, build_node_gateway_router(srv.state.clone())),
+        ],
+        async { exit_rx.await.unwrap() },
+        Duration::from_secs(30),
+    ));
+
+    let urls = [
+        (format!("http://{web_addr}/api/stream"), "retry: 1000"),
+        (format!("http://{web_addr}/api/logs/tail"), "tail-open"),
+        (
+            format!("http://{gateway_addr}/api/node/rpc/stream"),
+            "event: connected",
+        ),
+    ];
+    let open_streams = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut open = Vec::new();
+        for (url, marker) in urls {
+            let req = srv.client.get(&url).bearer_auth(&node.node_token);
+            let mut res = req.send().await.unwrap();
+            let mut seen = String::new();
+            while !seen.contains(marker) {
+                let chunk = res.chunk().await.unwrap();
+                seen.push_str(&String::from_utf8_lossy(&chunk.expect("ended before exit")));
+            }
+            open.push(res);
+        }
+        open
+    })
+    .await
+    .expect("every event stream must send its first event");
+
+    exit_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        serving.await.unwrap().unwrap();
+        for mut res in open_streams {
+            while res.chunk().await.expect("must end cleanly").is_some() {}
+        }
+    })
+    .await
+    .expect("open event streams must not delay the exit");
+}

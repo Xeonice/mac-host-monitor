@@ -6,6 +6,7 @@ mod proxy;
 mod response;
 mod router;
 mod routes;
+mod serve;
 mod state;
 mod stream;
 #[cfg(test)]
@@ -26,12 +27,18 @@ use mhm_core::fleet::registry::NodeRegistry;
 use mhm_core::host::collector::LocalCollector;
 use mhm_core::host::identity::migrate_legacy_local_name;
 use mhm_core::services::scheduler::ProbeScheduler;
+use mhm_core::shutdown_signal;
 use mhm_core::store::MonitorStore;
 use mhm_core::version::get_build_meta;
 
 use crate::auth::AuthState;
 use crate::router::{build_management_router, build_node_gateway_router};
+use crate::serve::serve_until;
 use crate::state::AppState;
+
+/// Maximum time to drain in-flight non-SSE HTTP requests after a shutdown signal.
+/// Must stay well below launchd's 5-second ExitTimeOut before SIGKILL.
+const SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -149,18 +156,13 @@ pub async fn run_server(cfg: AppConfig, opts: ServerOptions) -> Result<()> {
         state.config().victoria_logs_url
     );
 
-    let serve_res = if let Some((gw_addr, gw_listener)) = gw_bind {
+    let mut servers = vec![(mgmt_listener, mgmt_app)];
+    if let Some((gw_addr, gw_listener)) = gw_bind {
         let gw_app = build_node_gateway_router(state.clone());
         tracing::info!("Node gateway listening on http://{}", gw_addr);
-        tokio::select! {
-            res = axum::serve(mgmt_listener, mgmt_app).with_graceful_shutdown(shutdown_signal()) => { res }
-            res = axum::serve(gw_listener, gw_app).with_graceful_shutdown(shutdown_signal()) => { res }
-        }
-    } else {
-        axum::serve(mgmt_listener, mgmt_app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await
-    };
+        servers.push((gw_listener, gw_app));
+    }
+    let serve_res = serve_until(servers, shutdown_signal(), SERVER_SHUTDOWN_GRACE).await;
 
     state.config().remove_runtime_web_endpoint_if_owned(my_pid);
     hw_task.abort();
@@ -171,24 +173,4 @@ pub async fn run_server(cfg: AppConfig, opts: ServerOptions) -> Result<()> {
     collector.stop();
     serve_res?;
     Ok(())
-}
-
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
 }

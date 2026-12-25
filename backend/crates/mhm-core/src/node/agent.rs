@@ -17,6 +17,7 @@ use crate::node::rpc::dispatch_rpc;
 use crate::services::definitions::ServiceConfigIssue;
 use crate::services::scheduler::{LocalServiceSnapshots, ProbeScheduler};
 use crate::store::MonitorStore;
+use crate::util::shutdown_signal;
 use crate::version::get_build_meta;
 
 pub(super) fn fill_node_wire_uptime24h(snapshots: &mut [ServiceStatusSnapshot]) {
@@ -200,23 +201,7 @@ pub async fn run_node_agent(
     let sig_stop = Arc::clone(&stopped);
     let sig_notify = Arc::clone(&reconnect_notify);
     let sig_task = tokio::spawn(async move {
-        let ctrl_c = async {
-            let _ = tokio::signal::ctrl_c().await;
-        };
-        #[cfg(unix)]
-        let term = async {
-            if let Ok(mut s) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                s.recv().await;
-            }
-        };
-        #[cfg(not(unix))]
-        let term = std::future::pending::<()>();
-        tokio::select! {
-            _ = ctrl_c => {},
-            _ = term => {},
-        }
+        shutdown_signal().await;
         sig_stop.store(true, Ordering::SeqCst);
         sig_notify.notify_waiters();
     });
