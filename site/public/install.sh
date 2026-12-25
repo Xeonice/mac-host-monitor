@@ -80,17 +80,25 @@ download_prebuilt_release() {
     return 1
   fi
 
-  if curl -fsSL --max-time 15 "${base_url}/SHA256SUMS.txt" -o "$sums_path" 2>/dev/null; then
-    local expected actual
-    expected="$(awk -v f="$tarball_name" '{n=$2; sub(/^.*\//, "", n); sub(/^\*/, "", n); if (n == f) { print tolower($1); exit }}' "$sums_path")"
-    if [[ -n "$expected" ]]; then
-      actual="$(shasum -a 256 "$tarball_path" | awk '{print tolower($1)}')"
-      if [[ "$actual" != "$expected" ]]; then
-        warn "SHA256 mismatch for ${tarball_name}; falling back to source build"
-        rm -f "$tarball_path"
-        return 1
-      fi
-    fi
+  if ! curl -fsSL --max-time 15 "${base_url}/SHA256SUMS.txt" -o "$sums_path" 2>/dev/null; then
+    warn "SHA256SUMS.txt unavailable for ${tag}; falling back to source build"
+    rm -f "$tarball_path"
+    return 1
+  fi
+
+  local expected actual
+  expected="$(awk -v f="$tarball_name" '{n=$2; sub(/^.*\//, "", n); sub(/^\*/, "", n); if (n == f) { print tolower($1); exit }}' "$sums_path")"
+  if [[ -z "$expected" ]]; then
+    warn "No SHA256 entry for ${tarball_name} in SHA256SUMS.txt; falling back to source build"
+    rm -f "$tarball_path"
+    return 1
+  fi
+
+  actual="$(shasum -a 256 "$tarball_path" | awk '{print tolower($1)}')"
+  if [[ "$actual" != "$expected" ]]; then
+    warn "SHA256 mismatch for ${tarball_name}; falling back to source build"
+    rm -f "$tarball_path"
+    return 1
   fi
 
   printf '%s' "$tarball_path"
@@ -371,10 +379,25 @@ main() {
     ./scripts/manage.sh install </dev/null
   )
 
+  local mhm_cli=""
+  mhm_cli="$(command -v mhm 2>/dev/null || echo "$HOME/.local/bin/mhm")"
+  local EFF_WEB_URL="" EFF_NODE_GATEWAY_HOST="" EFF_NODE_GATEWAY_PORT=""
+  if [[ -x "$mhm_cli" ]] && "$mhm_cli" deploy settings --help >/dev/null 2>&1; then
+    local settings_out=""
+    if settings_out="$("$mhm_cli" deploy settings 2>/dev/null)" && [[ -n "$settings_out" ]]; then
+      eval "$settings_out"
+    fi
+  fi
+  if [[ -z "$EFF_WEB_URL" ]]; then
+    EFF_WEB_URL="http://127.0.0.1:${PORT:-${WEB_PORT:-8095}}"
+  fi
+  EFF_NODE_GATEWAY_HOST="${EFF_NODE_GATEWAY_HOST:-${NODE_GATEWAY_HOST:-0.0.0.0}}"
+  EFF_NODE_GATEWAY_PORT="${EFF_NODE_GATEWAY_PORT:-${NODE_GATEWAY_PORT:-8096}}"
+
   log "Installation complete!"
   printf '\n'
-  printf '  Dashboard:    http://127.0.0.1:8095\n'
-  printf '  Node Gateway: http://0.0.0.0:8096 (Tailnet/LAN sub-node pairing & telemetry)\n'
+  printf '  Dashboard:    %s\n' "$EFF_WEB_URL"
+  printf '  Node Gateway: http://%s:%s (Tailnet/LAN sub-node pairing & telemetry)\n' "$EFF_NODE_GATEWAY_HOST" "$EFF_NODE_GATEWAY_PORT"
   printf '  CLI tool:     %s\n' "$(command -v mhm || echo "$HOME/.local/bin/mhm")"
   printf '  Next step:    mhm discover --json   (scan local services to monitor)\n'
   printf '                mhm doctor --json     (verify installation health)\n'

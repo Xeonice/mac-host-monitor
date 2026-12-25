@@ -1,0 +1,88 @@
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  color-scheme: light;
+  --w-sidebar: #ececef;
+  --w-canvas: #f5f5f7;
+  --w-card: #ffffff;
+  --w-card-sub: #f6f6f8;
+  --w-hover: rgba(0, 0, 0, 0.042);
+  --w-active-nav: rgba(0, 0, 0, 0.075);
+  --w-border: rgba(0, 0, 0, 0.075);
+  --w-border-strong: rgba(0, 0, 0, 0.12);
+  --w-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 16px rgba(0, 0, 0, 0.025);
+  --w-card-inset: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --w-text: #1d1d1f;
+  --w-text-2: #6e6e73;
+  --w-text-3: #86868b;
+  --w-blue: #007aff;
+  --w-blue-soft: rgba(0, 122, 255, 0.11);
+  --w-green: #248a3d;
+  --w-green-bar: #34c759;
+  --w-green-soft: rgba(52, 199, 89, 0.14);
+  --w-orange: #c97a16;
+  --w-orange-bar: #ff9500;
+  --w-orange-soft: rgba(255, 149, 0, 0.13);
+  --w-red: #d70015;
+  --w-red-bar: #ff3b30;
+  --w-red-soft: rgba(255, 59, 48, 0.12);
+  --w-graphite: #48484a;
+  --w-slate: #636366;
+  --w-track: rgba(0, 0, 0, 0.065);
+  --w-grid: rgba(0, 0, 0, 0.055);
+  --w-seg-bg: rgba(0, 0, 0, 0.055);
+  --w-seg-active: #ffffff;
+  --w-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.09), 0 0 0 0.5px rgba(0, 0, 0, 0.04);
+  --w-mono: "SF Mono", ui-monospace, Menlo, Monaco, monospace;
+}
+
+html.dark {
+  color-scheme: dark;
+  --w-sidebar: #202022;
+  --w-canvas: #161618;
+  --w-card: #222225;
+  --w-card-sub: #2a2a2e;
+  --w-hover: rgba(255, 255, 255, 0.055);
+  --w-active-nav: rgba(255, 255, 255, 0.10);
+  --w-border: rgba(255, 255, 255, 0.075);
+  --w-border-strong: rgba(255, 255, 255, 0.13);
+  --w-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 6px 20px rgba(0, 0, 0, 0.22);
+  --w-card-inset: inset 0 0.5px 0 rgba(255, 255, 255, 0.11);
+  --w-text: #f5f5f7;
+  --w-text-2: #a1a1a6;
+  --w-text-3: #6e6e73;
+  --w-blue: #0a84ff;
+  --w-blue-soft: rgba(10, 132, 255, 0.16);
+  --w-green: #30d158;
+  --w-green-bar: #30d158;
+  --w-green-soft: rgba(48, 209, 88, 0.15);
+  --w-orange: #ff9f0a;
+  --w-orange-bar: #ff9f0a;
+  --w-orange-soft: rgba(255, 159, 10, 0.16);
+  --w-red: #ff453a;
+  --w-red-bar: #ff453a;
+  --w-red-soft: rgba(255, 69, 58, 0.16);
+  --w-graphite: #c7c7cc;
+  --w-slate: #8e8e93;
+  --w-track: rgba(255, 255, 255, 0.085);
+  --w-grid: rgba(255, 255, 255, 0.065);
+  --w-seg-bg: rgba(255, 255, 255, 0.07);
+  --w-seg-active: #36363a;
+  --w-seg-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
+}
+
+html, body, #root {
+  height: 100%;
+  overflow: hidden;
+  background: var(--w-canvas);
+  color: var(--w-text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.tnum { font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--w-mono); font-variant-numeric: tabular-nums; }
+

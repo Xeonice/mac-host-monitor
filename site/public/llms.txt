@@ -13,16 +13,16 @@
 ## Core Commands (Local Deterministic CLI — All Support `--json`)
 
 - `mhm nodes --json` — List Hub, paired Mac sub-nodes (chip/RAM/status/version/RPC), and optional Beszel hosts.
-- `mhm join --hub <URL> --token <CODE>` / `mhm leave` — Pair this Mac cleanly as a zero-open-port Sub-Node or unpair cleanly.
-- `mhm doctor --json` — Verify Homebrew binaries, LaunchAgents, Node Gateway (:8096), paired nodes, optional Beszel, Docker socket, and endpoints.
-- `mhm triage [--host <h>] [--service <id>] [--since 1h] --json` — One-shot incident diagnosis combining hardware metrics, top workloads, service incidents, ERROR logs, and recent alerts.
-- `mhm metrics [--host <h>] [--range 1h|24h|7d|30d] --json` — Inspect CPU, unified memory pressure, GPU, power, thermal sensors, disk, and network trends.
-- `mhm top [--host <h>] [--kind containers|processes|all] [--sort cpu|memory] --json` — List highest CPU/memory containers and host processes.
-- `mhm status [--host <h|all>] [--range 1h|24h|7d|30d] [--incidents-only] --json` — Live service probes plus multi-range SLA uptime and failure root causes.
-- `mhm discover --unmonitored-only --json` — Scan listening TCP ports, Docker/K8s containers, and user LaunchAgents.
-- `mhm service add --name "<Name>" --http "<URL>" --assert "status=ok" --test --json` — Verify probe live before writing `~/.config/macmini-monitor/services.d/`.
-- `mhm log-source add --service "<svc>" --path "~/logs/<svc>/*.log" --json` — Register Vector drop-in log source with `vector validate` & hot reload (forwards to Hub on paired sub-nodes).
-- `mhm logs [--host <h>] --service "<svc>" --level error --since 1h --json` — Query local VictoriaLogs for fault diagnosis.
-- `mhm alerts list | rule-set <id> | test [--direct]` — Inspect alert channels/rules/events, tune thresholds, and test delivery.
-- `mhm version --json` / `mhm update [--check] [--version vX.Y.Z] --json` — Check or atomically upgrade to official GitHub Releases (prebuilt SHA256-verified dist + automatic recovery on health failure).
-- `mhm mcp` — Local `stdio` MCP server (20 tools + 3 Prompts + 4 Resources; read-only fleet inspection across Hub & paired nodes); optional remote Streamable HTTP `POST /mcp` via `~/.config/macmini-monitor/mcp.env`.
+- `mhm join --hub <URL> --token <CODE>` / `mhm leave` — Pair this Mac cleanly as a zero-open-port Sub-Node or unpair cleanly (pure sub-node stops and removes `local.monitor.vector` when using managed config while preserving user-authored `vector.yaml`; machines with a stopped local Hub can run `./scripts/manage.sh start` to resume local services).
+- `mhm doctor [--host <h>] --json` — Verify Homebrew binaries, LaunchAgents, service `configIssues`, Node Gateway (:8096), paired nodes, optional Beszel, Docker socket, and endpoints.
+- `mhm triage [--host <h>] [--service <id>] [--since 1h] --json` — One-shot incident diagnosis combining hardware metrics, top workloads, service incidents, ERROR logs (`count: null` on log query error), and recent alerts; reports nominal only when no issues and no unavailable data sources exist.
+- `mhm metrics [--host <h>] [--range 1h|24h|7d|30d] --json` — Inspect CPU, unified memory pressure, GPU, power, CPU/GPU avg temperatures & fan RPM, disk, and network trends (unavailable metrics and unknown `cores` are `null`, never `0`).
+- `mhm top [--host <h>] [--kind containers|processes|all] [--sort cpu|memory] --json` — List highest CPU/memory containers (`cpuPct`/`memoryMb` are `null` when unknown) and host processes, plus `offlineHosts` (`[{name, lastSeenAt}]`) when showing pre-offline sub-node data.
+- `mhm status [--host <h|all>] [--range 1h|24h|7d|30d] [--incidents-only] --json` — Live service probes, `offlineHosts`, `configIssues`, plus multi-range SLA uptime (`null` when no checks exist in range) and failure root causes (exits `1` if any service is down, `offlineHosts` is non-empty, or `configIssues` is non-empty).
+- `mhm discover [--host <h>] --unmonitored-only --json` — Scan listening TCP ports, Docker/K8s containers, and user LaunchAgents.
+- `mhm service list [--host <h>] --json` / `mhm service add --name "<Name>" --http "<URL>" --assert "status=ok" --test --json` — List definitions or verify a probe live before writing `~/.config/macmini-monitor/services.d/`.
+- `mhm log-source list [--host <h>] --json` / `mhm log-source add --service "<svc>" --path "~/logs/<svc>/*.log" --json` — List or register Vector drop-in log sources with `vector validate` & hot reload (forwards to Hub on paired sub-nodes).
+- `mhm logs [--host <h>] --service "<svc>" --level error --since 1h --json` — Query local VictoriaLogs for fault diagnosis (`mhm log-services [--host <h>]` lists indexed services).
+- `mhm alerts list | rule-set <id> | test [--direct]` — Inspect alert channels/rules/events (supports `enabled`/`threshold`/`duration_mins`, `temp_high` default 85°C = max(CPU avg, GPU avg), automatic delivery retry), tune thresholds, and test delivery.
+- `mhm version --json` / `mhm update [--check] [--host <h>] [--version vX.Y.Z] --json` — Check or atomically upgrade to official GitHub Releases (mandatory `SHA256SUMS.txt` verification + automatic recovery on health failure).
+- `mhm mcp` — Local `stdio` MCP server (20 tools + 3 Prompts + 4 Resources; read-only fleet inspection across Hub & paired nodes; unknown `host` returns an explicit error); optional remote Streamable HTTP `POST /mcp` via `~/.config/macmini-monitor/mcp.env`. Port/host/CORS settings live in `~/.config/macmini-monitor/monitor.env` (apply via `./scripts/manage.sh restart`).

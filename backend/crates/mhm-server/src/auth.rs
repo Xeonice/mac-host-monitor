@@ -2,19 +2,18 @@ use axum::{
     extract::{Request, State},
     http::{header, HeaderValue, StatusCode},
     middleware::Next,
-    response::{IntoResponse, Response},
-    Json,
+    response::Response,
 };
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 use mhm_core::config::AccessConfig;
 
-use crate::AppState;
+use crate::response::json_error;
+use crate::state::AppState;
 
 #[derive(Debug, Clone, Deserialize)]
 struct JwksDoc {
@@ -198,7 +197,7 @@ pub async fn cf_access_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let cfg = state.config.load_access_config();
+    let cfg = state.config().load_access_config();
     if !cfg.enabled {
         return next.run(req).await;
     }
@@ -213,11 +212,10 @@ pub async fn cf_access_middleware(
 
     if path.starts_with("/api/internal/") {
         if via_cf {
-            return (
+            return json_error(
                 StatusCode::FORBIDDEN,
-                Json(json!({ "error": "Forbidden: internal loopback endpoint" })),
-            )
-                .into_response();
+                "Forbidden: internal loopback endpoint",
+            );
         }
         return next.run(req).await;
     }
@@ -227,7 +225,7 @@ pub async fn cf_access_middleware(
     }
 
     if path == "/mcp" {
-        let mcp_cfg = state.config.load_mcp_http_config();
+        let mcp_cfg = state.config().load_mcp_http_config();
         if mcp_cfg.enabled && !mcp_cfg.require_cf_access {
             return next.run(req).await;
         }
@@ -247,14 +245,13 @@ pub async fn cf_access_middleware(
         });
 
     let Some(token) = token else {
-        return (
+        return json_error(
             StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Unauthorized: Cloudflare Access authentication required" })),
-        )
-            .into_response();
+            "Unauthorized: Cloudflare Access authentication required",
+        );
     };
 
-    match state.auth.verify_jwt(&state.http, &token, &cfg).await {
+    match state.auth.verify_jwt(state.http(), &token, &cfg).await {
         Ok(email) => {
             let mut resp = next.run(req).await;
             if let Some(em) = email {
@@ -264,15 +261,12 @@ pub async fn cf_access_middleware(
             }
             resp
         }
-        Err(VerifyError::Forbidden(reason)) => (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": format!("Forbidden: {reason}") })),
-        )
-            .into_response(),
-        Err(VerifyError::Unavailable) => (
+        Err(VerifyError::Forbidden(reason)) => {
+            json_error(StatusCode::FORBIDDEN, format!("Forbidden: {reason}"))
+        }
+        Err(VerifyError::Unavailable) => json_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "Authentication verification temporarily unavailable" })),
-        )
-            .into_response(),
+            "Authentication verification temporarily unavailable",
+        ),
     }
 }

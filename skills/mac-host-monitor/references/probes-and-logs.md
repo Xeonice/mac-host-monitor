@@ -2,7 +2,7 @@
 
 ## 1. Seven Composable Check Types (`services.d/*.yaml` & `upsert_service`)
 
-Multiple atomic checks can be combined inside a single service (`type: composite`). Any failing `critical` check marks the service `down`; any failing `warn` check marks it `warn`.
+Multiple atomic checks can be combined inside a single service (`type: composite`). Any failing `critical` check marks the service `down`; any failing `warn` check marks it `warn`. Invalid YAML syntax, invalid check fields, or duplicate IDs are reported in `configIssues` (visible in Web UI, `mhm status`, `mhm service list`, and `mhm doctor`) while preserving the last valid configuration. Omitting `--id` auto-allocates a collision-free deterministic ID (scoped by resolved host + name) so Chinese names and similar names never overwrite each other.
 
 ### HTTP / JSON Assertion
 ```yaml

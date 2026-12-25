@@ -4,21 +4,14 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 UID_NUM="$(id -u)"
 
+# shellcheck source=scripts/stage-bundle.sh
+source "$REPO_DIR/scripts/stage-bundle.sh"
+
 CONFIG_DIR="${MONITOR_CONFIG_DIR:-$HOME/.config/macmini-monitor}"
 DATA_ROOT="${MONITOR_DATA_DIR:-$HOME/.local/share/macmini-monitor}"
 APP_RUNTIME_DIR="$DATA_ROOT/app"
 LOG_DIR="$HOME/Library/Logs/macmini-monitor"
 LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
-
-# 底层组件默认仅绑定本机回环；对外统一经监控主进程 (:8095) + Cloudflare Tunnel / Tailscale 暴露
-BESZEL_HTTP="${BESZEL_HTTP:-127.0.0.1:8090}"
-VICTORIALOGS_HTTP="${VICTORIALOGS_HTTP:-127.0.0.1:9428}"
-VICTORIALOGS_RETENTION="${VICTORIALOGS_RETENTION:-14d}"
-VICTORIALOGS_MAX_DISK="${VICTORIALOGS_MAX_DISK:-10GiB}"
-WEB_HOST="${WEB_HOST:-127.0.0.1}"
-WEB_PORT="${WEB_PORT:-8095}"
-NODE_GATEWAY_HOST="${NODE_GATEWAY_HOST:-0.0.0.0}"
-NODE_GATEWAY_PORT="${NODE_GATEWAY_PORT:-8096}"
 
 CORE_LABELS=(
   "local.monitor.victorialogs"
@@ -40,6 +33,8 @@ LABELS=(
 )
 NODE_AGENT_LABEL="local.monitor.node"
 CLOUDFLARED_LABEL="local.monitor.cloudflared"
+# 一次性更新任务的 plist 在数据目录而非 LaunchAgents，跑完后 launchd 仍保留登记，仅在卸载时单独清理
+UPDATER_LABEL="local.monitor.updater"
 
 # ==================== 跨架构 Mac 动态二进制与环境探测 ====================
 
@@ -63,20 +58,6 @@ resolve_bin() {
   return 1
 }
 
-detect_local_host_name() {
-  local configured=""
-  if [[ -f "$CONFIG_DIR/monitor.env" ]]; then
-    configured="$(grep -E '^LOCAL_HOST_NAME=' "$CONFIG_DIR/monitor.env" | head -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" | xargs || true)"
-  fi
-  if [[ -n "${LOCAL_HOST_NAME:-}" ]]; then
-    echo "$LOCAL_HOST_NAME"
-  elif [[ -n "$configured" ]]; then
-    echo "$configured"
-  else
-    scutil --get LocalHostName 2>/dev/null || hostname -s 2>/dev/null || echo "local-mac"
-  fi
-}
-
 detect_docker_socket() {
   for s in \
     "$HOME/.colima/default/docker.sock" \
@@ -90,6 +71,76 @@ detect_docker_socket() {
   done
   return 1
 }
+
+resolve_installed_mhm() {
+  if [[ -x "$APP_RUNTIME_DIR/bin/mhm" ]]; then
+    echo "$APP_RUNTIME_DIR/bin/mhm"
+    return 0
+  fi
+  local found=""
+  found="$(resolve_bin mhm || true)"
+  if [[ -n "$found" && -x "$found" ]]; then
+    echo "$found"
+    return 0
+  fi
+  if [[ -x "$HOME/.local/bin/mhm" ]]; then
+    echo "$HOME/.local/bin/mhm"
+    return 0
+  fi
+  return 1
+}
+
+require_deploy_mhm() {
+  local mhm_bin="${1:-}"
+  if [[ -z "$mhm_bin" ]]; then
+    mhm_bin="$(resolve_installed_mhm || true)"
+  fi
+  if [[ -z "$mhm_bin" || ! -x "$mhm_bin" ]]; then
+    echo "未找到已安装的 mhm，请先执行 ./scripts/manage.sh install" >&2
+    exit 1
+  fi
+  if ! "$mhm_bin" deploy --help >/dev/null 2>&1; then
+    echo "当前已安装的 mhm 版本过旧，不支持部署子命令；请先执行 ./scripts/manage.sh install" >&2
+    exit 1
+  fi
+  echo "$mhm_bin"
+}
+
+query_local_host_name() {
+  local mhm_bin
+  mhm_bin="$(require_deploy_mhm)"
+  MONITOR_CONFIG_DIR="$CONFIG_DIR" MONITOR_DATA_DIR="$DATA_ROOT" \
+    "$mhm_bin" deploy host-name
+}
+
+refresh_effective_config() {
+  local mhm_bin="${1:-}"
+  if [[ -z "$mhm_bin" ]]; then
+    mhm_bin="$(resolve_installed_mhm || true)"
+  fi
+  if [[ -n "$mhm_bin" && -x "$mhm_bin" ]] && "$mhm_bin" deploy settings --help >/dev/null 2>&1; then
+    local settings_out=""
+    if settings_out="$(MONITOR_CONFIG_DIR="$CONFIG_DIR" MONITOR_DATA_DIR="$DATA_ROOT" "$mhm_bin" deploy settings 2>/dev/null)" && [[ -n "$settings_out" ]]; then
+      eval "$settings_out"
+      return 0
+    fi
+  fi
+  # 无 mhm 或旧版 mhm 时仅回退 环境变量 -> 默认值（不自行解析 monitor.env，不认通用 HOST）
+  EFF_WEB_HOST="${WEB_HOST:-127.0.0.1}"
+  EFF_WEB_PORT="${PORT:-${WEB_PORT:-8095}}"
+  EFF_WEB_URL="http://127.0.0.1:${EFF_WEB_PORT}"
+  EFF_NODE_GATEWAY_HOST="${NODE_GATEWAY_HOST:-0.0.0.0}"
+  EFF_NODE_GATEWAY_PORT="${NODE_GATEWAY_PORT:-8096}"
+  EFF_NODE_GATEWAY_ENABLED="${NODE_GATEWAY_ENABLED:-true}"
+  EFF_GATEWAY_URL="http://127.0.0.1:${EFF_NODE_GATEWAY_PORT}"
+  EFF_VICTORIALOGS_HTTP="${VICTORIALOGS_HTTP:-127.0.0.1:9428}"
+  EFF_VICTORIALOGS_URL="${VICTORIALOGS_URL:-http://${EFF_VICTORIALOGS_HTTP}}"
+  EFF_VICTORIALOGS_URL="${EFF_VICTORIALOGS_URL%/}"
+  EFF_BESZEL_HTTP="${BESZEL_HTTP:-127.0.0.1:8090}"
+  EFF_BESZEL_URL="http://${EFF_BESZEL_HTTP}"
+}
+
+refresh_effective_config
 
 BESZEL_BIN="$(resolve_bin beszel || true)"
 BESZEL_AGENT_BIN="$(resolve_bin beszel-agent || true)"
@@ -143,259 +194,50 @@ ensure_dirs() {
 }
 
 write_plists() {
-  local explicit_host=""
-  if [[ -f "$CONFIG_DIR/monitor.env" ]]; then
-    explicit_host="$(grep -E '^LOCAL_HOST_NAME=' "$CONFIG_DIR/monitor.env" | head -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'" | xargs || true)"
-  fi
-  explicit_host="${LOCAL_HOST_NAME:-$explicit_host}"
-
+  local mhm_bin="${1:-}"
+  mhm_bin="$(require_deploy_mhm "$mhm_bin")"
+  local args=(
+    deploy write-plists hub
+    --victorialogs-bin "${VICTORIALOGS_BIN:-victoria-logs}"
+    --vector-bin "${VECTOR_BIN:-vector}"
+    --search-path "$SEARCH_PATH"
+  )
   if has_beszel; then
-    cat > "$LAUNCH_AGENTS_DIR/local.monitor.beszel-hub.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>local.monitor.beszel-hub</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${BESZEL_BIN}</string>
-    <string>serve</string>
-    <string>--http=${BESZEL_HTTP}</string>
-    <string>--dir=${DATA_ROOT}/beszel</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/beszel-hub.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/beszel-hub.log</string>
-</dict>
-</plist>
-EOF
+    args+=(--beszel-bin "$BESZEL_BIN")
   fi
-
-  cat > "$LAUNCH_AGENTS_DIR/local.monitor.victorialogs.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>local.monitor.victorialogs</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${VICTORIALOGS_BIN}</string>
-    <string>-httpListenAddr=${VICTORIALOGS_HTTP}</string>
-    <string>-storageDataPath=${DATA_ROOT}/victorialogs</string>
-    <string>-retentionPeriod=${VICTORIALOGS_RETENTION}</string>
-    <string>-retention.maxDiskSpaceUsageBytes=${VICTORIALOGS_MAX_DISK}</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/victorialogs.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/victorialogs.err.log</string>
-</dict>
-</plist>
-EOF
-
-  if has_beszel; then
-    cat > "$LAUNCH_AGENTS_DIR/local.monitor.beszel-agent.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>local.monitor.beszel-agent</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${CONFIG_DIR}/run-beszel-agent.sh</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/beszel-agent.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/beszel-agent.log</string>
-</dict>
-</plist>
-EOF
-  fi
-
-  cat > "$LAUNCH_AGENTS_DIR/local.monitor.vector.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>local.monitor.vector</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${VECTOR_BIN}</string>
-    <string>--config-yaml</string>
-    <string>${CONFIG_DIR}/vector.yaml</string>
-    <string>--config-dir</string>
-    <string>${CONFIG_DIR}/vector.d</string>
-    <string>--watch-config</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/vector.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/vector.err.log</string>
-</dict>
-</plist>
-EOF
-
-  local extra_host_xml=""
-  if [[ -n "$explicit_host" ]]; then
-    extra_host_xml="    <key>LOCAL_HOST_NAME</key>
-    <string>${explicit_host}</string>"
-  fi
-
-  cat > "$LAUNCH_AGENTS_DIR/local.monitor.web.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>local.monitor.web</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${APP_RUNTIME_DIR}/bin/mhm</string>
-    <string>serve</string>
-  </array>
-  <key>WorkingDirectory</key>
-  <string>${APP_RUNTIME_DIR}</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>HOST</key>
-    <string>${WEB_HOST}</string>
-    <key>PORT</key>
-    <string>${WEB_PORT}</string>
-    <key>NODE_GATEWAY_HOST</key>
-    <string>${NODE_GATEWAY_HOST}</string>
-    <key>NODE_GATEWAY_PORT</key>
-    <string>${NODE_GATEWAY_PORT}</string>
-    <key>WEB_DIR</key>
-    <string>${APP_RUNTIME_DIR}/web</string>
-    <key>MONITOR_CONFIG_DIR</key>
-    <string>${CONFIG_DIR}</string>
-    <key>MONITOR_DATA_DIR</key>
-    <string>${DATA_ROOT}</string>
-    <key>SERVICES_CONFIG</key>
-    <string>${CONFIG_DIR}/services.yaml</string>
-    <key>BESZEL_DB_PATH</key>
-    <string>${DATA_ROOT}/beszel/data.db</string>
-${extra_host_xml}
-    <key>PATH</key>
-    <string>${SEARCH_PATH}</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/web.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/web.log</string>
-</dict>
-</plist>
-EOF
-
-  cat > "$LAUNCH_AGENTS_DIR/local.monitor.watchdog.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>local.monitor.watchdog</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${CONFIG_DIR}/watchdog-self.sh</string>
-  </array>
-  <key>StartInterval</key>
-  <integer>120</integer>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/watchdog.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/watchdog.log</string>
-</dict>
-</plist>
-EOF
-
-  cat > "$LAUNCH_AGENTS_DIR/${CLOUDFLARED_LABEL}.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>${CLOUDFLARED_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${CONFIG_DIR}/run-cloudflared.sh</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/cloudflared.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/cloudflared.log</string>
-</dict>
-</plist>
-EOF
+  MONITOR_CONFIG_DIR="$CONFIG_DIR" MONITOR_DATA_DIR="$DATA_ROOT" \
+    "$mhm_bin" "${args[@]}"
 }
 
-render_initial_vector_config() {
-  local src="$1"
-  local dst="$2"
-  local docker_sock="${3:-}"
-  local local_host_name="${4:-$(detect_local_host_name)}"
-  python3 - "$src" "$dst" "$HOME" "$docker_sock" "$local_host_name" <<'PY'
-import sys, re
+sync_hub_runtime_files() {
+  local strict="${1:-false}"
+  if has_beszel; then
+    cp "$REPO_DIR/scripts/run-beszel-agent.sh" "$CONFIG_DIR/run-beszel-agent.sh" || return 1
+    chmod 700 "$CONFIG_DIR/run-beszel-agent.sh" || return 1
+  fi
+  cp "$REPO_DIR/scripts/watchdog-self.sh" "$CONFIG_DIR/watchdog-self.sh" || return 1
+  cp "$REPO_DIR/scripts/run-cloudflared.sh" "$CONFIG_DIR/run-cloudflared.sh" || return 1
+  chmod 700 "$CONFIG_DIR/watchdog-self.sh" "$CONFIG_DIR/run-cloudflared.sh" || return 1
 
-src, dst, home, sock, host_name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-with open(src, "r", encoding="utf-8") as f:
-    text = f.read()
+  local mhm_bin=""
+  mhm_bin="$(resolve_installed_mhm || true)"
+  if [[ -z "$mhm_bin" || ! -x "$mhm_bin" ]] || ! "$mhm_bin" deploy --help >/dev/null 2>&1; then
+    if [[ "$strict" == "true" ]]; then
+      require_deploy_mhm "$mhm_bin" >/dev/null || return 1
+    else
+      echo "[WARN] 当前已安装的 mhm 缺失或版本过旧（不支持 deploy 子命令），跳过重生成 plist，照旧加载现有配置。" >&2
+      refresh_effective_config
+      return 0
+    fi
+  fi
 
-text = text.replace("${HOME}", home).replace("${LOCAL_HOST_NAME}", host_name)
-if sock:
-    text = text.replace("${DOCKER_HOST}", f"unix://{sock}")
-else:
-    # 无本机 Docker/Colima/OrbStack 时自动裁剪容器采集源，确保纯宿主机日志校验通过
-    text = re.sub(r'  # 1\. 容器日志.*?  # 2\. 宿主机', '  # 1. 宿主机', text, flags=re.S)
-    text = re.sub(r'  filter_docker:.*?  normalize_host:', '  normalize_host:', text, flags=re.S)
-    text = text.replace('      - normalize_docker\n', '')
+  write_plists "$mhm_bin" || return 1
+  refresh_effective_config "$mhm_bin"
 
-with open(dst, "w", encoding="utf-8") as f:
-    f.write(text)
-PY
+  if "$mhm_bin" deploy sync-vector-sinks --help >/dev/null 2>&1; then
+    MONITOR_CONFIG_DIR="$CONFIG_DIR" MONITOR_DATA_DIR="$DATA_ROOT" \
+      "$mhm_bin" deploy sync-vector-sinks --no-reload || return 1
+  fi
 }
 
 render_initial_agent_env() {
@@ -484,12 +326,12 @@ PY
   return 0
 }
 
-# 全新 Mac 首次部署时，自动为本机 Beszel 创建管理员用户并注册初始本机节点，免去手动访问 :8090 点配
+# 全新 Mac 首次部署时，自动为本机 Beszel 创建管理员用户并注册初始本机节点，免去手动访问 Beszel 后台点配
 bootstrap_beszel_local_host() {
   local db_path="$DATA_ROOT/beszel/data.db"
 
   for _ in $(seq 1 25); do
-    curl -fsS "http://${BESZEL_HTTP}/api/health" >/dev/null 2>&1 && break
+    curl -fsS "${EFF_BESZEL_URL}/api/health" >/dev/null 2>&1 && break
     sleep 0.4
   done
   [[ ! -f "$db_path" ]] && return 0
@@ -510,7 +352,7 @@ PY
   fi
 
   local host_name
-  host_name="$(detect_local_host_name)"
+  host_name="$(query_local_host_name)"
   local admin_env="$CONFIG_DIR/beszel-admin.env"
   local admin_email="admin@localhost.local"
   local admin_pass=""
@@ -528,7 +370,7 @@ PY
 
   "$BESZEL_BIN" superuser upsert "$admin_email" "$admin_pass" --dir="$DATA_ROOT/beszel" >/dev/null 2>&1 || true
 
-  python3 - "http://${BESZEL_HTTP}" "$admin_email" "$admin_pass" "$host_name" <<'PY'
+  python3 - "${EFF_BESZEL_URL}" "$admin_email" "$admin_pass" "$host_name" <<'PY'
 import json, sys, urllib.error, urllib.request
 
 base, email, pw, host_name = sys.argv[1:5]
@@ -591,29 +433,37 @@ except urllib.error.HTTPError as e:
         detail = e.read().decode("utf-8", "replace").strip()
     except Exception:
         pass
-    print(f"[WARN] Beszel 自动注册失败（可手动访问 http://127.0.0.1:8090 添加）：HTTP {e.code} {detail}")
+    print(f"[WARN] Beszel 自动注册失败（可手动访问 {base} 添加）：HTTP {e.code} {detail}")
 except Exception as e:
-    print(f"[WARN] Beszel 自动注册跳过（可手动访问 http://127.0.0.1:8090 添加）：{e}")
+    print(f"[WARN] Beszel 自动注册跳过（可手动访问 {base} 添加）：{e}")
 PY
 }
 
-build_and_stage_app() {
-  local next_dir="$DATA_ROOT/app.next"
-  local prev_dir="$DATA_ROOT/app.prev"
-  local prev_old="$DATA_ROOT/app.prev.old"
-  local pkg_ver commit_sha built_at build_src build_tag
+PREPARED_BUNDLE_TMP=""
+PREPARED_BUNDLE_DIR=""
+STAGED_MHM_BIN=""
 
-  rm -rf "$next_dir" "$prev_old"
-  mkdir -p "$next_dir/bin"
+cleanup_prepared_bundle() {
+  if [[ -n "${PREPARED_BUNDLE_TMP:-}" && -d "$PREPARED_BUNDLE_TMP" ]]; then
+    rm -rf "$PREPARED_BUNDLE_TMP"
+  fi
+  PREPARED_BUNDLE_TMP=""
+  PREPARED_BUNDLE_DIR=""
+  STAGED_MHM_BIN=""
+}
+
+trap 'cleanup_prepared_bundle' EXIT
+
+prepare_bundle_dir() {
+  cleanup_prepared_bundle
+  PREPARED_BUNDLE_TMP="$(mktemp -d)"
 
   if [[ -n "${MHM_PREBUILT_TARBALL:-}" && -f "${MHM_PREBUILT_TARBALL}" ]]; then
     echo ">>> 使用官方预构建 Rust Release 产物（免本地编译，零 Node 运行时）..."
-    local extract_tmp
-    extract_tmp="$(mktemp -d)"
-    tar -xzf "$MHM_PREBUILT_TARBALL" -C "$extract_tmp"
+    tar -xzf "$MHM_PREBUILT_TARBALL" -C "$PREPARED_BUNDLE_TMP"
     local pkg_root
-    pkg_root="$(find "$extract_tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-    [[ -z "$pkg_root" ]] && pkg_root="$extract_tmp"
+    pkg_root="$(find "$PREPARED_BUNDLE_TMP" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    [[ -z "$pkg_root" ]] && pkg_root="$PREPARED_BUNDLE_TMP"
 
     local bin_src=""
     if [[ -f "$pkg_root/bin/mhm" ]]; then
@@ -623,37 +473,13 @@ build_and_stage_app() {
     fi
 
     if [[ -z "$bin_src" || ! -f "$pkg_root/web/index.html" ]]; then
-      rm -rf "$extract_tmp"
       echo "预构建包缺少必要运行文件（bin/mhm 或 web/index.html）" >&2
       exit 1
     fi
 
-    cp "$bin_src" "$next_dir/bin/mhm"
-    chmod 755 "$next_dir/bin/mhm"
-    cp -R "$pkg_root/web" "$next_dir/web"
-    if [[ -d "$pkg_root/skills/mac-host-monitor" ]]; then
-      mkdir -p "$next_dir/skills"
-      cp -R "$pkg_root/skills/mac-host-monitor" "$next_dir/skills/mac-host-monitor"
-    fi
-
-    if [[ -f "$pkg_root/build-meta.json" ]]; then
-      cp "$pkg_root/build-meta.json" "$next_dir/build-meta.json"
-    else
-      pkg_ver="$(awk -F'"' '/^version = / {print $2; exit}' "$REPO_DIR/backend/Cargo.toml" 2>/dev/null || echo "2.0.0")"
-      built_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-      cat > "$next_dir/build-meta.json" <<EOF
-{
-  "version": "${pkg_ver}",
-  "tag": "${MHM_BUILD_TAG:-v${pkg_ver}}",
-  "commit": "release",
-  "builtAt": "${built_at}",
-  "source": "release-dist"
-}
-EOF
-    fi
-    pkg_ver="$(awk -F'"' '/"version"/ {print $4; exit}' "$next_dir/build-meta.json" 2>/dev/null || echo "release")"
-    commit_sha="$(awk -F'"' '/"commit"/ {print $4; exit}' "$next_dir/build-meta.json" 2>/dev/null || echo "release")"
-    rm -rf "$extract_tmp"
+    chmod 755 "$bin_src"
+    PREPARED_BUNDLE_DIR="$pkg_root"
+    STAGED_MHM_BIN="$bin_src"
   else
     command -v cargo >/dev/null 2>&1 || { echo "缺少 Rust 工具链 (cargo)，请先安装 rustup 或使用官方预构建 Release 包。" >&2; exit 1; }
     command -v pnpm >/dev/null 2>&1 || { echo "缺少 pnpm（用于构建 frontend/ 静态资源），请先执行 brew install pnpm。" >&2; exit 1; }
@@ -673,44 +499,50 @@ EOF
       cargo build --release --bin mhm
     )
 
+    local pkg_ver commit_sha built_at build_src build_tag
     pkg_ver="$(awk -F'"' '/^version = / {print $2; exit}' "$REPO_DIR/backend/Cargo.toml" 2>/dev/null || echo "2.0.0")"
     commit_sha="$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo "local")"
     built_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
     build_src="${MHM_BUILD_SOURCE:-local-build}"
     build_tag="${MHM_BUILD_TAG:-v${pkg_ver}}"
 
-    cp "$REPO_DIR/backend/target/release/mhm" "$next_dir/bin/mhm"
-    chmod 755 "$next_dir/bin/mhm"
-    cp -R "$REPO_DIR/frontend/dist" "$next_dir/web"
-    if [[ -d "$REPO_DIR/skills/mac-host-monitor" ]]; then
-      mkdir -p "$next_dir/skills"
-      cp -R "$REPO_DIR/skills/mac-host-monitor" "$next_dir/skills/mac-host-monitor"
-    fi
-    cat > "$next_dir/build-meta.json" <<EOF
-{
-  "version": "${pkg_ver}",
-  "tag": "${build_tag}",
-  "commit": "${commit_sha}",
-  "builtAt": "${built_at}",
-  "source": "${build_src}"
+    PREPARED_BUNDLE_DIR="$PREPARED_BUNDLE_TMP/bundle"
+    stage_bundle_dir \
+      "$PREPARED_BUNDLE_DIR" \
+      "$REPO_DIR/backend/target/release/mhm" \
+      "$REPO_DIR/frontend/dist" \
+      "$REPO_DIR/skills/mac-host-monitor" \
+      "$pkg_ver" \
+      "$build_tag" \
+      "$commit_sha" \
+      "$built_at" \
+      "$build_src"
+    STAGED_MHM_BIN="$PREPARED_BUNDLE_DIR/bin/mhm"
+  fi
 }
-EOF
-  fi
 
-  echo ">>> 校验待切换二进制 (mhm version --json)..."
-  env -u MONITOR_DATA_DIR "$next_dir/bin/mhm" version --json >/dev/null
+install_prepared_bundle() {
+  echo ">>> 校验并原子切换运行产物 (mhm version --json)..."
+  local wrapper_path=""
+  wrapper_path="$(MONITOR_CONFIG_DIR="$CONFIG_DIR" MONITOR_DATA_DIR="$DATA_ROOT" \
+    "$STAGED_MHM_BIN" deploy install-bundle \
+      --source "$PREPARED_BUNDLE_DIR" \
+      --bin-dir "${BREW_PREFIX}/bin")"
 
-  if [[ -d "$prev_dir" ]]; then
-    mv "$prev_dir" "$prev_old"
-  fi
-  if [[ -d "$APP_RUNTIME_DIR" ]]; then
-    mv "$APP_RUNTIME_DIR" "$prev_dir"
-  fi
-  mv "$next_dir" "$APP_RUNTIME_DIR"
-  rm -rf "$prev_old"
+  local pkg_ver commit_sha
+  pkg_ver="$(awk -F'"' '/"version"/ {print $4; exit}' "$APP_RUNTIME_DIR/build-meta.json" 2>/dev/null || echo "release")"
+  commit_sha="$(awk -F'"' '/"commit"/ {print $4; exit}' "$APP_RUNTIME_DIR/build-meta.json" 2>/dev/null || echo "release")"
 
-  install_mhm_wrapper
+  cleanup_prepared_bundle
+  if [[ -n "$wrapper_path" ]]; then
+    echo "[OK] 已安装全局 CLI 命令：${wrapper_path}"
+  fi
   echo "[OK] 已原子同步运行产物到 $APP_RUNTIME_DIR (v${pkg_ver}, ${commit_sha})"
+}
+
+build_and_stage_app() {
+  prepare_bundle_dir
+  install_prepared_bundle
 }
 
 cmd_build() {
@@ -725,7 +557,7 @@ cmd_build() {
     launchctl kickstart -k "gui/${UID_NUM}/local.monitor.web" >/dev/null 2>&1 || bootstrap_label "local.monitor.web"
   fi
   for _ in $(seq 1 20); do
-    if curl -fsS "http://127.0.0.1:${WEB_PORT}/api/health" >/dev/null 2>&1; then
+    if curl -fsS "${EFF_WEB_URL}/api/health" >/dev/null 2>&1; then
       break
     fi
     sleep 0.4
@@ -743,22 +575,6 @@ cmd_update() {
   exec "$mhm_bin" update "$@"
 }
 
-install_mhm_wrapper() {
-  local bin_dir=""
-  if [[ -d "${BREW_PREFIX}/bin" && -w "${BREW_PREFIX}/bin" ]]; then
-    bin_dir="${BREW_PREFIX}/bin"
-  else
-    bin_dir="$HOME/.local/bin"
-    mkdir -p "$bin_dir"
-  fi
-  cat > "${bin_dir}/mhm" <<EOF
-#!/usr/bin/env bash
-exec "${APP_RUNTIME_DIR}/bin/mhm" "\$@"
-EOF
-  chmod 755 "${bin_dir}/mhm"
-  echo "[OK] 已安装全局 CLI 命令：${bin_dir}/mhm"
-}
-
 find_tailscale() {
   for p in "$(command -v tailscale 2>/dev/null || true)" "${BREW_PREFIX}/bin/tailscale" /opt/homebrew/bin/tailscale /usr/local/bin/tailscale /Applications/Tailscale.app/Contents/MacOS/Tailscale; do
     if [[ -n "$p" && -x "$p" ]]; then
@@ -774,7 +590,7 @@ cmd_tailscale_on() {
   local ts
   ts="$(find_tailscale)"
   "$ts" serve --https=8443 off >/dev/null 2>&1 || true
-  "$ts" serve --bg --https=443 --yes "http://127.0.0.1:${WEB_PORT}"
+  "$ts" serve --bg --https=443 --yes "${EFF_WEB_URL}"
   "$ts" serve status
 }
 
@@ -810,45 +626,10 @@ cmd_tunnel_off() {
 }
 
 write_node_plist() {
-  mkdir -p "$LAUNCH_AGENTS_DIR" "$LOG_DIR"
-  cat > "$LAUNCH_AGENTS_DIR/${NODE_AGENT_LABEL}.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>${NODE_AGENT_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${APP_RUNTIME_DIR}/bin/mhm</string>
-    <string>node-agent</string>
-  </array>
-  <key>WorkingDirectory</key>
-  <string>${APP_RUNTIME_DIR}/bin</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>MONITOR_CONFIG_DIR</key>
-    <string>${CONFIG_DIR}</string>
-    <key>MONITOR_DATA_DIR</key>
-    <string>${DATA_ROOT}</string>
-    <key>SERVICES_CONFIG</key>
-    <string>${CONFIG_DIR}/services.yaml</string>
-    <key>PATH</key>
-    <string>${SEARCH_PATH}</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>ThrottleInterval</key>
-  <integer>5</integer>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR}/node-agent.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR}/node-agent.log</string>
-</dict>
-</plist>
-EOF
+  local mhm_bin
+  mhm_bin="$(require_deploy_mhm)"
+  MONITOR_CONFIG_DIR="$CONFIG_DIR" MONITOR_DATA_DIR="$DATA_ROOT" \
+    "$mhm_bin" deploy write-plists node --mhm-bin "$APP_RUNTIME_DIR/bin/mhm"
 }
 
 cmd_install_node() {
@@ -862,7 +643,7 @@ cmd_install_node() {
     echo "[OK] 已初始化 $CONFIG_DIR/services.yaml"
   fi
   build_and_stage_app
-  echo "[OK] Sub-Node 运行产物就绪（可执行 mhm join --hub <HUB_URL> --token <CODE> 完成配对）。${docker_sock:+（Docker Socket: $docker_sock）}"
+  echo "[OK] Sub-Node 运行产物就绪（可执行 mhm join --hub <HUB_URL> --token <CODE> 完成配对）。${docker_sock:+（Docker Socket: ${docker_sock}）}"
 }
 
 cmd_upgrade_node() {
@@ -895,11 +676,13 @@ cmd_install() {
   local docker_sock=""
   docker_sock="$(detect_docker_socket || true)"
 
+  local need_vector_render="false"
   if [[ "$reset_cfg" == "true" || ! -f "$CONFIG_DIR/vector.yaml" ]]; then
-    render_initial_vector_config "$REPO_DIR/config/vector.yaml" "$CONFIG_DIR/vector.yaml" "$docker_sock" "$(detect_local_host_name)"
-    echo "[OK] 已生成 $CONFIG_DIR/vector.yaml${docker_sock:+（检测到容器 Socket: $docker_sock）}"
+    need_vector_render="true"
   else
     echo "[KEEP] 保留已有 $CONFIG_DIR/vector.yaml（如需恢复模板可传 --reset-config）"
+    echo ">>> 校验 Vector 配置..."
+    "$VECTOR_BIN" validate --no-environment --config-yaml "$CONFIG_DIR/vector.yaml" --config-dir "$CONFIG_DIR/vector.d"
   fi
 
   if [[ "$reset_cfg" == "true" || ! -f "$CONFIG_DIR/services.yaml" ]]; then
@@ -914,21 +697,29 @@ cmd_install() {
     echo "[OK] 已初始化 $CONFIG_DIR/beszel-agent.env"
   fi
 
-  echo ">>> 校验 Vector 配置..."
-  "$VECTOR_BIN" validate --no-environment --config-yaml "$CONFIG_DIR/vector.yaml" --config-dir "$CONFIG_DIR/vector.d"
+  prepare_bundle_dir
 
-  build_and_stage_app
-
-  if has_beszel; then
-    cp "$REPO_DIR/scripts/run-beszel-agent.sh" "$CONFIG_DIR/run-beszel-agent.sh"
-    chmod 700 "$CONFIG_DIR/run-beszel-agent.sh"
+  if [[ "$need_vector_render" == "true" ]]; then
+    local render_args=(deploy render-vector)
+    [[ "$reset_cfg" == "true" ]] && render_args+=(--reset)
+    if [[ -n "$docker_sock" ]]; then
+      render_args+=(--docker-socket "$docker_sock")
+    else
+      render_args+=(--no-docker)
+    fi
+    MONITOR_CONFIG_DIR="$CONFIG_DIR" MONITOR_DATA_DIR="$DATA_ROOT" \
+      "$STAGED_MHM_BIN" "${render_args[@]}"
+    echo "[OK] 已生成 $CONFIG_DIR/vector.yaml${docker_sock:+（检测到容器 Socket: ${docker_sock}）}"
+    echo ">>> 校验 Vector 配置..."
+    "$VECTOR_BIN" validate --no-environment --config-yaml "$CONFIG_DIR/vector.yaml" --config-dir "$CONFIG_DIR/vector.d"
   fi
-  cp "$REPO_DIR/scripts/watchdog-self.sh" "$CONFIG_DIR/watchdog-self.sh"
-  cp "$REPO_DIR/scripts/run-cloudflared.sh" "$CONFIG_DIR/run-cloudflared.sh"
-  chmod 700 "$CONFIG_DIR/watchdog-self.sh" "$CONFIG_DIR/run-cloudflared.sh"
 
-  echo ">>> 生成 LaunchAgents（本机默认主机名：$(detect_local_host_name)）..."
-  write_plists
+  install_prepared_bundle
+
+  local resolved_host
+  resolved_host="$(query_local_host_name)"
+  echo ">>> 生成 LaunchAgents 并同步日志去向（本机默认主机名：${resolved_host}）..."
+  sync_hub_runtime_files "true"
 
   echo ">>> 启动日志与存储底座 (VictoriaLogs)..."
   bootstrap_label "local.monitor.victorialogs"
@@ -949,7 +740,7 @@ cmd_install() {
     echo "[INFO] 未安装 Beszel（本机与配对子 Mac 已使用原生监控采集，Linux/NAS 可后续选装）。"
   fi
 
-  echo ">>> 启动采集器、一体化监控台 (:${WEB_PORT})、节点网关 (:${NODE_GATEWAY_PORT}) 与看门狗..."
+  echo ">>> 启动采集器、一体化监控台 (:${EFF_WEB_PORT})、节点网关 (:${EFF_NODE_GATEWAY_PORT}) 与看门狗..."
   bootstrap_label "local.monitor.vector"
   bootstrap_label "local.monitor.web"
   bootstrap_label "local.monitor.watchdog"
@@ -963,7 +754,7 @@ cmd_install() {
   cmd_status
 }
 
-cmd_start() {
+start_services_only() {
   for label in "${CORE_LABELS[@]}"; do
     bootstrap_label "$label"
   done
@@ -980,6 +771,31 @@ cmd_start() {
   fi
   sleep 1
   cmd_status
+}
+
+cmd_start() {
+  local regen_rc=0
+  if [[ -f "$LAUNCH_AGENTS_DIR/local.monitor.web.plist" ]]; then
+    if ! sync_hub_runtime_files "false"; then
+      regen_rc=1
+      echo "[WARN] 配置没有更新，按现有配置启动全部服务。" >&2
+    fi
+  fi
+  start_services_only
+  return "$regen_rc"
+}
+
+cmd_restart() {
+  local regen_rc=0
+  if [[ -f "$LAUNCH_AGENTS_DIR/local.monitor.web.plist" ]]; then
+    if ! sync_hub_runtime_files "false"; then
+      regen_rc=1
+      echo "[WARN] 配置没有更新，按现有配置重启全部服务。" >&2
+    fi
+  fi
+  cmd_stop
+  start_services_only
+  return "$regen_rc"
 }
 
 cmd_stop() {
@@ -1020,32 +836,37 @@ cmd_status() {
   fi
 
   echo "================ HTTP 健康检查 ================"
-  if curl -fsS "http://127.0.0.1:${WEB_PORT}/api/health" >/dev/null 2>&1; then
-    echo "  [OK] 一体化监控台   -> http://127.0.0.1:${WEB_PORT} (唯一主入口)"
+  refresh_effective_config
+  if curl -fsS "${EFF_WEB_URL}/api/health" >/dev/null 2>&1; then
+    echo "  [OK] 一体化监控台   -> ${EFF_WEB_URL} (唯一主入口)"
   else
-    echo "  [ERR] 一体化监控台未响应 (http://127.0.0.1:${WEB_PORT})"
+    echo "  [ERR] 一体化监控台未响应 (${EFF_WEB_URL})"
   fi
 
-  if curl -fsS "http://127.0.0.1:${NODE_GATEWAY_PORT}/api/node/ping" >/dev/null 2>&1; then
-    echo "  [OK] 节点接入网关   -> http://${NODE_GATEWAY_HOST}:${NODE_GATEWAY_PORT} (配对与子机回传)"
+  local gw_enabled_lc
+  gw_enabled_lc="$(printf '%s' "$EFF_NODE_GATEWAY_ENABLED" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$gw_enabled_lc" == "false" || "$gw_enabled_lc" == "0" ]]; then
+    echo "  [OFF] 节点接入网关已禁用 (NODE_GATEWAY_ENABLED=${EFF_NODE_GATEWAY_ENABLED})"
+  elif curl -fsS "${EFF_GATEWAY_URL}/api/node/ping" >/dev/null 2>&1; then
+    echo "  [OK] 节点接入网关   -> http://${EFF_NODE_GATEWAY_HOST}:${EFF_NODE_GATEWAY_PORT} (配对与子机回传)"
   elif [[ -f "$LAUNCH_AGENTS_DIR/${NODE_AGENT_LABEL}.plist" ]]; then
     echo "  [NODE] 子节点模式   -> outbound 主动连接 Hub"
   else
-    echo "  [WARN] 节点接入网关未响应 (127.0.0.1:${NODE_GATEWAY_PORT})"
+    echo "  [WARN] 节点接入网关未响应 (${EFF_GATEWAY_URL})"
   fi
 
-  if curl -fsS "http://${BESZEL_HTTP}/api/health" >/dev/null 2>&1; then
-    echo "  [OK] Beszel 兼容层  -> ${BESZEL_HTTP} (可选 Linux/NAS 扩展)"
+  if curl -fsS "${EFF_BESZEL_URL}/api/health" >/dev/null 2>&1; then
+    echo "  [OK] Beszel 兼容层  -> ${EFF_BESZEL_HTTP} (可选 Linux/NAS 扩展)"
   else
     echo "  [OPTIONAL] Beszel 未启用（原生 Mac Hub/Sub-Node 无需此组件）"
   fi
 
-  if curl -fsS "http://${VICTORIALOGS_HTTP}/health" >/dev/null 2>&1; then
-    echo "  [OK] VictoriaLogs   -> ${VICTORIALOGS_HTTP} (同域 /select/vmui/)"
+  if curl -fsS "${EFF_VICTORIALOGS_URL}/health" >/dev/null 2>&1; then
+    echo "  [OK] VictoriaLogs   -> ${EFF_VICTORIALOGS_HTTP} (同域 /select/vmui/)"
   elif [[ -f "$LAUNCH_AGENTS_DIR/${NODE_AGENT_LABEL}.plist" ]]; then
     echo "  [NODE] 日志转发至 Hub /api/node/logs/ingest"
   else
-    echo "  [ERR] VictoriaLogs 未响应"
+    echo "  [ERR] VictoriaLogs 未响应 (${EFF_VICTORIALOGS_URL})"
   fi
 
   local ts_bin
@@ -1063,22 +884,26 @@ cmd_logs() {
   local svc="${1:-all}"
   case "$svc" in
     web)                  tail -n 60 -f "$LOG_DIR/web.log" ;;
-    node|node-agent)      tail -n 60 -f "$LOG_DIR/node-agent.log" "$LOG_DIR/node-agent.err.log" ;;
+    node|node-agent)      tail -n 60 -f "$LOG_DIR/node-agent.log" ;;
     beszel-hub|hub)       tail -n 60 -f "$LOG_DIR/beszel-hub.log" ;;
     beszel-agent|agent)   tail -n 60 -f "$LOG_DIR/beszel-agent.log" ;;
     victorialogs|vl|logs) tail -n 60 -f "$LOG_DIR/victorialogs.log" "$LOG_DIR/victorialogs.err.log" ;;
     vector)               tail -n 60 -f "$LOG_DIR/vector.log" "$LOG_DIR/vector.err.log" ;;
     watchdog)             tail -n 60 -f "$LOG_DIR/watchdog.log" ;;
     cloudflared|tunnel)   tail -n 60 -f "$LOG_DIR/cloudflared.log" ;;
+    updater)              tail -n 60 -f "$LOG_DIR/updater.log" ;;
     all)                  tail -n 25 "$LOG_DIR"/*.log ;;
     *)
-      echo "可选服务名：web | node | beszel-hub | beszel-agent | victorialogs | vector | watchdog | cloudflared | all" >&2
+      echo "可选服务名：web | node | beszel-hub | beszel-agent | victorialogs | vector | watchdog | cloudflared | updater | all" >&2
       exit 1
       ;;
   esac
 }
 
 cmd_uninstall() {
+  # 最先卸掉更新任务，以免卸载途中它还在重启服务
+  bootout_label "$UPDATER_LABEL"
+  rm -f "$DATA_ROOT/${UPDATER_LABEL}.plist"
   cmd_stop
   for label in "${LABELS[@]}" "$NODE_AGENT_LABEL" "$CLOUDFLARED_LABEL"; do
     rm -f "$LAUNCH_AGENTS_DIR/${label}.plist"
@@ -1093,22 +918,22 @@ usage() {
 命令:
   install | apply [--reset-config]
                     构建前后端、自动检测本机环境（支持 Apple Silicon 与 Intel Mac），
-                    启动 Hub 主控服务 (:${WEB_PORT}) 与节点网关 (:${NODE_GATEWAY_PORT})（Beszel 为可选扩展）
+                    启动 Hub 主控服务 (:${EFF_WEB_PORT}) 与节点网关 (:${EFF_NODE_GATEWAY_PORT})（Beszel 为可选扩展）
   install-node      仅分发 Sub-Node 运行时与 mhm CLI（供 --node 配对脚本调用，不启动 Hub 服务）
   upgrade-node      保留已有 node.env 节点身份，就地升级 Sub-Node 运行时并重写 local.monitor.node.plist
   build             本地开发快速构建前后端与 CLI，并仅平滑重启 Web 进程（不断日志与 Tunnel）
   update [args]     通过 mhm CLI 检查或升级至最新官方 GitHub Release（如 update --check）
-  start             启动全部服务
+  start             启动全部服务（Hub 模式下自动按 monitor.env 同步 plist 与日志去向）
   stop              停止全部服务
-  restart           重启全部服务
+  restart           重启全部服务（修改 monitor.env 后执行此命令即可生效）
   status            查看服务 PID、HTTP 健康状态与入口状态
   sync-key          将 Beszel Hub 公钥同步到 beszel-agent.env 并重启 Agent
   bootstrap-beszel  补齐 Beszel 管理员用户与本机系统注册（适用于 systems 为空时）
   tunnel-on         启动 Cloudflare Tunnel LaunchAgent（需先配置 ~/.config/macmini-monitor/cloudflared.env）
   tunnel-off        停止 Cloudflare Tunnel LaunchAgent
-  tailscale-on      开启 Tailscale Serve HTTPS 入口 (443 -> 127.0.0.1:${WEB_PORT})
+  tailscale-on      开启 Tailscale Serve HTTPS 入口 (443 -> ${EFF_WEB_URL})
   tailscale-off     关闭 Tailscale Serve 代理
-  logs [service]    查看运行日志（web | node | beszel-hub | beszel-agent | victorialogs | vector | watchdog | cloudflared | all）
+  logs [service]    查看运行日志（web | node | beszel-hub | beszel-agent | victorialogs | vector | watchdog | cloudflared | updater | all）
   uninstall         卸载 LaunchAgents（保留历史数据）
 EOF
 }
@@ -1121,7 +946,7 @@ case "${1:-}" in
   update)        shift; cmd_update "$@" ;;
   start)         cmd_start ;;
   stop)          cmd_stop ;;
-  restart)       cmd_stop; cmd_start ;;
+  restart)       cmd_restart ;;
   status)        cmd_status ;;
   sync-key)         sync_beszel_key "true" && bootstrap_label "local.monitor.beszel-agent" && sleep 1 && cmd_status ;;
   bootstrap-beszel) sync_beszel_key "false" || true; bootstrap_beszel_local_host; launchctl kickstart -k "gui/${UID_NUM}/local.monitor.beszel-agent" >/dev/null 2>&1 || true; sleep 1; cmd_status ;;

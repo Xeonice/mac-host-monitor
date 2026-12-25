@@ -280,7 +280,7 @@ export const COPY: Record<Locale, SiteCopy> = {
         },
         {
           title: 'Apple Silicon 全景遥测与全量进程排行',
-          desc: '实时呈现 S/P 核簇频率、统一内存四段构成与压力、GPU/ANE 功耗、19 路温度风扇，以及按内存/CPU 无截断的全量进程排行。',
+          desc: '实时呈现 S/P 核簇频率、统一内存四段构成与压力、GPU/ANE 功耗、CPU/GPU 平均温度与风扇转速，以及按内存/CPU 无截断的全量进程排行。',
         },
         {
           title: '7 类分层探活、统一日志与双通道告警',
@@ -427,7 +427,7 @@ export const COPY: Record<Locale, SiteCopy> = {
         gpuPower: 'GPU 功耗',
         anePower: 'ANE 功耗',
         ramDcs: 'RAM+DCS',
-        thermalKicker: '温度与散热 · 19 路传感器',
+        thermalKicker: '温度与散热 · CPU/GPU',
         cpuAvg: 'CPU 均温',
         peak: '峰值',
         fan: '风扇',
@@ -537,10 +537,10 @@ export const COPY: Record<Locale, SiteCopy> = {
         toastSent: (ch) => `测试告警已通过 ${ch} 送达`,
         testEventTitle: (ch) => `测试通知送达（${ch}）`,
         rules: [
-          { id: 'r1', name: '核心服务连续探测失败', cond: '连续 3 次失败', direct: false },
+          { id: 'r1', name: '核心服务连续探测失败', cond: '连续 2 次失败', direct: false },
           { id: 'r2', name: 'Agent Webhook 网关失联', cond: '连续 2 次失败', direct: true },
-          { id: 'r3', name: 'CPU 持续高负载', cond: '> 85% · 5m', direct: false },
-          { id: 'r4', name: 'SoC 峰值温度过高', cond: '> 92°C · 3m', direct: false },
+          { id: 'r3', name: 'CPU 持续高负载', cond: '> 90% · 5m', direct: false },
+          { id: 'r4', name: '芯片 / GPU 高温', cond: '> 85°C · 5m', direct: false },
           { id: 'r5', name: '子节点离线告警', cond: '断连 > 2m', direct: true },
         ],
         events: [
@@ -592,7 +592,7 @@ export const COPY: Record<Locale, SiteCopy> = {
         },
         {
           title: 'Apple Silicon Telemetry & Un-Truncated Workloads',
-          desc: 'S/P-core clocks, 4-segment unified memory pressure, GPU/ANE power, 19 thermal sensors, fan RPM, plus full process ranking by RAM/CPU with zero early-PID truncation.',
+          desc: 'S/P-core clocks, 4-segment unified memory pressure, GPU/ANE power, CPU/GPU average temperatures & fan RPM, plus full process ranking by RAM/CPU with zero early-PID truncation.',
         },
         {
           title: '7 Composable Probes, Logs & Dual Alerts',
@@ -739,7 +739,7 @@ export const COPY: Record<Locale, SiteCopy> = {
         gpuPower: 'GPU Power',
         anePower: 'ANE Power',
         ramDcs: 'RAM+DCS',
-        thermalKicker: 'Thermal & Fan · 19 Sensors',
+        thermalKicker: 'Thermal · CPU/GPU',
         cpuAvg: 'CPU Avg',
         peak: 'Peak',
         fan: 'Fan',
@@ -849,10 +849,10 @@ export const COPY: Record<Locale, SiteCopy> = {
         toastSent: (ch) => `Test alert delivered via ${ch}`,
         testEventTitle: (ch) => `Test alert delivered (${ch})`,
         rules: [
-          { id: 'r1', name: 'Service probe failures', cond: '3 consecutive fails', direct: false },
+          { id: 'r1', name: 'Service probe failures', cond: '2 consecutive fails', direct: false },
           { id: 'r2', name: 'Agent Webhook down', cond: '2 consecutive fails', direct: true },
-          { id: 'r3', name: 'Sustained high CPU', cond: '> 85% · 5m', direct: false },
-          { id: 'r4', name: 'Peak SoC temperature', cond: '> 92°C · 3m', direct: false },
+          { id: 'r3', name: 'Sustained high CPU', cond: '> 90% · 5m', direct: false },
+          { id: 'r4', name: 'High SoC / GPU Temp', cond: '> 85°C · 5m', direct: false },
           { id: 'r5', name: 'Sub-node offline alert', cond: 'Offline > 2m', direct: true },
         ],
         events: [
@@ -904,7 +904,7 @@ export const COPY: Record<Locale, SiteCopy> = {
         },
         {
           title: 'Apple Silicon 計測＆全プロセス精細ランキング',
-          desc: 'S/P コア周波数、4 分割メモリ圧迫、GPU/ANE 電力、19 箇所の温度＆ファンに加え、早期 PID で切り捨てない全プロセス消費順位を取得。',
+          desc: 'S/P コア周波数、4 分割メモリ圧迫、GPU/ANE 電力、CPU/GPU 平均温度＆ファン回転数に加え、早期 PID で切り捨てない全プロセス消費順位を取得。',
         },
         {
           title: '7 種の階層プローブ・統合ログ＆デュアル通知',
@@ -1051,7 +1051,7 @@ export const COPY: Record<Locale, SiteCopy> = {
         gpuPower: 'GPU 電力',
         anePower: 'ANE 電力',
         ramDcs: 'RAM+DCS',
-        thermalKicker: '温度・ファン · 19 センサー',
+        thermalKicker: '温度・ファン · CPU/GPU',
         cpuAvg: 'CPU 平均',
         peak: 'ピーク',
         fan: 'ファン',
@@ -1161,10 +1161,10 @@ export const COPY: Record<Locale, SiteCopy> = {
         toastSent: (ch) => `${ch} 経由でテスト通知を送信しました`,
         testEventTitle: (ch) => `テスト通知到達（${ch}）`,
         rules: [
-          { id: 'r1', name: '主要サービス連続失敗', cond: '3 回連続失敗', direct: false },
+          { id: 'r1', name: '主要サービス連続失敗', cond: '2 回連続失敗', direct: false },
           { id: 'r2', name: 'Agent Webhook 応答なし', cond: '2 回連続失敗', direct: true },
-          { id: 'r3', name: 'CPU 高負荷継続', cond: '> 85% · 5m', direct: false },
-          { id: 'r4', name: 'SoC ピーク温度超過', cond: '> 92°C · 3m', direct: false },
+          { id: 'r3', name: 'CPU 高負荷継続', cond: '> 90% · 5m', direct: false },
+          { id: 'r4', name: 'チップ / GPU 高温', cond: '> 85°C · 5m', direct: false },
           { id: 'r5', name: '子ノードオフライン警告', cond: '切断 > 2m', direct: true },
         ],
         events: [

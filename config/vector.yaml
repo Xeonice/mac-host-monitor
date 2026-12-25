@@ -1,13 +1,13 @@
-# Vector 日志采集通用模板（支持任意 Mac；manage.sh install 首次部署时会自动展开 ${HOME} 与本机 Docker Socket）
-# 运行态配置位于 ~/.config/macmini-monitor/vector.yaml（Vector 已启用 --watch-config 热重载）
+# Vector 日志采集通用模板（主机与子节点共用，由 mhm 在部署时生成）
+# 运行态配置位于 ~/.config/macmini-monitor/vector.yaml（生成时自动填入本机路径、主机名与发送目标，Vector 已启用 --watch-config 热重载）
 
-data_dir: "${HOME}/.local/share/macmini-monitor/vector"
+data_dir: {{DATA_DIR_QUOTED}}
 
 sources:
   # 1. 容器日志（若本机检测到 Colima / OrbStack / Docker Desktop 则启用）
   docker_logs:
     type: docker_logs
-    docker_host: "${DOCKER_HOST}"
+    docker_host: {{DOCKER_HOST_QUOTED}}
     auto_partial_merge: true
     exclude_containers:
       - "k8s_POD_"
@@ -17,11 +17,11 @@ sources:
     type: file
     read_from: end
     include:
-      - "${HOME}/Library/Logs/macmini-monitor/*.log"
-      - "${HOME}/logs/**/*.log"
+      - {{LOG_DIR_GLOB_QUOTED}}
+      - {{USER_LOGS_GLOB_QUOTED}}
     exclude:
-      - "${HOME}/Library/Logs/macmini-monitor/vector*.log"
-      - "${HOME}/Library/Logs/macmini-monitor/victorialogs*.log"
+      - {{VECTOR_EXCLUDE_GLOB_QUOTED}}
+      - {{VL_EXCLUDE_GLOB_QUOTED}}
 
 transforms:
   filter_docker:
@@ -40,7 +40,7 @@ transforms:
       - filter_docker
     source: |
       .source_type = "docker"
-      .host = "${LOCAL_HOST_NAME}"
+      .host = {{HOST_NAME_QUOTED}}
       cname = string(.container_name) ?? "unknown"
       labels = object(.label) ?? {}
 
@@ -58,29 +58,7 @@ transforms:
         .service = replace(cname, r'^/', "")
       }
 
-      msg = string(.message) ?? ""
-      parsed, err = parse_json(msg)
-      if err == null && is_object(parsed) {
-        if exists(parsed.level) {
-          .level = downcase(string(parsed.level) ?? "")
-        } else if exists(parsed.severity) {
-          .level = downcase(string(parsed.severity) ?? "")
-        }
-      }
-
-      if !exists(.level) || .level == "" {
-        if match(msg, r'(?i)\b(fatal|panic|crit|critical)\b') {
-          .level = "fatal"
-        } else if match(msg, r'(?i)\b(error|err|exception|traceback)\b') {
-          .level = "error"
-        } else if match(msg, r'(?i)\b(warn|warning)\b') {
-          .level = "warn"
-        } else if match(msg, r'(?i)\b(debug|trace)\b') {
-          .level = "debug"
-        } else {
-          .level = "info"
-        }
-      }
+{{LEVEL_CLASSIFY_VRL}}
 
       del(.label)
 
@@ -90,7 +68,7 @@ transforms:
       - host_logs
     source: |
       .source_type = "host"
-      .host = "${LOCAL_HOST_NAME}"
+      .host = {{HOST_NAME_QUOTED}}
       filepath = string(.file) ?? "unknown"
       fname = replace(filepath, r'^.*/', "")
       # 约定目录 ~/logs/<service-name>/*.log 自动按子目录名打 service 标签
@@ -101,33 +79,6 @@ transforms:
         .service = replace(fname, r'\.log$', "")
       }
 
-      msg = string(.message) ?? ""
-      if match(msg, r'(?i)\b(fatal|panic|crit|critical)\b') {
-        .level = "fatal"
-      } else if match(msg, r'(?i)\b(error|err|exception|traceback)\b') {
-        .level = "error"
-      } else if match(msg, r'(?i)\b(warn|warning)\b') {
-        .level = "warn"
-      } else if match(msg, r'(?i)\b(debug|trace)\b') {
-        .level = "debug"
-      } else {
-        .level = "info"
-      }
+{{LEVEL_CLASSIFY_VRL}}
 
-sinks:
-  victorialogs:
-    type: http
-    inputs:
-      - normalize_docker
-      - normalize_host
-    uri: "http://127.0.0.1:9428/insert/jsonline?_stream_fields=host,source_type,service&_msg_field=message&_time_field=timestamp"
-    compression: gzip
-    encoding:
-      codec: json
-    framing:
-      method: newline_delimited
-    batch:
-      max_events: 500
-      timeout_secs: 2
-    healthcheck:
-      enabled: false
+{{SINKS_BLOCK}}

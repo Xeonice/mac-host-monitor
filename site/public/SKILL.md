@@ -27,17 +27,24 @@ Mac Host Monitor is a single-entry macOS observability suite with a native Hub &
 | Hardware CPU / Mem / Temp / Disk | `mhm metrics [--host <h>] [--range 1h\|24h\|7d\|30d] --json` | `get_host_overview` | Read (Fleet) |
 | High-CPU / Mem containers & processes | `mhm top [--host <h>] [--kind all] [--sort cpu\|memory] --json` | `list_workloads` | Read (Fleet) |
 | Services status + SLA incidents | `mhm status [--host <h\|all>] [--range 24h] [--incidents-only] --json` | `get_services_status` | Read (Fleet) |
-| Installation & LaunchAgent doctor | `mhm doctor --json` | `get_monitor_doctor` | Read (Fleet) |
-| Scan unmonitored ports / containers | `mhm discover --unmonitored-only --json` | `discover_services` | Read (Fleet) |
-| List / dry-run service probes | `mhm service list` / `mhm service test ... --json` | `list_services` / `test_service` | Read |
+| Installation & LaunchAgent doctor | `mhm doctor [--host <h>] --json` | `get_monitor_doctor` | Read (Fleet) |
+| Scan unmonitored ports / containers | `mhm discover [--host <h>] --unmonitored-only --json` | `discover_services` | Read (Fleet) |
+| List / dry-run service probes | `mhm service list [--host <h>]` / `mhm service test ... --json` | `list_services` / `test_service` | Read |
 | Add / update / remove local Hub probe | `mhm service add ... --test --json` / `mhm service remove <id>` | `upsert_service` / `remove_service` | Write (Local Hub) |
-| List indexed log services & hosts | `mhm log-services [--since 24h] --json` | `list_log_services` | Read |
+| List indexed log services & hosts | `mhm log-services [--host <h>] [--since 24h] --json` | `list_log_services` | Read |
 | Query VictoriaLogs | `mhm logs --service <s> [--host <h>] --level error --json` | `query_logs` | Read |
-| List / add / remove local Vector sources | `mhm log-source list\|add\|remove --json` | `list_log_sources` / `manage_log_source` | Read/Write (Local) |
+| List / add / remove local Vector sources | `mhm log-source list [--host <h>]` / `add\|remove --json` | `list_log_sources` / `manage_log_source` | Read/Write (Local) |
 | View / update alerts & test notify | `mhm alerts list` / `rule-set <id>` / `test [--direct]` | `get_alerts` / `update_alert_rule` / `send_test_alert` | Read/Write |
-| Pair / unpair a Sub-Node Mac | `mhm join --hub <url> --token <code>` / `mhm leave` | _(Web UI Node Manager)_ | Node CLI |
-| Check version & Release status | `mhm version --json` / `mhm update --check --json` | `check_for_updates` | Read (Fleet) |
+| Pair / unpair a Sub-Node Mac | `mhm join --hub <url> --token <code>` / `mhm leave` (stops managed node Vector on pure sub-node while preserving user-authored `vector.yaml`; run `./scripts/manage.sh start` if resuming local Hub) | _(Web UI Node Manager)_ | Node CLI |
+| Check version & Release status | `mhm version --json` / `mhm update --check [--host <h>] --json` | `check_for_updates` | Read (Fleet) |
 | Upgrade to latest official Release | `mhm update [--version vX.Y.Z] --json` | _(CLI / Web UI)_ | Local CLI |
+
+> **Host Routing & Null-Value Semantics (Important for Agents)**:
+> - Passing an unknown `--host` / `host` returns an explicit error (`404` / non-zero exit) instead of silently falling back to the local host.
+> - Unavailable or unmeasured values (hardware metrics, container CPU/memory/net, host `cores`, service `uptime24h`/`uptimePct` with no checks in range, or `recentErrorLogs.count` on log query failure) are serialized as **`null`**. Treat `null` as **unknown/unavailable**, NEVER as `0` or `100%`.
+> - `mhm status` / `get_services_status` and `mhm top` / `list_workloads` include `offlineHosts` (`[{name, lastSeenAt}]`) for involved offline paired sub-nodes whose shown data is pre-offline; `mhm status` exits `1` when any service is down, `offlineHosts` is non-empty, or `configIssues` is non-empty.
+> - `triage_incident` / `mhm triage` only reports `"All hardware metrics, monitored services, and error logs look nominal."` when both problems and unavailable items (offline host, unreadable metrics/logs/alerts, `configIssues`) are empty; otherwise it lists every unavailable item explicitly.
+> - Malformed `services.yaml` / `services.d/*.yaml` entries surface in `configIssues` (Web UI, `mhm status`, `mhm service list`, and `mhm doctor`) while preserving last-good definitions.
 
 ---
 
@@ -72,11 +79,13 @@ Mac Host Monitor is a single-entry macOS observability suite with a native Hub &
 
 ### 4. Managing Alerts & Testing Channels
 - Inspect current rules and recent alert history with `mhm alerts list --json` / `get_alerts`.
+- Alert rules support `enabled`, `threshold`, and `duration_mins` (service alerts use built-in consecutive-failure debounce, and failed deliveries retry automatically with backoff). The default high-temperature rule (`temp_high`) triggers at **85°C**, evaluated as `max(CPU avg temp, GPU avg temp)`.
 - Confirm with the user before changing thresholds, disabling rules (`update_alert_rule`), or sending test notifications (`send_test_alert`).
 
 ### 5. Checking & Upgrading Official GitHub Releases
-- Check for updates via `check_for_updates` / `mhm update --check --json` and present the Release version and highlights to the user.
-- After user confirmation, run `mhm update --json` (downloads the official GitHub Release prebuilt bundle with SHA256 verification, atomically swaps the runtime, restarts only `local.monitor.web` without interrupting logs or Cloudflare Tunnel, auto-recovers on health failure, and syncs installed local skills). Users can also upgrade directly from the Web UI sidebar/mobile Preferences sheet with automatic page reload.
+- Check for updates via `check_for_updates` / `mhm update --check [--host <h>] --json` and present the Release version and highlights to the user.
+- After user confirmation, run `mhm update --json` (requires a matching `SHA256SUMS.txt` checksum entry for remote Releases—aborts safely if missing or mismatched; atomically swaps the runtime, restarts only `local.monitor.web` without interrupting logs or Cloudflare Tunnel, auto-recovers on health failure, and syncs installed local skills). Users can also upgrade directly from the Web UI sidebar/mobile Preferences sheet with automatic page reload.
+- Port/host/CORS settings live in `~/.config/macmini-monitor/monitor.env` (`WEB_HOST`, `WEB_PORT`, `NODE_GATEWAY_*`, `VICTORIALOGS_*`, `BESZEL_HTTP`, `CORS_ORIGINS`, `LOCAL_HOST_NAME`); apply edits with `./scripts/manage.sh restart`.
 
 ---
 

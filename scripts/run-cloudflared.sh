@@ -3,7 +3,7 @@ set -euo pipefail
 
 ENV_FILE="${HOME}/.config/macmini-monitor/cloudflared.env"
 if [[ ! -f "$ENV_FILE" ]]; then
-  echo "缺少 $ENV_FILE，请先配置 TUNNEL_TOKEN" >&2
+  echo "缺少 ${ENV_FILE}，请先配置 TUNNEL_TOKEN" >&2
   exit 1
 fi
 

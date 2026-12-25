@@ -38,6 +38,7 @@ const HOSTS = [
     swap: '4.10 / 8.00 GB',
     gpu: 14.2,
     sysW: 25.4,
+    cpuTemp: 63.4,
     temp: 61.8,
     fan: 1000,
   },
@@ -54,6 +55,7 @@ const HOSTS = [
     swap: '0.80 / 8.00 GB',
     gpu: 28.5,
     sysW: 41.2,
+    cpuTemp: 56.2,
     temp: 54.6,
     fan: 1320,
   },
@@ -1023,7 +1025,8 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
                     </div>
                     <div className="w-right-stat tnum">
                       <div>
-                        {c.perf.cpuAvg} <strong>63.4°C</strong> · {c.perf.peak} <strong>71.2°C</strong>
+                        {c.perf.cpuAvg} <strong>{h.cpuTemp.toFixed(1)}°C</strong> · {c.perf.peak}{' '}
+                        <strong>{Math.max(h.cpuTemp, h.temp).toFixed(1)}°C</strong>
                       </div>
                       <div>
                         {c.perf.fan} fan0 <strong>{h.fan} / 4900 RPM</strong>
@@ -1032,7 +1035,7 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
                   </div>
                   <HoverAreaChart
                     id="tmp"
-                    values={[57, 59, 63, 61, 59, 66, 63, 62, h.temp]}
+                    values={[57, 59, 63, 61, 59, 66, 63, 62, Math.max(h.cpuTemp, h.temp)]}
                     times={times}
                     maxVal={95}
                     color="var(--w-orange-bar)"
@@ -1041,16 +1044,9 @@ export const HostMonitorPreview: React.FC<HostMonitorPreviewProps> = ({
                   <div className="thermal-grid tnum">
                     {(
                       [
-                        ['SoC', '63°'],
-                        ['P-Die', '66°'],
-                        ['S-Die', '71°'],
-                        ['GPU', '62°'],
-                        ['ANE', '54°'],
-                        ['NAND', '44°'],
-                        ['PMU', '51°'],
-                        ['PSU', '48°'],
-                        ['Air', '34°'],
-                        ['Fan', String(h.fan)],
+                        ['CPU', `${h.cpuTemp.toFixed(1)}°C`],
+                        ['GPU', `${h.temp.toFixed(1)}°C`],
+                        ['Fan', `${h.fan} RPM`],
                       ] as const
                     ).map(([k, v]) => (
                       <div key={k} className="th-cell">

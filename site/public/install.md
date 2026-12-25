@@ -18,7 +18,9 @@ Optional flags / env vars:
 - `MHM_HOST_NAME="my-mac"` — override the default hostname shown in the dashboard.
 - `MHM_INSTALL_DIR="$HOME/mac-host-monitor"` — override clone directory.
 
-The Hub installer verifies macOS + Homebrew, downloads the prebuilt native Rust binary (`darwin-arm64` / `darwin-x86_64`, zero Node.js runtime required), installs `vector`, `victoria-logs` (and `macmon` on Apple Silicon), preserves any existing files under `~/.config/macmini-monitor/`, deploys the runtime + global `mhm` CLI, and starts the Hub Web UI (`:8095`) + Node Gateway (`0.0.0.0:8096`).
+The Hub installer verifies macOS + Homebrew, downloads the prebuilt native Rust binary (`darwin-arm64` / `darwin-x86_64`, zero Node.js runtime required; verifies mandatory `SHA256SUMS.txt` checksum and falls back to source build if missing/mismatched), installs `vector`, `victoria-logs` (and `macmon` on Apple Silicon), preserves any existing files under `~/.config/macmini-monitor/`, deploys the runtime + global `mhm` CLI, and starts the Hub Web UI (`:8095`) + Node Gateway (`0.0.0.0:8096`).
+
+All host/port/CORS overrides (`LOCAL_HOST_NAME`, `WEB_HOST`, `WEB_PORT`, `NODE_GATEWAY_HOST`, `NODE_GATEWAY_PORT`, `NODE_GATEWAY_ENABLED`, `VICTORIALOGS_HTTP`, `VICTORIALOGS_URL`, `VICTORIALOGS_RETENTION`, `VICTORIALOGS_MAX_DISK`, `BESZEL_HTTP`, `CORS_ORIGINS`) are stored in `~/.config/macmini-monitor/monitor.env`; after editing it, run `./scripts/manage.sh restart` to regenerate plists and sync Vector sink URLs without needing Rust or pnpm.
 
 ### Paired Sub-Node Mac (Lightweight Outbound Agent)
 
@@ -103,16 +105,18 @@ mhm metrics --range 24h --json
 mhm top --sort cpu --limit 10 --json
 mhm status --range 24h --incidents-only --json
 
-# Inspect & tune alerts or test notification delivery
+# Inspect & tune alerts (`enabled`, `threshold`, `duration_mins`; `temp_high` defaults to 85°C = max(CPU avg, GPU avg); failed deliveries retry automatically)
 mhm alerts list --json
 mhm alerts rule-set cpu_high --threshold 85 --json
 mhm alerts test --direct --json
 
-# Check & upgrade to official GitHub Releases (atomic swap + auto-recovery on failure)
+# Check & upgrade to official GitHub Releases (mandatory SHA256SUMS.txt check + atomic swap + auto-recovery)
 mhm version --json
-mhm update --check --json
+mhm update --check [--host <name>] --json
 mhm update --json
 ```
+
+> **Note for AI Agents**: Unknown `--host` values fail explicitly instead of falling back to the local host. Unavailable metrics, container CPU/memory/net, `cores`, `uptime24h`/`uptimePct` (when no checks exist in range), and failed `recentErrorLogs.count` are returned as JSON `null` — treat `null` as unknown/unavailable, NEVER as `0` or `100%`. `mhm status` and `mhm top` return `offlineHosts` (`[{name, lastSeenAt}]`) when involved paired sub-nodes are offline (data shown is pre-offline); `mhm status` exits `1` on down services, `offlineHosts`, or `configIssues`. `mhm triage` reports nominal only when both issues and unavailable data sources are empty. Service YAML/config errors surface in `configIssues` (`mhm doctor`, `mhm status`, Web UI).
 
 ## Install the Reusable Agent Skill
 
