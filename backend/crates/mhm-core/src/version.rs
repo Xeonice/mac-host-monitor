@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const APP_VERSION: &str = "2.0.3";
+pub const APP_VERSION: &str = "2.1.0";
 pub const REPO_SLUG: &str = "Xeonice/mac-host-monitor";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/Xeonice/mac-host-monitor/releases";
 
