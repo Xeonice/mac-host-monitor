@@ -45,9 +45,9 @@ export function getHostCpuValue(
   return null;
 }
 
-export function getEndpointHost(overview: OverviewPayload | null): string {
+export function getEndpointHost(hosts: readonly HostSummary[]): string {
   if (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost') {
-    return overview?.host.meta.tailscaleIp || window.location.hostname;
+    return hosts.find((h) => h.isLocal)?.tailscaleIp || window.location.hostname;
   }
   return window.location.hostname;
 }

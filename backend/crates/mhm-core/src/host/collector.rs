@@ -14,8 +14,8 @@ use crate::host::macmon::{
     find_macmon_bin, parse_macmon_line, sample_macmon_once_from_bin, MacmonSample,
 };
 use crate::host::system::{
-    collect_local_machine_meta, collect_system_readings, parse_netstat_ibn, CpuBreakdownFallback,
-    MemoryBreakdown, NativeDiskStats, NativeNetInterface, SwapUsage,
+    collect_local_machine_meta, collect_system_readings, detect_local_ips, parse_netstat_ibn,
+    CpuBreakdownFallback, MemoryBreakdown, NativeDiskStats, NativeNetInterface, SwapUsage,
 };
 use crate::host::workloads::{
     refresh_top_processes, sample_docker_containers, HostProcess, NativeContainerRow,
@@ -29,6 +29,7 @@ const DEFAULT_MACMON_STALE_AFTER: Duration = Duration::from_secs(15);
 const DEFAULT_MACMON_MISSING_RECHECK: Duration = Duration::from_secs(60);
 const DEFAULT_MACMON_INITIAL_BACKOFF: Duration = Duration::from_secs(3);
 const DEFAULT_MACMON_MAX_BACKOFF: Duration = Duration::from_secs(60);
+const DEFAULT_IP_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub(crate) struct MacmonLoopConfig {
@@ -157,7 +158,9 @@ impl LocalCollector {
 
         let meta_self = Arc::clone(self);
         tokio::spawn(async move {
-            meta_self.refresh_meta().await;
+            meta_self
+                .meta_refresh_loop(DEFAULT_IP_REFRESH_INTERVAL)
+                .await;
         });
 
         let aux_self = Arc::clone(self);
@@ -361,6 +364,19 @@ impl LocalCollector {
         *last = Some(Instant::now());
         drop(last);
         let _ = store.record_macmon_sample(&sample);
+    }
+
+    /// Performs one full machine metadata probe, then periodically refreshes only
+    /// network addresses so hosts that boot offline or switch networks update automatically.
+    pub(crate) async fn meta_refresh_loop(&self, ip_refresh_interval: Duration) {
+        let mut stop_rx = self.stop_tx.subscribe();
+        self.refresh_meta().await;
+        while !self.sleep_or_stop(&mut stop_rx, ip_refresh_interval).await {
+            let (lan_ip, tailscale_ip) = detect_local_ips().await;
+            let mut st = self.state.write().await;
+            st.snap.meta.lan_ip = lan_ip;
+            st.snap.meta.tailscale_ip = tailscale_ip;
+        }
     }
 
     pub async fn refresh_meta(&self) {
@@ -768,6 +784,69 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
             .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn meta_refresh_loop_refreshes_ips_preserves_chip_and_stops_promptly() {
+        let collector = LocalCollector::new();
+        collector
+            .set_meta(MachineMeta {
+                chip: "pending-initial-meta".into(),
+                ..MachineMeta::local_placeholder()
+            })
+            .await;
+
+        let c = Arc::clone(&collector);
+        let handle = tokio::spawn(async move {
+            c.meta_refresh_loop(Duration::from_millis(50)).await;
+        });
+
+        let init_deadline = Instant::now() + Duration::from_secs(10);
+        while collector.snapshot().await.meta.chip == "pending-initial-meta"
+            && Instant::now() < init_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_ne!(
+            collector.snapshot().await.meta.chip,
+            "pending-initial-meta",
+            "initial full metadata collection did not complete"
+        );
+
+        let mut seeded = collector.snapshot().await.meta;
+        seeded.chip = "Custom-Chip-Sentinel".into();
+        seeded.lan_ip = "invalid-lan-ip".into();
+        seeded.tailscale_ip = "invalid-ts-ip".into();
+        collector.set_meta(seeded).await;
+
+        let refresh_deadline = Instant::now() + Duration::from_secs(5);
+        let refreshed = loop {
+            let meta = collector.snapshot().await.meta;
+            if (meta.lan_ip != "invalid-lan-ip" && meta.tailscale_ip != "invalid-ts-ip")
+                || Instant::now() >= refresh_deadline
+            {
+                break meta;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert_ne!(
+            refreshed.lan_ip, "invalid-lan-ip",
+            "LAN IP should be refreshed periodically"
+        );
+        assert_ne!(
+            refreshed.tailscale_ip, "invalid-ts-ip",
+            "Tailscale IP should be refreshed periodically"
+        );
+        assert_eq!(
+            refreshed.chip, "Custom-Chip-Sentinel",
+            "periodic IP refresh should not overwrite static hardware fields"
+        );
+
+        collector.stop();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("meta_refresh_loop should stop promptly")
             .unwrap();
     }
 }

@@ -560,12 +560,13 @@ pub fn build_local_mac_overview(
     ts: i64,
 ) -> HostOverview {
     let src = MacSource::from_collector_snapshot(snap);
+    let local_display = snap.meta.local_display();
     let host = OverviewHost {
         id: "local".to_string(),
         name: local_name.to_string(),
         status: "up".to_string(),
         is_local: true,
-        meta: OverviewHostMeta::from(&snap.meta),
+        meta: OverviewHostMeta::from(&local_display),
         uptime_sec: None,
     };
     build_mac_overview(

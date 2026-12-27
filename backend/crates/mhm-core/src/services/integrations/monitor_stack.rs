@@ -98,6 +98,85 @@ pub(in crate::services) fn collect_monitored_targets(
     }
 }
 
+struct NodeMonitorStackReadings {
+    agent_ok: bool,
+    hub_ok: bool,
+    hub_ms: i64,
+    vector_ok: bool,
+    vector_installed: bool,
+    reported_by_agent: bool,
+}
+
+fn evaluate_node_monitor_stack(r: NodeMonitorStackReadings) -> ProbeOutcome {
+    // When the node agent itself runs this probe, the result only reaches the Hub
+    // over the same link, so a transient ping failure is already stale on arrival;
+    // real disconnects are handled by the Hub's node-offline rule.
+    let (hub_text, hub_state) = if r.hub_ok {
+        ("Hub 网关在线", "ok")
+    } else if r.reported_by_agent {
+        ("Hub 连接不稳定", "warn")
+    } else {
+        ("Hub 网关不可达", "down")
+    };
+
+    let layers = vec![
+        ProbeLayer {
+            text: if r.agent_ok {
+                "Node Agent 运行中"
+            } else {
+                "Node Agent 离线"
+            }
+            .to_string(),
+            state: if r.agent_ok { "ok" } else { "down" }.to_string(),
+        },
+        ProbeLayer {
+            text: hub_text.to_string(),
+            state: hub_state.to_string(),
+        },
+        ProbeLayer {
+            text: if r.vector_ok {
+                "Vector 转发中"
+            } else if r.vector_installed {
+                "Vector 停止"
+            } else {
+                "Vector 未安装"
+            }
+            .to_string(),
+            state: if r.vector_ok {
+                "ok"
+            } else if r.vector_installed {
+                "down"
+            } else {
+                "warn"
+            }
+            .to_string(),
+        },
+    ];
+    let hub_critical_down = !r.hub_ok && !r.reported_by_agent;
+    let critical_down = !r.agent_ok || hub_critical_down || (r.vector_installed && !r.vector_ok);
+    let has_warn = !r.vector_installed && !r.vector_ok;
+    let status = if critical_down {
+        "down"
+    } else if has_warn {
+        "warn"
+    } else {
+        "up"
+    };
+    ProbeOutcome {
+        status: status.to_string(),
+        latency_ms: r.hub_ms,
+        summary: if status == "up" {
+            "子节点采集与转发正常"
+        } else if status == "warn" {
+            "子节点运行中（未启用日志转发）"
+        } else {
+            "子节点底座组件异常"
+        }
+        .to_string(),
+        layers,
+    }
+}
+
 pub(in crate::services) async fn run_monitor_stack_probe(
     http: &reqwest::Client,
     cfg: &AppConfig,
@@ -124,9 +203,11 @@ pub(in crate::services) async fn run_monitor_stack_probe(
             (false, 0)
         };
 
-        let mut agent_ok = std::env::args().any(|a| a == "node-agent");
-        if !agent_ok {
-            agent_ok = run_cmd_stdout(
+        let reported_by_agent = std::env::args().any(|a| a == "node-agent");
+        let agent_ok = if reported_by_agent {
+            true
+        } else {
+            run_cmd_stdout(
                 Path::new("pgrep"),
                 &["-f", r"(mhm|mhm\.mjs) node-agent"],
                 2500,
@@ -134,69 +215,17 @@ pub(in crate::services) async fn run_monitor_stack_probe(
             )
             .await
             .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        }
+            .unwrap_or(false)
+        };
 
-        let layers = vec![
-            ProbeLayer {
-                text: if agent_ok {
-                    "Node Agent 运行中"
-                } else {
-                    "Node Agent 离线"
-                }
-                .to_string(),
-                state: if agent_ok { "ok" } else { "down" }.to_string(),
-            },
-            ProbeLayer {
-                text: if hub_ok {
-                    "Hub 网关在线"
-                } else {
-                    "Hub 网关不可达"
-                }
-                .to_string(),
-                state: if hub_ok { "ok" } else { "down" }.to_string(),
-            },
-            ProbeLayer {
-                text: if vector_ok {
-                    "Vector 转发中"
-                } else if vector_installed {
-                    "Vector 停止"
-                } else {
-                    "Vector 未安装"
-                }
-                .to_string(),
-                state: if vector_ok {
-                    "ok"
-                } else if vector_installed {
-                    "down"
-                } else {
-                    "warn"
-                }
-                .to_string(),
-            },
-        ];
-        let critical_down = !agent_ok || !hub_ok || (vector_installed && !vector_ok);
-        let has_warn = !vector_installed && !vector_ok;
-        let status = if critical_down {
-            "down"
-        } else if has_warn {
-            "warn"
-        } else {
-            "up"
-        };
-        return ProbeOutcome {
-            status: status.to_string(),
-            latency_ms: hub_ms,
-            summary: if status == "up" {
-                "子节点采集与转发正常"
-            } else if status == "warn" {
-                "子节点运行中（未启用日志转发）"
-            } else {
-                "子节点底座组件异常"
-            }
-            .to_string(),
-            layers,
-        };
+        return evaluate_node_monitor_stack(NodeMonitorStackReadings {
+            agent_ok,
+            hub_ok,
+            hub_ms,
+            vector_ok,
+            vector_installed,
+            reported_by_agent,
+        });
     }
 
     let ep = resolve_endpoints(cfg, def);
@@ -377,5 +406,66 @@ mod tests {
         assert_eq!(ep_custom.beszel_url, "http://10.0.0.2:28090/api/health");
         assert_eq!(ep_custom.beszel_port, 28090);
         assert_eq!(ep_custom.beszel_agent_port, 46000);
+    }
+
+    #[test]
+    fn evaluate_node_monitor_stack_handles_agent_report_and_local_status() {
+        // 1. Agent reporting + Hub ping failed -> Hub layer warns only, overall stays up
+        let agent_ping_fail = evaluate_node_monitor_stack(NodeMonitorStackReadings {
+            agent_ok: true,
+            hub_ok: false,
+            hub_ms: 3501,
+            vector_ok: true,
+            vector_installed: true,
+            reported_by_agent: true,
+        });
+        assert_eq!(agent_ping_fail.status, "up");
+        assert_eq!(agent_ping_fail.summary, "子节点采集与转发正常");
+        assert_eq!(agent_ping_fail.latency_ms, 3501);
+        assert_eq!(agent_ping_fail.layers[1].text, "Hub 连接不稳定");
+        assert_eq!(agent_ping_fail.layers[1].state, "warn");
+
+        // 2. Agent reporting + Vector stopped -> overall down
+        let agent_vector_down = evaluate_node_monitor_stack(NodeMonitorStackReadings {
+            agent_ok: true,
+            hub_ok: true,
+            hub_ms: 12,
+            vector_ok: false,
+            vector_installed: true,
+            reported_by_agent: true,
+        });
+        assert_eq!(agent_vector_down.status, "down");
+        assert_eq!(agent_vector_down.summary, "子节点底座组件异常");
+        assert_eq!(agent_vector_down.layers[1].text, "Hub 网关在线");
+        assert_eq!(agent_vector_down.layers[1].state, "ok");
+
+        // 3. Local CLI check + Hub ping failed -> Hub layer down, overall down
+        let local_ping_fail = evaluate_node_monitor_stack(NodeMonitorStackReadings {
+            agent_ok: true,
+            hub_ok: false,
+            hub_ms: 3500,
+            vector_ok: true,
+            vector_installed: true,
+            reported_by_agent: false,
+        });
+        assert_eq!(local_ping_fail.status, "down");
+        assert_eq!(local_ping_fail.summary, "子节点底座组件异常");
+        assert_eq!(local_ping_fail.layers[1].text, "Hub 网关不可达");
+        assert_eq!(local_ping_fail.layers[1].state, "down");
+
+        // 4. All healthy -> overall up, Hub layer ok
+        let healthy = evaluate_node_monitor_stack(NodeMonitorStackReadings {
+            agent_ok: true,
+            hub_ok: true,
+            hub_ms: 8,
+            vector_ok: true,
+            vector_installed: true,
+            reported_by_agent: true,
+        });
+        assert_eq!(healthy.status, "up");
+        assert_eq!(healthy.summary, "子节点采集与转发正常");
+        assert_eq!(healthy.latency_ms, 8);
+        assert_eq!(healthy.layers[1].text, "Hub 网关在线");
+        assert_eq!(healthy.layers[1].state, "ok");
     }
 }
