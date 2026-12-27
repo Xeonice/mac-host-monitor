@@ -38,6 +38,7 @@ const EXACT_MAP: Record<string, Record<TargetLocale, string>> = {
   'Node Agent 运行中': { en: 'Node Agent Running', ja: 'Node Agent 稼働中' },
   'Node Agent 离线': { en: 'Node Agent Offline', ja: 'Node Agent オフライン' },
   'Hub 网关在线': { en: 'Hub Gateway Online', ja: 'Hub ゲートウェイ接続済み' },
+  'Hub 连接不稳定': { en: 'Hub Link Unstable', ja: 'Hub 接続が不安定' },
   'Hub 网关不可达': { en: 'Hub Gateway Unreachable', ja: 'Hub ゲートウェイ到達不可' },
   'Vector 转发中': { en: 'Vector Forwarding', ja: 'Vector 転送中' },
   'Vector 停止': { en: 'Vector Stopped', ja: 'Vector 停止中' },
