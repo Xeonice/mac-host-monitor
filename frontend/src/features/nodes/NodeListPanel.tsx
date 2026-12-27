@@ -1,6 +1,6 @@
 import React from 'react';
 import { useI18n } from '../../shared/i18n';
-import { isHostOnline } from '../../shared/lib/host';
+import { getHostAddress, isHostOnline } from '../../shared/lib/host';
 import { isVersionOlder, normalizeVersionTag } from '../../shared/lib/version';
 import type { HostSummary } from '../../shared/types';
 import { MoreDotsIcon } from '../../shared/ui/icons';
@@ -67,7 +67,7 @@ export const NodeListPanel: React.FC<NodeListPanelProps> = ({
               : normTargetTag
                 ? wz.updateToBtn(normTargetTag)
                 : wz.updateBtn;
-          const ipHint = h.tailscaleIp || (h.lanIp && h.lanIp !== '127.0.0.1' ? h.lanIp : '');
+          const ipHint = getHostAddress(h);
           const chipTxt = h.chip || 'Apple Silicon';
           const ramTxt = h.memoryGb ? `${h.memoryGb} GB` : 'macOS';
           const metaLine = [chipTxt, ramTxt, ipHint].filter(Boolean).join(' · ');

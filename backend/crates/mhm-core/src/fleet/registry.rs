@@ -453,7 +453,7 @@ impl NodeRegistry {
         let local_readings = derive_mac_readings(&local_src, None, now);
         let local_cpu = opt_round(local_readings.cpu_pct, 1);
         let local_uptime = local_readings.uptime_sec;
-        let local_display = snap.meta.with_defaults("Apple Silicon");
+        let local_display = snap.meta.local_display();
 
         let port_str = cfg.port.to_string();
         let mut hosts = vec![HostSummary {
@@ -466,13 +466,13 @@ impl NodeRegistry {
             info: build_mac_host_info(&local_display, local_uptime),
             role: Some("hub".to_string()),
             source: Some("local".to_string()),
-            chip: Some(snap.meta.chip.clone()),
+            chip: Some(local_display.chip),
             memory_gb: if snap.meta.memory_gb > 0.0 {
                 Some(snap.meta.memory_gb)
             } else {
                 None
             },
-            os_version: Some(snap.meta.os_version.clone()),
+            os_version: Some(local_display.os_version),
             arch: Some(snap.meta.arch.clone()),
             core_count: Some(snap.meta.core_count),
             lan_ip: Some(snap.meta.lan_ip.clone()),

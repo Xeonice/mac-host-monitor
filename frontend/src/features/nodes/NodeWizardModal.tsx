@@ -139,13 +139,7 @@ export const NodeWizardModal: React.FC<NodeWizardModalProps> = ({
         sub: wz.epMeshSub,
       });
     }
-    if (
-      gw &&
-      gw.tailscaleIp &&
-      gw.lanIp &&
-      gw.lanIp !== '127.0.0.1' &&
-      gw.tailscaleIp !== gw.lanIp
-    ) {
+    if (gw && gw.tailscaleIp && gw.lanIp && gw.tailscaleIp !== gw.lanIp) {
       const lanUrl = `http://${gw.lanIp}:${gw.port}`;
       if (lanUrl !== rec) {
         opts.push({

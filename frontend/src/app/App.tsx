@@ -108,7 +108,7 @@ export const App: React.FC = () => {
   const activeHostOffline = Boolean(activeHostObj && !isHostOnline(activeHostObj));
   const activeHostIsMac = isMacHost(activeHostObj);
   const serviceBadge = getServiceBadge(services, activeHostOffline);
-  const endpointHost = getEndpointHost(overview);
+  const endpointHost = getEndpointHost(hosts);
   const needsHost = tab === 'perf' || tab === 'services' || tab === 'containers';
   const updateStatus = {
     versionInfo: update.versionInfo,

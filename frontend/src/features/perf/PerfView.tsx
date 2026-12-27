@@ -8,6 +8,7 @@ import {
   formatMetricPair,
   formatRate,
 } from '../../shared/lib/format';
+import { getHostAddress, getHostLanIp } from '../../shared/lib/host';
 import { countServiceStatuses, formatServiceSummary } from '../../shared/lib/services';
 import type { OverviewPayload, TimeRange } from '../../shared/types';
 import { TimeRangeControl } from '../../shared/ui/TimeRangeControl';
@@ -137,6 +138,10 @@ export const PerfView: React.FC<PerfViewProps> = ({
   const diskUsed = data.disk.usedGb;
   const diskTotal = data.disk.totalGb;
 
+  const lanIp = getHostLanIp(data.host.meta.lanIp);
+  const hostAddress = getHostAddress(data.host.meta);
+  const headerIp = hostAddress || (data.host.isLocal ? endpointHost || '' : '');
+
   return (
     <div>
       <div className="toolbar perf-toolbar">
@@ -144,21 +149,19 @@ export const PerfView: React.FC<PerfViewProps> = ({
           <div className="page-title">{p.title}</div>
           <div className="page-sub tnum perf-meta-line">
             <span>{hostMetaLine}</span>
-            {(data.host.meta.tailscaleIp || data.host.meta.lanIp || endpointHost) && (
+            {headerIp && (
               <button
                 type="button"
                 className="host-ip-chip mono"
                 title={t.sidebar.entryTooltip}
                 onClick={() => {
-                  const ip = data.host.meta.tailscaleIp || data.host.meta.lanIp || endpointHost || '';
-                  if (!ip) return;
-                  void copyToClipboard(ip).then((ok) => {
+                  void copyToClipboard(headerIp).then((ok) => {
                     if (ok) onToast?.(t.wizard.toastCopied);
                   });
                 }}
               >
                 <span className={`sdot ${hostOffline ? 'off' : 'up'}`} />
-                <span>{data.host.meta.tailscaleIp || data.host.meta.lanIp || endpointHost}</span>
+                <span>{headerIp}</span>
               </button>
             )}
           </div>
@@ -620,7 +623,7 @@ export const PerfView: React.FC<PerfViewProps> = ({
               <div>{p.uplink} <strong>{formatRate(data.network.outMb)}</strong></div>
               <div>
                 {data.host.meta.tailscaleIp ? 'Tailscale IP' : p.lanIp}{' '}
-                <strong>{data.host.meta.tailscaleIp || data.host.meta.lanIp || EM_DASH}</strong>
+                <strong>{hostAddress || EM_DASH}</strong>
               </div>
             </div>
           </div>
@@ -645,7 +648,7 @@ export const PerfView: React.FC<PerfViewProps> = ({
                 <strong style={{ color: 'var(--w-text)' }}>{iface.name}</strong>
                 <span style={{ color: 'var(--w-text-2)' }}>
                   {iface.name === 'en0'
-                    ? data.host.meta.lanIp
+                    ? lanIp || p.ifaceLocal
                     : iface.name.startsWith('utun')
                       ? p.ifaceTunnel
                       : iface.name.startsWith('bridge')

@@ -310,28 +310,34 @@ pub async fn collect_system_readings() -> SystemReadings {
     }
 }
 
-pub async fn collect_local_machine_meta() -> MachineMeta {
+/// Detects the current LAN IPv4 address and Tailscale IPv4 address.
+/// Missing or unreachable interfaces resolve to an empty string so callers never
+/// overwrite known addresses with a loopback placeholder.
+pub async fn detect_local_ips() -> (String, String) {
     let ts_bin = find_binary("tailscale");
-    let (chip_out, os_out, mem_out, ncpu_out, lan_ip, ts_ip) = tokio::join!(
+    tokio::join!(detect_lan_ip(), async {
+        let Some(bin) = ts_bin else {
+            return String::new();
+        };
+        run_cmd_stdout(
+            bin,
+            &["ip", "-4"],
+            4000,
+            &[("TAILSCALE_BE_CLI", "1"), ("TERM", "xterm-256color")],
+        )
+        .await
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+    })
+}
+
+pub async fn collect_local_machine_meta() -> MachineMeta {
+    let (chip_out, os_out, mem_out, ncpu_out, (lan_ip, ts_ip)) = tokio::join!(
         run_cmd_stdout("sysctl", &["-n", "machdep.cpu.brand_string"], 2500, &[]),
         run_cmd_stdout("sw_vers", &["-productVersion"], 2500, &[]),
         run_cmd_stdout("sysctl", &["-n", "hw.memsize"], 2500, &[]),
         run_cmd_stdout("sysctl", &["-n", "hw.ncpu"], 2500, &[]),
-        detect_lan_ip(),
-        async {
-            let Some(bin) = ts_bin else {
-                return String::new();
-            };
-            run_cmd_stdout(
-                bin,
-                &["ip", "-4"],
-                4000,
-                &[("TAILSCALE_BE_CLI", "1"), ("TERM", "xterm-256color")],
-            )
-            .await
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default()
-        }
+        detect_local_ips(),
     );
 
     let memory_gb = mem_out
@@ -351,13 +357,12 @@ pub async fn collect_local_machine_meta() -> MachineMeta {
             .ok()
             .and_then(|s| s.into_string().ok())
             .unwrap_or_else(|| "local-mac".to_string()),
-        chip: chip_out
+        chip: chip_out.map(|s| s.trim().to_string()).unwrap_or_default(),
+        os_version: os_out
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Mac".to_string()),
-        os_version: os_out
-            .map(|s| format!("macOS {}", s.trim()))
-            .unwrap_or_else(|| "macOS".to_string()),
+            .map(|v| format!("macOS {v}"))
+            .unwrap_or_default(),
         arch: std::env::consts::ARCH.to_string(),
         core_count,
         memory_gb,
@@ -386,7 +391,7 @@ async fn detect_lan_ip() -> String {
             }
         }
     }
-    "127.0.0.1".to_string()
+    String::new()
 }
 
 #[cfg(test)]

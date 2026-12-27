@@ -162,23 +162,23 @@ pub struct MachineMeta {
 }
 
 impl MachineMeta {
-    /// Initial placeholder metadata used only by `LocalCollector` before the first
-    /// system probe completes. Not used as `Default`, so partial telemetry payloads
-    /// from paired sub-nodes leave missing fields empty instead of adopting Hub info.
+    /// Initial metadata used by `LocalCollector` before the first system probe completes.
+    /// Unknown fields (`chip`, `os_version`, `lan_ip`, `tailscale_ip`) stay empty so startup
+    /// telemetry never overwrites known Hub state; display fallbacks are applied on read.
     pub fn local_placeholder() -> Self {
         Self {
             hostname: hostname::get()
                 .ok()
                 .and_then(|s| s.into_string().ok())
                 .unwrap_or_else(|| "local-mac".to_string()),
-            chip: "Apple Silicon".to_string(),
-            os_version: "macOS".to_string(),
+            chip: String::new(),
+            os_version: String::new(),
             arch: std::env::consts::ARCH.to_string(),
             core_count: std::thread::available_parallelism()
                 .map(|n| n.get() as i64)
                 .unwrap_or(1),
             memory_gb: 0.0,
-            lan_ip: "127.0.0.1".to_string(),
+            lan_ip: String::new(),
             tailscale_ip: String::new(),
         }
     }
@@ -194,6 +194,11 @@ impl MachineMeta {
         out
     }
 
+    /// Returns a copy with display fallbacks for unknown local host fields.
+    pub fn local_display(&self) -> Self {
+        self.with_defaults("Apple Silicon")
+    }
+
     /// Returns the Tailscale IP when present, otherwise the LAN IP when present.
     pub fn preferred_ip(&self) -> Option<&str> {
         let ts = self.tailscale_ip.trim();
@@ -205,11 +210,6 @@ impl MachineMeta {
             return Some(lan);
         }
         None
-    }
-
-    /// Returns the Tailscale IP when present, otherwise a non-loopback LAN IP.
-    pub fn preferred_routable_ip(&self) -> Option<&str> {
-        self.preferred_ip().filter(|&ip| ip != "127.0.0.1")
     }
 
     /// Merges incoming telemetry machine metadata into `self`.
@@ -507,5 +507,26 @@ mod tests {
         let merged_none = old.merge_telemetry(None, Some(32.0));
         assert_eq!(merged_none.tailscale_ip, "100.64.0.9");
         assert_eq!(merged_none.memory_gb, 32.0);
+    }
+
+    #[test]
+    fn local_placeholder_preserves_known_node_fields_and_has_no_preferred_ip() {
+        let known = MachineMeta {
+            hostname: "sub-mac".into(),
+            chip: "Apple M4".into(),
+            os_version: "macOS 15.1".into(),
+            arch: "aarch64".into(),
+            core_count: 10,
+            memory_gb: 24.0,
+            lan_ip: "192.168.1.20".into(),
+            tailscale_ip: "100.64.0.9".into(),
+        };
+        let placeholder = MachineMeta::local_placeholder();
+        assert_eq!(placeholder.preferred_ip(), None);
+
+        let merged = known.merge_telemetry(Some(&placeholder), None);
+        assert_eq!(merged.chip, "Apple M4");
+        assert_eq!(merged.os_version, "macOS 15.1");
+        assert_eq!(merged.lan_ip, "192.168.1.20");
     }
 }

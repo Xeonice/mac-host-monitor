@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { api, errorText } from '../../shared/api';
 import { useI18n } from '../../shared/i18n';
-import { isMacHost } from '../../shared/lib/host';
+import { getHostAddress, isMacHost } from '../../shared/lib/host';
 import { buildLogServiceOptions, getServiceStatusLabel } from '../../shared/lib/services';
 import type {
   AtomicCheckDef,
@@ -94,7 +94,7 @@ export const ServiceEditorModal: React.FC<ServiceEditorModalProps> = ({
   const getDefaultAddrForHost = (hostKey: string): string => {
     const obj = hosts.find((h) => h.name === hostKey);
     if (!isMacHost(obj) && obj) {
-      return obj.tailscaleIp || obj.lanIp || obj.host || '127.0.0.1';
+      return getHostAddress(obj) || obj.host || '127.0.0.1';
     }
     return '127.0.0.1';
   };

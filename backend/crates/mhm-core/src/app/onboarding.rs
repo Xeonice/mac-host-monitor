@@ -6,9 +6,9 @@ use crate::models::MachineMeta;
 use crate::util::run_cmd_stdout;
 
 /// Builds the recommended Hub URL (`http://<host>:<port>`), preferring Tailscale,
-/// then non-loopback LAN IP, and finally `127.0.0.1`.
+/// then LAN IP, and falling back to `127.0.0.1` when neither address is known.
 pub fn recommended_hub_url(cfg: &AppConfig, meta: &MachineMeta) -> String {
-    let host = meta.preferred_routable_ip().unwrap_or("127.0.0.1");
+    let host = meta.preferred_ip().unwrap_or("127.0.0.1");
     let port = cfg.recommended_gateway_port();
     format!("http://{host}:{port}")
 }
